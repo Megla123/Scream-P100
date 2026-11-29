@@ -1,7 +1,7 @@
 # Scream P100 · Inkling 2: an engine of its own for Inkling 2 Mini on two Tesla P100
 
 > ⚠️ Built and measured on **one machine** (2× Tesla P100 16 GB, each on its own PCIe 3.0 x16 link, 99 GiB RAM), written on
-> 21-22 Nov 2026. Nobody else has run it yet. Reports are welcome.
+> 21-22 Nov 2026. Nobody else has run it yet. Reports are welcome. On `main` since 29 Nov 2026 (before that on branch `inkling2`).
 
 **Options:** a context of **256k** (the KV cache all in f16) or **512k** (the long part of the KV cache in int8, the first 32k
 tokens exactly as at 256k, the same speed), and **pictures** (the model's vision projector on the CPU) in both. **Reading
@@ -104,7 +104,7 @@ words. Inkling reasons before it answers even at the lowest effort, and once spe
 ## Run it
 
 ```bash
-git clone -b inkling2 https://github.com/Megla123/Scream-P100.git && cd Scream-P100
+git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
 bash engine-inkling2/build.sh                 # ink2_v1 (nvcc); ink2_vis, ink2_tok + llama.cpp's llama-tokenize on the CPU
 bash engine-inkling2/setup.sh /data/inkling2  # the model (17.6 GB), the drafters (DFlash 2 0.99 GB, DSpark 0.4 GB), the projector (0.64 GB), a venv
 bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k; OpenAI-compatible API on http://127.0.0.1:8080/v1
@@ -115,7 +115,7 @@ on when DATA holds the projector (`setup.sh DATA --no-pictures` leaves it out, `
 (the engine's and the server's lines) goes to the terminal and, each line with its time, to `DATA/ink2-PORT.log`, appended
 (`INK2_LOG=FILE` for another file, `INK2_LOG=0` for none); its first lines name the context, the port and the commit.
 `python3 engine-inkling2/tools/bench.py` measures fresh writing, an edit and a long read through the API,
-`python3 engine-inkling2/tools/picture_check.py` sends a picture (by default this branch's card picture) and asks for its title,
+`python3 engine-inkling2/tools/picture_check.py` sends a picture (by default the card picture in docs/) and asks for its title,
 `python3 engine-inkling2/tools/conversation_check.py` runs a chat with a long system message and a tool the way a chat app
 sends it and says how many tokens each request read.
 `GET /metrics` answers in Prometheus' text format with llama-server's names (24 Nov, issue #10): counters since the start,
