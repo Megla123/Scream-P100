@@ -356,14 +356,21 @@ MAX_IMAGE_ROWS = 4096
 IMAGE_WIDTH = 2304
 IMAGE_ID_CACHE = 1024
 IMAGE_CACHE_BYTES = 64 << 20
+IMAGE_DOWNLOAD_LOCK = threading.Lock()
+IMAGE_DOWNLOADS = set()
+SHUTTING_DOWN = False
 
 
 def download_image(src, check):
     """Keep the image deadline and client checks active across DNS, headers and body reads."""
-    proc = subprocess.Popen(["curl", "-q", "--silent", "--fail", "--globoff", "--location", "--max-redirs", "5",
-                             "--proto", "=http,https", "--proto-redir", "=http,https",
-                             "--max-time", str(VISION_SECONDS), "--", src],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    with IMAGE_DOWNLOAD_LOCK:
+        if SHUTTING_DOWN:
+            raise ClientDisconnected
+        proc = subprocess.Popen(["curl", "-q", "--silent", "--fail", "--globoff", "--location", "--max-redirs", "5",
+                                 "--proto", "=http,https", "--proto-redir", "=http,https",
+                                 "--max-time", str(VISION_SECONDS), "--", src],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        IMAGE_DOWNLOADS.add(proc)
     try:
         fd = proc.stdout.fileno()
         poller = select.poll()
@@ -376,6 +383,8 @@ def download_image(src, check):
             chunk = os.read(fd, min(65536, MAX_IMAGE_BYTES + 1 - len(data)))
             if not chunk:
                 result = proc.wait(timeout=1)
+                if SHUTTING_DOWN:
+                    raise ClientDisconnected
                 if result == 28:
                     raise TimeoutError("timed out downloading the image")
                 if result != 0:
@@ -385,10 +394,30 @@ def download_image(src, check):
             if len(data) > MAX_IMAGE_BYTES:
                 raise VisionInputError("image exceeds the encoded size limit")
     finally:
-        if proc.poll() is None:
+        try:
             proc.kill()
             proc.wait(timeout=1)
-        proc.stdout.close()
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            proc.stdout.close()
+            with IMAGE_DOWNLOAD_LOCK:
+                if proc.returncode is not None:
+                    IMAGE_DOWNLOADS.discard(proc)
+
+
+def stop_image_downloads():
+    global SHUTTING_DOWN
+    with IMAGE_DOWNLOAD_LOCK:
+        SHUTTING_DOWN = True
+        downloads = tuple(IMAGE_DOWNLOADS)
+    for proc in downloads:
+        proc.kill()
+    for proc in downloads:
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _image_bytes(src, check):
@@ -476,13 +505,21 @@ def start_vision(check):
         exe = os.path.abspath(A.vis) if os.path.dirname(A.vis) else A.vis
         args = [exe, "--mmproj", os.path.abspath(A.mmproj), "--model", os.path.abspath(A.model),
                 "--max-tokens", str(MAX_IMAGE_ROWS)]
+        ready = ["ready", str(IMAGE_WIDTH)]
         if gpu:
             args.append("--gpu")
+            if VISION_RESIDENT:
+                args.append("--warmup")
+                ready.append("warmed")
         VIS["proc"] = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
                                        cwd=PRIVATE_IMAGES.name, start_new_session=True, env=env)
-        os.set_blocking(VIS["proc"].stdin.fileno(), False)
-        if vision_fields(VIS["proc"], check) != ["ready", str(IMAGE_WIDTH)]:
-            raise RuntimeError(f"ink2_vis could not start on {A.vision_device}; see server log")
+        try:
+            os.set_blocking(VIS["proc"].stdin.fileno(), False)
+            if vision_fields(VIS["proc"], check) != ready:
+                raise RuntimeError(f"ink2_vis could not start on {A.vision_device}; see server log")
+        except Exception:
+            stop_vision()
+            raise
 
 
 def preload_vision():
@@ -538,8 +575,14 @@ def encode_image(src, work, check):
         if proc.stdin.write(command) != len(command):
             raise RuntimeError("ink2_vis did not accept the image")
         answer = vision_fields(proc, check)
-        if answer and answer[0] == "err":
+        if answer == ["err", "input"]:
             raise VisionInputError("the projector could not decode this image")
+        if answer == ["err", "encode"]:
+            raise RuntimeError(f"ink2_vis failed to encode an image on {A.vision_device}; see server log")
+        if answer == ["err", "read"]:
+            raise RuntimeError("ink2_vis could not read the prepared image")
+        if answer == ["err", "write"]:
+            raise RuntimeError("ink2_vis could not write the embedding file")
         if len(answer) != 4 or answer[0] != "ok" or not answer[1].isdigit() or answer[2] != str(IMAGE_WIDTH):
             raise RuntimeError("invalid ink2_vis response")
         count = int(answer[1])
@@ -1686,6 +1729,9 @@ def ticker():
 
 
 def _stop(*_):   # the node stops a profile with SIGTERM to this process: the engine (started by ink2-ovoj.sh) goes with it
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    stop_image_downloads()
     pid = int(os.environ.get("INK2_ENGINE_PID") or 0)
     if pid:
         try:

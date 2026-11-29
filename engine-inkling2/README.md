@@ -73,8 +73,9 @@ own CUDA device selection.
 
 Use `--vision-residency` or `INK2_VISION_RESIDENCY` to choose `auto` (load the GPU projector at startup and retain it,
 load the CPU projector on first use), `resident` (preload and retain either device), or `on-demand` (release after image
-preparation and reuse recent embeddings). A GPU selection requires the CUDA helper and projector weights. The server
-reports a startup or encoding failure if the selected device is unavailable. Requests can contain up to four images,
-each up to 16 MiB encoded. The experimental multi-conversation builds continue to serve text only.
+preparation and reuse recent embeddings). A GPU selection requires the CUDA helper and projector weights. A resident
+GPU projector must encode a synthetic 1600×900 image before the server starts listening. An undecodable image is a
+request error. If the helper cannot encode an image or write its embeddings, the server reports a server error and
+restarts the helper on the next image that needs encoding. Requests can contain up to four images, each up to 16 MiB encoded. The experimental multi-conversation builds continue to serve text only.
 
 Run `python3 engine-inkling2/tools/vision_device_check.py` to check device selection and lifecycle with a simulated helper.
