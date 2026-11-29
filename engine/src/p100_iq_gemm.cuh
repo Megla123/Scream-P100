@@ -38,6 +38,16 @@ struct Tabs {
     uint32_t* fp4;   // 256: half2(e2m1[low nibble], e2m1[high nibble]) doubled, NVFP4 (edge0_patch.py)
 };
 
+struct alignas(16) TabStorage {
+    uint2 g3xxs[256], g3s[512];
+    uint4 g2s[1024], sign8[256], sign7[128];
+    uint32_t nib[256], nib4[256];
+    uint2 q20[256];
+    float s12[16], s6[64];
+    uint4 g2xxs[256], g1p[2048], g1m[2048];
+    uint32_t fp4[256];
+};
+
 struct Args {
     Tabs t;
     const uint8_t* W;
@@ -795,27 +805,21 @@ __global__ void gemm4_kernel(Args a) {
 
 inline bool type_ok(int ty) { return ty == 18 || ty == 21 || ty == 22 || ty == 23 || ty == 20 || ty == 42; }
 
-inline const Tabs& tabs(cudaStream_t st) {
-    static Tabs per[16] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    Tabs& t = per[dev & 15];
-    if (t.g3xxs == nullptr) {
-        cudaMalloc(&t.g3xxs, 256 * 8); cudaMalloc(&t.g3s, 512 * 8); cudaMalloc(&t.g2s, 1024 * 16); cudaMalloc(&t.sign8, 256 * 16);
-        cudaMalloc(&t.sign7, 128 * 16); cudaMalloc(&t.nib, 256 * 4); cudaMalloc(&t.nib4, 256 * 4); cudaMalloc(&t.q20, 256 * 8); cudaMalloc(&t.s12, 16 * 4); cudaMalloc(&t.s6, 64 * 4);
-        cudaMalloc(&t.g2xxs, 256 * 16); cudaMalloc(&t.g1p, 2048 * 16); cudaMalloc(&t.g1m, 2048 * 16); cudaMalloc(&t.fp4, 256 * 4);
-        tabs_kernel<<<8, 256, 0, st>>>(t);
-    }
-    return t;
+inline Tabs initialize_tables(TabStorage* storage, cudaStream_t stream) {
+    const Tabs tables{storage->g3xxs, storage->g3s, storage->g2s, storage->sign8, storage->sign7,
+                      storage->nib, storage->nib4, storage->q20, storage->s12, storage->s6,
+                      storage->g2xxs, storage->g1p, storage->g1m, storage->fp4};
+    tabs_kernel<<<8, 256, 0, stream>>>(tables);
+    return tables;
 }
 
 // Rows [bounds[e], bounds[e + 1]) of X and Y belong to expert e; W holds n_experts matrices of n_out rows of K values.
-inline bool launch(int ty, const void* W, std::size_t expert_bytes, std::size_t row_bytes, int n_out, int K, const void* X, int ldx,
+inline bool launch(const Tabs& tables, int ty, const void* W, std::size_t expert_bytes, std::size_t row_bytes, int n_out, int K, const void* X, int ldx,
                    const int32_t* bounds, int n_experts, float* Y, int ldy, void* stream) {
     if (!type_ok(ty) || n_experts <= 0 || n_experts > kMaxExperts || n_out % kRL != 0 || K % 128 != 0 || ldx % 8 != 0) return false;
     cudaStream_t st = (cudaStream_t) stream;
     Args a{};
-    a.t = tabs(st);
+    a.t = tables;
     a.W = (const uint8_t*) W;
     a.X = (const uint4*) X;
     a.Y = Y;
@@ -853,12 +857,12 @@ inline bool launch(int ty, const void* W, std::size_t expert_bytes, std::size_t 
     return cudaGetLastError() == cudaSuccess;
 }
 
-inline bool launch4(int ty, const void* W, std::size_t expert_bytes, std::size_t row_bytes, int n_out, int K, const void* X, int ldx,
+inline bool launch4(const Tabs& tables, int ty, const void* W, std::size_t expert_bytes, std::size_t row_bytes, int n_out, int K, const void* X, int ldx,
                     const int32_t* bounds, int n_experts, float* Y, int ldy, void* stream) {
     if (!type_ok(ty) || n_experts <= 0 || n_experts > kMaxExperts || n_out % kRL != 0 || K % 128 != 0 || ldx % 8 != 0) return false;
     cudaStream_t st = (cudaStream_t) stream;
     Args a{};
-    a.t = tabs(st);
+    a.t = tables;
     a.W = (const uint8_t*) W;
     a.X = (const uint4*) X;
     a.Y = Y;

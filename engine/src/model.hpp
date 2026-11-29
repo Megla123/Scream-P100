@@ -4,10 +4,12 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "gguf.hpp"
+#include "model_layers.hpp"
 
 namespace fnx {
 
@@ -73,7 +75,8 @@ constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
 
-inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
+inline constexpr scream::PeriodicLayerLayout layer_layout{4};
+inline constexpr bool is_attn(int l) { return layer_layout.uses_attention(l); }
 
 // Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]
 struct Q8S {
@@ -87,7 +90,7 @@ struct DW {
     uint32_t type = 0;
     int n_in = 0, n_out = 0;   // the slice's shape
     size_t row_bytes = 0;
-    Q8S s;                     // dense Q8_0 matrices: the split layout instead of p (see Up::dense)
+    Q8S s;                     // dense Q8_0 matrices: the split layout instead of p
     // routed experts with some kept in RAM: a device table of where each expert's matrix is now, a VRAM slot of the
     // card's ExpertCache or its copy in mapped page-locked host memory; null: expert e at p + e * stride
     const char* const* ep = nullptr;
@@ -220,12 +223,10 @@ struct CardW {
     ExpertCache ec;                    // n_slots 0: every routed expert in VRAM at its DW's p
     std::vector<const char*> ec_host_gu, ec_host_dn;   // ec.host_gu / host_dn on the host (null: a permanent expert)
     std::vector<int> ec_owner0, ec_slot0;   // ec.owner / slot_of as loaded (an arena engine starts from them again)
-    std::vector<void*> expert_mem;     // what Model::place_experts allocated (freed by free_experts)
     size_t expert_bytes = 0;
     // FNX_EXPERT_DYN_GIB: where each permanent expert's gate|up and down sit in VRAM ([NL * NEXP], null: not permanent), their blocks
     // (one gate|up and one down a layer, uploaded as the layer loads) and bytes
     std::vector<const char*> perm_gu, perm_dn;
-    std::vector<void*> perm_mem;
     size_t perm_bytes = 0;
 };
 
@@ -295,6 +296,7 @@ struct Model {
     bool kept(int g) const { return keep.empty() || keep[(size_t) g] != 0; }
     void load_expert_mask();   // reads FNX_EXPERT_MASK once (unset: keep stays empty)
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
+    ~Model();
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
     void choose_residency();
     // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its
@@ -304,6 +306,10 @@ struct Model {
     std::string image() const;          // HOLD: the cards' tables for a worker
     // ATTACH: the holder's tables, every address in them moved to where store mapped the holder's memory
     void restore(const std::string& image, const Store& store);
+
+private:
+    struct Resources;
+    std::unique_ptr<Resources> resources_;
 };
 
 }  // namespace fnx

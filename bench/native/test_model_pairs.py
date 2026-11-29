@@ -1,0 +1,180 @@
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from model_pairs import (assert_unbound, comparison, group_comparison, launch_artifacts,
+                         main, origin, stop_listener, workload_contract)
+
+
+class ModelPairsTest(unittest.TestCase):
+    def report(self, elapsed, rate, digest="known"):
+        return {"cases": [{
+            "name": "case", "output_sha256": digest, "finish": "length", "elapsed_s": elapsed,
+            "prefill_tokens_per_s": rate, "prompt_tokens": 10, "completion_tokens": 4, "cached_tokens": 0,
+        }]}
+
+    def test_latency_and_throughput_have_opposite_directions(self):
+        pairs = [(self.report(1, 100), self.report(2, 50))] * 7
+        case = comparison(pairs)["case"]
+        self.assertEqual(case["correctness"], "exact")
+        self.assertEqual(case["timings"]["elapsed_s"]["status"], "slower")
+        self.assertEqual(case["timings"]["prefill_tokens_per_s"]["status"], "slower")
+
+    def test_unmatched_output_withholds_timing(self):
+        case = comparison([(self.report(1, 100), self.report(1, 100, "other"))])["case"]
+        self.assertEqual(case["correctness"], "mismatch")
+        self.assertEqual(case["timings"], {})
+        self.assertIn("elapsed_s", case["diagnostic_timings"])
+        self.assertTrue(case["response_signature"])
+        candidate = self.report(1, 100, "other")
+        candidate["cases"][0]["cached_tokens"] = 5
+        changed_work = comparison([(self.report(1, 100), candidate)])["case"]
+        self.assertNotIn("diagnostic_timings", changed_work)
+
+    def test_unmatched_or_missing_work_withholds_timing(self):
+        original = self.report(1, 100)
+        original["cases"][0].update(drafts_offered=5, drafts_accepted=2)
+        candidate = self.report(1, 100)
+        candidate["cases"][0].update(drafts_offered=0, drafts_accepted=0)
+        case = comparison([(original, candidate)])["case"]
+        self.assertTrue(case["output_matches"])
+        self.assertEqual(case["correctness"], "mismatch")
+        self.assertIsNone(case["work_counts"])
+        self.assertEqual(case["timings"], {})
+        self.assertNotIn("diagnostic_timings", case)
+
+        del candidate["cases"][0]["drafts_accepted"]
+        case = comparison([(original, candidate)])["case"]
+        self.assertEqual(case["correctness"], "missing_work_counts")
+        self.assertEqual(case["missing_work_counts"], ["drafts_accepted"])
+
+        del original["cases"][0]["cached_tokens"]
+        case = comparison([(original, original)])["case"]
+        self.assertEqual(case["correctness"], "missing_work_counts")
+        self.assertEqual(case["missing_work_counts"], ["cached_tokens"])
+        self.assertIsNone(case["work_counts"])
+
+    def test_workload_contract_tracks_settings_and_ignores_candidate_binary_location(self):
+        first = {
+            "url": "http://127.0.0.1:54891", "requests": "requests.json",
+            "baseline": {"argv": ["/baseline", "--context", "1024"]},
+            "candidate": {"argv": ["/first/scream-p100", "--context", "1024"]},
+        }
+        later = {**first, "candidate": {"argv": ["/later/scream-p100", "--context", "1024"]}}
+        changed = {**later, "candidate": {"argv": ["/later/scream-p100", "--context", "2048"]}}
+        self.assertEqual(workload_contract(first, False), workload_contract(later, False))
+        self.assertNotEqual(workload_contract(first, False), workload_contract(changed, False))
+        self.assertEqual(workload_contract(first, True), workload_contract(changed, True))
+
+    def test_workload_contract_detects_a_changed_configuration_file(self):
+        with TemporaryDirectory() as directory:
+            recipe = Path(directory) / "cookbook.json"
+            recipe.write_text('{"settings":{"context":1024}}')
+            plan = {
+                "candidate": {"argv": ["/later/scream-p100", "--config=cookbook.json"], "cwd": directory},
+                "baseline": {"argv": ["/baseline", "--context", "1024"]},
+            }
+            old = workload_contract(plan, False)
+            control = workload_contract(plan, True)
+            recipe.write_text('{"settings":{"context":2048}}')
+            self.assertNotEqual(old, workload_contract(plan, False))
+            self.assertEqual(control, workload_contract(plan, True))
+
+    def test_workload_contract_uses_baseline_artifact_contents(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = root / "runner"
+            worker = root / "worker"
+            runner.write_text("#!/bin/sh\nexit 0\n")
+            runner.chmod(0o700)
+            worker.write_bytes(b"original native worker")
+            baseline = {"argv": ["runner"], "cwd": directory, "env": {"PATH": "."}, "artifacts": ["worker"]}
+            first = {"baseline": baseline, "candidate": {"argv": ["/first/scream-p100"], "artifacts": ["/first/helper"]}}
+            later = {**first, "candidate": {"argv": ["/next/scream-p100"], "artifacts": ["/next/helper"]}}
+            manifest = launch_artifacts(baseline)
+            self.assertEqual(set(manifest), {str(runner), str(worker)})
+            contract = workload_contract(first, False, manifest)
+            self.assertEqual(contract, workload_contract(later, False, manifest))
+            worker.write_bytes(b"rebuilt baseline with a different worker")
+            self.assertNotEqual(contract, workload_contract(first, False, launch_artifacts(baseline)))
+
+    def test_replaced_native_module_rejects_the_benchmark_round(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "scream-p100"
+            module = root / "strata.so"
+            plan_path = root / "plan.json"
+            requests = root / "requests.json"
+            results = root / "results"
+            binary.touch()
+            module.write_bytes(b"initial module")
+            requests.write_text("[]")
+            baseline = {"argv": [str(binary)]}
+            candidate = {"argv": [str(binary)], "artifacts": [str(module)]}
+            plan = {"url": "http://127.0.0.1:54891", "model": "test", "devices": "GPU-test",
+                    "requests": requests.name, "baseline": baseline, "candidate": candidate}
+            plan_path.write_text(json.dumps(plan))
+
+            @contextmanager
+            def fake_listener(spec, *_):
+                yield 1, 0.5
+                if spec == candidate:
+                    module.write_bytes(b"replaced module")
+
+            with (patch("model_pairs.listener", fake_listener), patch("model_pairs.output", return_value="GPU"),
+                  patch("model_pairs.parity.request_sequence", return_value=[]), patch("model_pairs.parity.capture"),
+                  patch("model_pairs.parity.compare") as compare_captures):
+                with self.assertRaisesRegex(RuntimeError, "candidate launch artifacts changed during round 1"):
+                    main([str(plan_path), str(results), "--rounds", "2"])
+            compare_captures.assert_not_called()
+            self.assertFalse((results / "report.json").exists())
+
+    def test_group_throughput_requires_matching_outputs_and_counts(self):
+        def group(elapsed, digest="known"):
+            report = self.report(elapsed, 100, digest)
+            report["concurrency"] = 2
+            report["cases"].append({**report["cases"][0], "name": "second"})
+            report["groups"] = [{"request_count": 2, "elapsed_s": elapsed}]
+            return report
+
+        pairs = [(group(2), group(1))] * 7
+        stats = group_comparison(pairs, comparison(pairs))["batch-1"]["timings"]["completion_tokens_per_s"]
+        self.assertEqual(stats["candidate_median"], 8)
+        self.assertEqual(stats["status"], "faster")
+        different = [(group(2), group(1, "changed"))]
+        changed = group_comparison(different, comparison(different))["batch-1"]
+        self.assertEqual(changed["correctness"], "mismatch")
+        self.assertIn("completion_tokens_per_s", changed["diagnostic_timings"])
+
+    def test_listener_port_must_be_free_and_loopback(self):
+        with self.assertRaises(ValueError):
+            origin("http://192.0.2.1:54891")
+        with socket.socket() as net:
+            net.bind(("127.0.0.1", 0))
+            net.listen()
+            with self.assertRaisesRegex(RuntimeError, "occupied"):
+                assert_unbound(*net.getsockname())
+
+    def test_listener_can_stop_child_in_its_own_session(self):
+        script = """
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+print(child.pid, flush=True)
+time.sleep(30)
+"""
+        with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
+                              text=True, start_new_session=True) as process:
+            fd = os.pidfd_open(int(process.stdout.readline()))
+            try:
+                stop_listener(process, 3)
+                self.assertEqual(select.select([fd], [], [], 3)[0], [fd])
+            finally:
+                os.close(fd)

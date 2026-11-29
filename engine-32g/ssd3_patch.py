@@ -60,9 +60,9 @@ rep("model.cpp",
     "            ec.prev = put<int>(pv.data(), pv.size() * sizeof(int));\n"
     "        }\n")
 rep("model.cpp",
-    "static_assert(sizeof(CardW) == 1008, \"CardW changed: put what load_card stores in card_fields, then update this size\");\n",
+    "static_assert(sizeof(CardW) == 960, \"CardW changed: put what load_card stores in card_fields, then update this size\");\n",
     "// 1016: ssd3_patch.py's ExpertCache::prev (the ExpertCache is the worker's: Model::place_experts makes it, not card_fields)\n"
-    "static_assert(sizeof(CardW) == 1016, \"CardW changed: put what load_card stores in card_fields, then update this size\");\n")
+    "static_assert(sizeof(CardW) == 968, \"CardW changed: put what load_card stores in card_fields, then update this size\");\n")
 rep("p100_dma_box.cuh",
     "    DmaEnt ent[DMA_MAX];\n",
     "    DmaEnt ent[DMA_MAX];\n"

@@ -37,6 +37,7 @@
 
 #include "../src/engine.hpp"
 #include "batch_check.hpp"
+#include "image_embeddings.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
 
@@ -127,28 +128,22 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
     std::vector<float> img_rows;
     std::vector<fnx::Engine::Image> imgs;
     if (const char* sv = std::getenv("FNX_IMAGES")) {
-        std::FILE* f = std::fopen(sv, "rb");
-        if (!f) { std::perror(sv); return 1; }
-        std::vector<std::array<int, 4>> recs;   // n, nx, ny, first row
-        int32_t h[5];
-        while (std::fread(h, 4, 5, f) == 5) {
-            if (h[0] != 0x31455653 || h[4] != fnx::N) { std::fprintf(stderr, "%s: not strata-vision records of width %d\n", sv, fnx::N); return 1; }
-            const size_t off = img_rows.size();
-            img_rows.resize(off + (size_t) h[1] * fnx::N);
-            if (std::fread(img_rows.data() + off, 4, (size_t) h[1] * fnx::N, f) != (size_t) h[1] * fnx::N) return 1;
-            recs.push_back({h[1], h[2], h[3], (int) (off / fnx::N)});
+        const int pad = (int) m.ple_image;
+        const auto pads = static_cast<size_t>(std::count(feed.begin(), feed.end(), pad));
+        std::vector<scream::ImageEmbeddingRecord> records;
+        const auto status = scream::read_sve1_embeddings(sv, fnx::N, pads, records, img_rows);
+        if (status != scream::EmbeddingRead::complete) {
+            std::fprintf(stderr, "%s: %s\n", sv, scream::embedding_error(status, fnx::N, sv).c_str());
+            return 1;
         }
-        std::fclose(f);
-        size_t k = 0;
-        for (size_t i = 0; i < feed.size();) {
-            if (feed[i] != (int) m.ple_image) { ++i; continue; }
-            if (k >= recs.size()) { std::fprintf(stderr, "more images in the prompt than in %s\n", sv); return 1; }
-            const auto& r = recs[k];
-            for (int j = 0; j < r[0]; ++j) feed[i + j] = fnx::Engine::IMAGE_TOK + (int) k * 65536 + j;
-            imgs.push_back(fnx::Engine::Image{(int) i, r[0], r[1], r[2], img_rows.data() + (size_t) r[3] * fnx::N});
-            i += r[0];
-            ++k;
-        }
+        const auto error = scream::map_image_prompt(feed, pad, records, [](size_t) {},
+            [&](size_t pos, const scream::ImageEmbeddingRecord& image, size_t index) {
+                for (int row = 0; row < image.rows; ++row)
+                    feed[pos + row] = fnx::Engine::IMAGE_TOK + (int) index * 65536 + row;
+                imgs.push_back(fnx::Engine::Image{(int) pos, image.rows, image.grid_x, image.grid_y,
+                                                  img_rows.data() + image.value_offset});
+            });
+        if (!error.empty()) { std::fprintf(stderr, "%s: %s\n", sv, error.c_str()); return 1; }
         e.set_images(imgs);
         std::fprintf(stderr, "logits: %zu image(s)\n", imgs.size());
     }
@@ -679,7 +674,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
                 sess.read(p, st);
                 bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), p);
             }
-            std::vector<int> got((size_t) nl, 0);
+            std::vector<scream::OutputBudget> outputs((size_t) nl, {n});
             std::vector<bool> ended((size_t) nl, false);
             int windows = 0, rows = 0, full = 0, full_rows = 0;
             long lane_windows = 0, full_tokens = 0;   // the windows each lane was in, summed; the tokens of windows with every lane
@@ -687,17 +682,22 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             long full_calls = 0, full_captures = 0;
             for (;;) {
                 std::vector<fnx::BatchLane*> ls;
-                std::vector<int> idx, limit;
+                std::vector<int> idx;
+                std::vector<fnx::BatchDecoder::LaneWindow> batch;
                 for (int r = 0; r < nl; ++r)
-                    if (!ended[(size_t) r] && got[(size_t) r] < n) {
+                    if (!ended[(size_t) r] && !outputs[(size_t) r].exhausted()) {
                         ls.push_back(&bl[(size_t) r]);
                         idx.push_back(r);
-                        limit.push_back(n - got[(size_t) r]);
+                        batch.push_back({bl[(size_t) r], outputs[(size_t) r]});
                     }
                 if (ls.empty()) break;
                 fnx::BatchDecoder::fit(ls);
+                const auto out = dec.window(batch, [](int, int) {});
                 long emitted = 0;
-                const auto out = dec.window(ls, limit, [&](int i, int) { ++got[(size_t) idx[(size_t) i]], ++emitted; });
+                for (size_t i = 0; i < out.size(); ++i) {
+                    emitted += out[i].rows;
+                    if (out[i].finish == fnx::Finish::stop) ended[(size_t) idx[i]] = true;
+                }
                 ms += dec.last_ms;
                 verify_ms += dec.last_verify_ms;
                 ++windows;
@@ -708,12 +708,10 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
                     full_verify += dec.last_verify_ms, full_draft += dec.last_draft_ms, full_calls += dec.last_calls;
                     if (e.last_capture_ms > 0) ++full_captures, full_capture += e.last_capture_ms;
                 }
-                for (size_t i = 0; i < out.size(); ++i)
-                    if (out[i].eos) ended[(size_t) idx[i]] = true;
             }
             if (run == 0) continue;
             long tokens = 0, offered = 0, accepted = 0;
-            for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
+            for (int r = 0; r < nl; ++r) tokens += outputs[(size_t) r].emitted, offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
             std::printf("bdecode %d lanes: every lane in: %.1f tok/s, %.2f rows and %.2f ms a window (%d windows); overall %ld tokens, "
                         "%.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
                         nl, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0, full ? full_ms / full : 0.0,

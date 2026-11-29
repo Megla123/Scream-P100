@@ -41,15 +41,15 @@ public:
     BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos, BatchDrafts mode);
     // the lanes' drafts cut until the window holds at most MAXT rows, from the lane with the most
     static void fit(const std::vector<BatchLane*>& lanes);
-    struct Emitted {
-        int n = 0;          // tokens emitted
-        bool eos = false;   // the last ended the reply
+    struct LaneWindow {
+        BatchLane& lane;
+        scream::OutputBudget& output;
     };
-    // one window over the lanes (distinct, each with its rows as they stand): each emits (emit(i, token)) its accepted
-    // drafts' successors in order, up to limit[i] tokens or an end-of-reply; the engine keeps every emitted token but each
-    // lane's last. Then each lane still going (neither at an end-of-reply nor at its limit) drafts for its next window.
-    // The engine's current lane is left as it was
-    std::vector<Emitted> window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
+    // Emit each lane's verified tokens in order up to its output limit or a stop token.
+    // The last emitted token is the lane's next input. Lanes still decoding can draft
+    // their next window. The engine preserves the current lane.
+    std::vector<scream::EmittedWindow> window(
+        const std::vector<LaneWindow>& lanes, const std::function<void(int, int)>& emit);
     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
     int last_rows = 0, last_calls = 0;
@@ -73,11 +73,11 @@ private:
     // distribution when the draft is drawn from it
     int draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
                   Dist& q);
-    void draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
+    void draft_next(const std::vector<LaneWindow>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
                     const std::vector<std::vector<int>>& got);
     // FNX_BATCH_DRAFT=1: draft_next's draft-layer steps for all the lanes in one draft-layer window each (Engine::draft_lanes): the first step of every lane, then each chain step
     // of the lanes that go on. Greedy lanes without penalties only (draft_next falls back to draft_one otherwise); the same drafts
-    void draft_batched(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
+    void draft_batched(const std::vector<LaneWindow>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
                        const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room);
     bool batched_draft_ = false;
 };

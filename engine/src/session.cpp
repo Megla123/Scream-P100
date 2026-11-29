@@ -1,5 +1,10 @@
 #include "session.hpp"
 #include "env.hpp"
+#include "speculative_sampling.hpp"
+#include "../core/prompt_cache.hpp"
+#include "../core/prefill.hpp"
+#include "../core/request_lifecycle.hpp"
+#include "prompt_lookup.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +20,6 @@ namespace fnx {
 
 namespace {
 constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
-constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
 constexpr size_t PARK_MIN = 1024;   // a conversation shorter than this is read again rather than parked
 constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
 // ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
@@ -75,12 +79,7 @@ Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s
 }
 
 int draw(const Dist& d, double u) {
-    double cum = 0.0;
-    for (size_t i = 0; i < d.ids.size(); ++i) {
-        cum += d.p[i];
-        if (u < cum) return d.ids[i];
-    }
-    return d.ids.back();
+    return scream::draw_token<false>(d.ids.data(), d.p.data(), d.ids.size(), u);
 }
 
 namespace {
@@ -155,19 +154,10 @@ int sample_token(const std::vector<std::pair<float, int>>& cand, const Sampling&
     return draw(make_dist(cand, s), unif(rng));
 }
 
-const char* finish_name(Finish f) {
-    switch (f) {
-        case Finish::stop: return "stop";
-        case Finish::length: return "length";
-        case Finish::cancel: return "cancel";
-    }
-    return "?";
-}
-
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
-    if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+    if (K_ < 0 || K_ >= MAXT) throw std::runtime_error("session: K must be 0.." + std::to_string(MAXT - 1));
+    if (LK_ < 0 || LK_ >= MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     if (!cache_) throw std::runtime_error("session: no cache");
 }
 
@@ -181,49 +171,31 @@ bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t
 void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
-    if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
+    const auto admission = scream::plan_request(prompt.size(), 0, e_.max_ctx(), 1, scream::ContextBudget::check_prompt);
+    if (!admission) throw Refused("session: the prompt does not fit the context");
     const auto t0 = std::chrono::steady_clock::now();
-    const int n = (int) prompt.size();
+    const int n = static_cast<int>(admission.prompt_rows);
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
     const bool caching = cache_->budget > 0 && hints.cache;
-    // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
-    // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
-    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
-        size_t c = 0;
-        while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
-        ck = -1;
-        if (c == toks.size()) return c;
-        size_t best = 0;
-        for (size_t i = 0; i < ckpts.size(); ++i)
-            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
-                best = ckpts[i]->tokens.size();
-                ck = (int) i;
-            }
-        return best;
+    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts) {
+        const size_t common = scream::common_token_prefix(prompt, toks, body);
+        return scream::reuse_cached_prefix(common, toks.size(), body, ckpts,
+            [](const State& ckpt) { return ckpt->tokens.size(); }, scream::ResumePolicy::full_sequence);
     };
     const std::vector<int> hist = e_.history();
-    int ck_live = -1;
-    const size_t from_live = usable(hist, live_.ckpts, ck_live);
-    int best_parked = -1, ck_parked = -1;
-    size_t from_parked = 0;
-    for (size_t i = 0; i < cache_->parked.size(); ++i) {
-        int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
-        if (u > from_parked) {
-            from_parked = u;
-            best_parked = (int) i;
-            ck_parked = ck;
-        }
-    }
+    const scream::PrefixReuse live = usable(hist, live_.ckpts);
+    const auto parked = scream::choose_parked_prefix(cache_->parked, live.rows, [&](const Conv& c) {
+        return usable(c.kv->tokens, c.ckpts);
+    });
     // the live sequence goes to host memory when the prompt leaves most of it (another conversation); held: the bytes of
     // a conversation taken out of the cache, which the room made for it still counts
     auto park_live = [&](size_t held) {
         if (caching) park_live_(held);
     };
-    if (from_parked > from_live) {
+    if (parked) {
         // out of the cache before the live sequence is parked: making room evicts by index, and could evict this one
-        Conv c = std::move(cache_->parked[(size_t) best_parked]);
-        cache_->parked.erase(cache_->parked.begin() + best_parked);
+        Conv c = std::move(cache_->parked[parked->index]);
+        cache_->parked.erase(cache_->parked.begin() + parked->index);
         size_t held = c.kv->total();
         for (const State& s : c.ckpts) held += s->total();
         park_live(held);
@@ -234,15 +206,15 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             cache_->parked.push_back(std::move(c));
             throw;
         }
-        if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
+        if (parked->reuse.checkpoint) e_.load_state(*c.ckpts[*parked->reuse.checkpoint]);
         c.kv.reset();
         live_ = std::move(c);
-        std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
+        std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", parked->reuse.rows, ms_since(t_load),
                      cache_->parked.size(), bytes_held());
-    } else if (from_live < hist.size()) {
+    } else if (live.rows < hist.size()) {
         // the checkpoint held by its State: making room for the live sequence drops live checkpoints from the front
-        const State ck = ck_live >= 0 ? live_.ckpts[(size_t) ck_live] : nullptr;
-        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live(0);
+        const State ck = live.checkpoint ? live_.ckpts[*live.checkpoint] : nullptr;
+        if (live.rows * 2 < hist.size() || hist.size() - live.rows >= DROP_PARK_MIN) park_live(0);
         if (ck) {
             e_.load_state(*ck);
         } else {
@@ -285,24 +257,19 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         for (size_t k = (at / every + 1) * every; k < body; k += every) cps.push_back(k);
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
-    cps.push_back(body);
-    size_t pos = at;
-    for (size_t end : cps) {
-        if (end > pos) {
-            std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
-            e_.on_prefill_chunk = [&, pos](int done) {
-                if (progress) progress((int) pos + done, n);
-            };
-            try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
-                e_.prefill(seg, prompt[end]);
-            } catch (...) {
-                e_.on_prefill_chunk = nullptr;
-                throw;
-            }
+    scream::prefill_with_checkpoints(at, body, cps, [&](scream::PrefillSpan<size_t> span) {
+        std::vector<int> seg(prompt.begin() + span.begin, prompt.begin() + span.end);
+        e_.on_prefill_chunk = [&, begin = span.begin](int done) {
+            if (progress) progress((int) begin + done, n);
+        };
+        try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
+            e_.prefill(seg, prompt[span.end]);
+        } catch (...) {
             e_.on_prefill_chunk = nullptr;
-            pos = end;
+            throw;
         }
-        if (end == body) break;
+        e_.on_prefill_chunk = nullptr;
+    }, [&](size_t end) {
         if (end == root) {
             bool have = false;
             for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == root && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
@@ -320,7 +287,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             }
         }
         checkpoint(live_);
-    }
+    });
     live_.len = body;
     evict(0);
     prompt_ = prompt;
@@ -426,24 +393,21 @@ std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1, int* match
 // A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
 // and the drafts are kept, a short match (new code) is mostly a coincidence
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, int* match) {
-    std::vector<int> r;
     if (match) *match = -1;
-    if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return r;
-    const size_t n0 = ctx.size() - LOOKUP_N;
-    for (size_t s = n0; s-- > 0;)
-        if (std::equal(ctx.begin() + s, ctx.begin() + s + LOOKUP_N, ctx.begin() + n0)) {
-            if (s + LOOKUP_N < ctx.size() && (d1 < 0 || ctx[s + LOOKUP_N] == d1)) {
-                int m = LOOKUP_N;
-                while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
-                const int k = std::min(lk, std::max(LOOKUP_MIN, m));
-                r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
-                if (match) *match = (int) s;
-            }
-            break;
-        }
-    // an image cell is never a draft (nor anything after it)
-    r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
-    return r;
+    if (lk <= 0 || ctx.size() <= LOOKUP_N) return {};
+    const size_t current = ctx.size() - 1;
+    const auto suffix = scream::latest_prompt_suffix(ctx.size() - LOOKUP_N, LOOKUP_N,
+        [&](size_t i) { return current - 1 - i; },
+        [&](size_t end) {
+            return std::equal(ctx.begin() + end + 1 - LOOKUP_N, ctx.begin() + end + 1,
+                              ctx.end() - LOOKUP_N);
+        });
+    if (!suffix.length || (d1 >= 0 && ctx[suffix.end + 1] != d1)) return {};
+    const int width = scream::extend_prompt_suffix(ctx.data(), current, suffix.end, LOOKUP_N, lk, [](int) { return true; });
+    if (match) *match = static_cast<int>(suffix.end + 1 - LOOKUP_N);
+    const auto begin = ctx.begin() + suffix.end + 1;
+    return {begin, scream::prompt_continuation_end(ctx, begin, std::min(lk, width),
+                                                  [](int token) { return token < Engine::IMAGE_TOK; })};
 }
 
 Finish Session::generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
@@ -452,20 +416,22 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     e_.use_lane(lane_);
     if (max_new < 1) throw std::runtime_error("session: max_new must be at least 1");
     const bool sample = s.temperature > 0.f;
-    int produced = 0;   // this call's tokens (st may carry an earlier call's)
+    scream::RequestState request;
+    request.admit(max_new);
+    auto& output = request.output;   // st may also count tokens from an earlier call
     check_sampling(s);
     const bool penalize = penalizes(s);
     const bool biased = has_bias(s);   // logit_bias: every pick from top_tokens(), greedy too
     // When sampling, MTP drafts are drawn from the draft head's own distribution at s (FNX_DRAFT_SAMPLE=0: its argmax),
     // with s's penalties applied to its logits (FNX_DRAFT_PEN=0: without). Either way the output's distribution is the
     // model's: the verify accepts a draft with min(1, p / q) and otherwise draws from max(0, p - q)
-    const bool pen_drafts = penalize && env_int("FNX_DRAFT_PEN", 1) != 0;
-    const bool samp_drafts = sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
+    const bool pen_drafts = K_ > 0 && penalize && env_int("FNX_DRAFT_PEN", 1) != 0;
+    const bool samp_drafts = K_ > 0 && sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
     // The MTP chain's length follows acceptance: per chain position, how often a draft that got there stood (decayed,
     // so it follows the text), and each round the length 1..K with the most tokens expected per ms. A round costs about
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
-    const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
+    const bool adapt = K_ > 0 && env_int("FNX_DRAFT_ADAPT", 1) != 0;
     const auto cost_env = [](const char* name, double dflt) {
         const char* v = std::getenv(name);
         return v ? std::atof(v) : dflt;
@@ -475,7 +441,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
     // a round's measured cost by its drafts, decayed as the acceptance is: a window's time follows the expert misses and the context, the constants only start it
     // (FNX_DRAFT_COST_LIVE=0: the constants alone)
-    const bool cost_live = env_int("FNX_DRAFT_COST_LIVE", 1) != 0;
+    const bool cost_live = K_ > 0 && env_int("FNX_DRAFT_COST_LIVE", 1) != 0;
     std::vector<double> cost_sum((size_t) MAXT + 1, 0.0), cost_n((size_t) MAXT + 1, 0.0);
     double chain_draft_ms = 0.0;
     const auto round_cost = [&](int k) {
@@ -526,22 +492,18 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         return d;
     };
-    Finish fin = Finish::length;
-    for (;;) {
-        if (stop && stop->load()) {
-            fin = Finish::cancel;
-            break;
-        }
+    const auto decoded = scream::decode_request(request, [&] {
+        if (stop && stop->load()) return Finish::cancel;
         // drafts that would run past the context are cut; a window must fit at least its first row
         const int room = e_.max_ctx() - e_.pos() - 1;
-        if (room < 0) break;
+        if (room < 0) return Finish::length;
         if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
         std::vector<int> rows{x};
         rows.insert(rows.end(), drafts.begin(), drafts.end());
         const int p = e_.pos();
         const auto tv = std::chrono::steady_clock::now();
         std::vector<int> o = e_.verify(rows);
-        if (produced == 0) {   // FNX_DUMP_FIRST_LOGITS=PATH (diagnostics): the full-vocabulary logits of each request's first token to PATH.<n> (float32)
+        if (output.emitted == 0) {   // FNX_DUMP_FIRST_LOGITS=PATH (diagnostics): the full-vocabulary logits of each request's first token to PATH.<n> (float32)
             static const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
             static int dump_n = 0;
             if (dump) {
@@ -562,7 +524,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.verify_gpu_ms += e_.last_gpu_ms;
         st.launch_ms += e_.last_launch_ms;
         st.embed_ms += e_.last_embed_ms;
-        int n = 1;
+        int n;
         if (!sample) {
             if (biased) {   // the greedy pick after the list: each row's best biased logit (verify()'s argmax is without it)
                 Engine::Penalties pen;
@@ -570,7 +532,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 const auto cand = e_.top_tokens((int) rows.size(), pen);
                 for (size_t j = 0; j < rows.size(); ++j) o[j] = cand[j][0].second;
             }
-            while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
+            n = 1 + scream::matched_draft_prefix(rows.data(), o.data(), static_cast<int>(rows.size()));
         } else {
             // speculative sampling: draft rows[j + 1], drawn from q_j (a fixed draft: q_j is all on it), stands with
             // probability min(1, p_j / q_j); else row j's token is drawn from max(0, p_j - q_j) normalized, and the window
@@ -585,31 +547,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 }
             }
             const auto cand = e_.top_tokens(T, pen);
-            for (n = 0; n < T; ++n) {
-                Dist d = make_dist(cand[n], s);
-                if (n + 1 < T) {
-                    const int dr = rows[n + 1];
-                    const Dist& q = qs[(size_t) n];
-                    const bool fixed = q.ids.empty();
-                    if (unif(rng) * (fixed ? 1.0 : q.prob(dr)) < d.prob(dr)) {
-                        o[n] = dr;
-                        continue;
-                    }
-                    const Dist p0 = d;
-                    double rest = 0.0;
-                    for (size_t i = 0; i < d.ids.size(); ++i) {
-                        const double qi = fixed ? (d.ids[i] == dr ? 1.0 : 0.0) : q.prob(d.ids[i]);
-                        d.p[i] = std::max(0.0, d.p[i] - qi);
-                        rest += d.p[i];
-                    }
-                    // p <= q everywhere means p == q, where a draft is never rejected but by rounding: draw from p
-                    if (rest > 1e-12) for (double& v : d.p) v /= rest;
-                    else d = p0;
-                }
-                o[n] = draw(d, unif(rng));
-                ++n;
-                break;
-            }
+            n = sample_speculative_window(rows.data(), T, o.data(), qs, rng, unif,
+                                          [&](int row) { return make_dist(cand[row], s); });
         }
         if (mtp_round) {   // chain position j was reached if every draft before it stood
             const int acc = n - 1;
@@ -619,21 +558,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
         }
         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted
-        int used = 0;
-        bool done = false;
-        for (int j = 0; j < n && !done; ++j) {
-            emit(o[j]);
-            ++used;
+        const auto emitted = scream::emit_verified_window(output, o.data(), n, [&](int, int token) {
+            emit(token);
             ++st.generated;
-            ++produced;
-            if (is_eos(o[j])) {
-                fin = Finish::stop;
-                done = true;
-            } else if (produced >= max_new) {
-                fin = Finish::length;
-                done = true;
-            }
-        }
+        }, [&](int, int token) { return is_eos(token) ? Finish::stop : Finish::running; });
+        const int used = emitted.rows;
         const auto tc = std::chrono::steady_clock::now();
         e_.commit(used);
         st.commit_ms += ms_since(tc);
@@ -642,27 +571,30 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
-        if (done) break;
-        // the draft layer reads the kept rows either way (its cells stay current for later turns)
+        if (emitted.finish != Finish::running) return emitted.finish;
+        // An attached draft layer reads kept rows even when speculation is disabled for a reference run.
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
-        if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
+        int d1 = -1;   // without MTP, lookup can propose the first draft
         Dist q1;
-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
+        if (K_ > 0)
+            d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
         mtp_round = false;
         if (!speculate) {
             drafts.clear(), qs.clear();
-            continue;
+            return Finish::running;
         }
         int match = -1;
         drafts = lookup(ctx, d1, &match);
         qs.assign(drafts.size(), Dist{});
-        if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
+        if (!drafts.empty()) {
             ++st.lookup_rounds;
             // memo_patch.py: the window's row 0 is x = ctx.back(), the run's third token (position match + 2), its drafts the ones after
             if (match >= 0) e_.memo_src(match + LOOKUP_N - 1);
             qs[0] = std::move(q1);
-            continue;
+            return Finish::running;
         }
+        if (K_ == 0) return Finish::running;
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
@@ -676,12 +608,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
             qs.push_back(std::move(q));
         }
-    }
+        return Finish::running;
+    });
     prompt_.clear();
     timing_ = nullptr;
     st.decode_ms = ms_since(t0);
     e_.noc_report();   // memo_patch.py
-    return fin;
+    return decoded.finish;
 }
 
 }  // namespace fnx

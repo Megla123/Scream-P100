@@ -13,6 +13,7 @@
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
+#include "../core/prefill.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -971,10 +972,10 @@ void Engine::prefill_alloc() {
         Pf* p = new Pf;
         ckb(cublasCreate(&p->blas), "create");
         {
-            const int d = current_card();
+            const int d = scream::current_cuda_device();
             cublasHandle_t h = p->blas;
-            own([d, h] { cudaSetDevice(d); cublasDestroy(h); });
-            own([p] { delete p; });
+            resources_.own_on_device(d, [h] { cublasDestroy(h); });
+            resources_.own([p] { delete p; });
         }
         ckb(cublasSetStream(p->blas, b.st), "stream");
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
@@ -1037,7 +1038,7 @@ void Engine::prefill_alloc() {
             rec_set(dry), phase = std::max(phase, dry.off), dry.off = 0;
             ple_set(dry), phase = std::max(phase, dry.off);
         }
-        char* region = big.fits(phase) ? big.take<char>(phase) : palloc<char>(phase);
+        char* region = big.fits(phase) ? big.take<char>(phase) : palloc<char>(resources_, phase);
         for (auto set : {0, 1, 2, 3}) {
             Arena a{region, phase};
             if (set == 0) ffn_set(a);
@@ -1045,59 +1046,59 @@ void Engine::prefill_alloc() {
             else if (set == 2) rec_set(a);
             else ple_set(a);
         }
-        auto from_big = [&](size_t floats) { return big.fits(floats * sizeof(float)) ? big.take<float>(floats) : palloc<float>(floats); };
+        auto from_big = [&](size_t floats) { return big.fits(floats * sizeof(float)) ? big.take<float>(floats) : palloc<float>(resources_, floats); };
         p->up32 = from_big(std::max<size_t>((size_t) pf_c_ * D, (size_t) pf_c_ * NQH * 2 * HD / 2 + 16));
         p->xf = from_big((size_t) pf_c_ * D);
         p->bo_a = from_big((size_t) pf_c_ * N);
         p->widx = from_big((size_t) qsa_rows() * N);
-        p->wh = palloc<__half>(PF_WH);
-        p->xh = palloc<__half>((size_t) pf_c_ * D);
-        p->R = palloc<float>((size_t) pf_c_ * D);
-        p->rs = palloc<float>((size_t) pf_c_ * HC);
-        p->lo32 = palloc<float>((size_t) pf_c_ * LR);
-        p->lo16 = palloc<__half>((size_t) pf_c_ * LR);
-        p->mixed = palloc<float>((size_t) pf_c_ * N);
-        p->bo_f = palloc<float>((size_t) pf_c_ * N);
-        p->inj_a = palloc<float>((size_t) pf_c_ * HC);
-        p->inj_f = palloc<float>((size_t) pf_c_ * HC);
+        p->wh = palloc<__half>(resources_, PF_WH);
+        p->xh = palloc<__half>(resources_, (size_t) pf_c_ * D);
+        p->R = palloc<float>(resources_, (size_t) pf_c_ * D);
+        p->rs = palloc<float>(resources_, (size_t) pf_c_ * HC);
+        p->lo32 = palloc<float>(resources_, (size_t) pf_c_ * LR);
+        p->lo16 = palloc<__half>(resources_, (size_t) pf_c_ * LR);
+        p->mixed = palloc<float>(resources_, (size_t) pf_c_ * N);
+        p->bo_f = palloc<float>(resources_, (size_t) pf_c_ * N);
+        p->inj_a = palloc<float>(resources_, (size_t) pf_c_ * HC);
+        p->inj_f = palloc<float>(resources_, (size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
         if (p->moe_q8) {
-            p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
-            q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>((size_t) pf_c_ * N), palloc<float>((size_t) pf_c_ * N / 32));
+            p->xq = palloc<uint8_t>(resources_, (size_t) pf_c_ * q8_1_bytes(N));
+            q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>(resources_, (size_t) pf_c_ * N), palloc<float>(resources_, (size_t) pf_c_ * N / 32));
             const void* q = p->xq;
-            own([q] { q8_untwin(q); });
+            resources_.own([q] { q8_untwin(q); });
         }
-        p->logits = palloc<float>((size_t) pf_c_ * (NEXP + 1));
-        p->router32 = palloc<float>((size_t) (NEXP + 1) * N);
-        p->topw = palloc<float>((size_t) pf_c_ * TOPK);
-        p->topi = palloc<int>((size_t) pf_c_ * TOPK);
-        p->cnt = palloc<int>(NEXP);
-        p->jbase = palloc<int>(NEXP);
-        p->njobs = palloc<int>(2);
-        p->jobs_gu = palloc<BigJob>(pf_jobs_);
-        p->jobs_dn = palloc<BigJob>(pf_jobs_);
-        p->ple_emb = palloc<float>((size_t) pf_c_ * N);
-        p->ctl = palloc<int>((size_t) (1 + (pf_c_ / MAXT)) * 2);
+        p->logits = palloc<float>(resources_, (size_t) pf_c_ * (NEXP + 1));
+        p->router32 = palloc<float>(resources_, (size_t) (NEXP + 1) * N);
+        p->topw = palloc<float>(resources_, (size_t) pf_c_ * TOPK);
+        p->topi = palloc<int>(resources_, (size_t) pf_c_ * TOPK);
+        p->cnt = palloc<int>(resources_, NEXP);
+        p->jbase = palloc<int>(resources_, NEXP);
+        p->njobs = palloc<int>(resources_, 2);
+        p->jobs_gu = palloc<BigJob>(resources_, pf_jobs_);
+        p->jobs_dn = palloc<BigJob>(resources_, pf_jobs_);
+        p->ple_emb = palloc<float>(resources_, (size_t) pf_c_ * N);
+        p->ctl = palloc<int>(resources_, (size_t) (1 + (pf_c_ / MAXT)) * 2);
         p->ring_sm = env_int("FNX_PF_RING_SM", 0) != 0;   // strata-split: the chunk sums go through host memory on the copy engines; FNX_PF_RING_SM=1 is the GPU-thread ring (slower, kept as the fallback path)
         p->ring = b.ring;
         if (p->ring_sm) {   // ~140 MB a card at 1,024 rows a chunk
             p->ring.f32 = false;   // HOSTRING: the prompt path's sums are fp16 on every count; FNX_RING_F32 is the decode ring's
             p->ring.rows = pf_c_;
-            p->ring.in = hpalloc<unsigned long long>(ring_in_words(pf_c_));
-            p->ring.ag = hpalloc<unsigned long long>(ring_ag_words(pf_c_));
-            p->ring.flags = hpalloc<unsigned>(ring_flag_words());
+            p->ring.in = hpalloc<unsigned long long>(resources_, ring_in_words(pf_c_));
+            p->ring.ag = hpalloc<unsigned long long>(resources_, ring_ag_words(pf_c_));
+            p->ring.flags = hpalloc<unsigned>(resources_, ring_flag_words());
         }
         {
             PfRing& r = p->ring_ce;
             const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD * N;   // a card's share of the rows
-            r.send = palloc<__half>(share);
+            r.send = palloc<__half>(resources_, share);
             for (int k = 0; k < 2; ++k) {
-                for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = hpalloc<__half>(share);   // a slot per reduce hop
-                r.ag[k] = hpalloc<__half>((size_t) pf_c_ * N);
-                for (int h = 0; h < NCARD - 1; ++h) r.din[h][k] = palloc<__half>(share);
-                r.dag[k] = palloc<__half>((size_t) pf_c_ * N);
+                for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = hpalloc<__half>(resources_, share);   // a slot per reduce hop
+                r.ag[k] = hpalloc<__half>(resources_, (size_t) pf_c_ * N);
+                for (int h = 0; h < NCARD - 1; ++h) r.din[h][k] = palloc<__half>(resources_, share);
+                r.dag[k] = palloc<__half>(resources_, (size_t) pf_c_ * N);
             }
-            r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
+            r.flags = hpalloc<unsigned>(resources_, 2 * PF_RING_STEPS);
         }
         p->dev = b.dev;
 #if FNX_HIP
@@ -1109,10 +1110,10 @@ void Engine::prefill_alloc() {
         }
 #endif
         p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
-        p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
+        p->apart[1] = palloc<float>(resources_, NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
         for (int s = 0; s < 2; ++s) {
-            p->arecv[s] = hpalloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
-            p->aflags[s] = hpalloc<unsigned>(ATT_FLAG_ROWS * ATT_PIECES_MAX);   // [slot][piece]
+            p->arecv[s] = hpalloc<float>(resources_, (NCARD - 1) * attn_prompt_block_floats(pf_c_));
+            p->aflags[s] = hpalloc<unsigned>(resources_, ATT_FLAG_ROWS * ATT_PIECES_MAX);   // [slot][piece]
         }
         if (const char* ap = std::getenv("FNX_PF_ATT_PIECES")) {
             char* end = nullptr;
@@ -1123,11 +1124,11 @@ void Engine::prefill_alloc() {
         }
         for (cudaEvent_t& e : p->ev_piece) {
             ckc(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
-            own_event(e);
+            resources_.event(e);
         }
         for (cudaEvent_t& e : p->ev_j) {
             ckc(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
-            own_event(e);
+            resources_.event(e);
         }
 #if FNX_HIP
         // HIP: the copy-engine receive is opt-in (FNX_PF_DMA=1, see r.dma above: a DMA read of a peer's host stores was not always complete on gfx1201), so the attention
@@ -1138,14 +1139,14 @@ void Engine::prefill_alloc() {
 #endif
         if (p->attn_dma) {
             for (int s2 = 0; s2 < 2; ++s2) {
-                p->arecv_dev[s2] = palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
+                p->arecv_dev[s2] = palloc<float>(resources_, (NCARD - 1) * attn_prompt_block_floats(pf_c_));
                 ckc(cudaEventCreateWithFlags(&p->ev_r[s2], cudaEventDisableTiming), "event");
-                own_event(p->ev_r[s2]);
+                resources_.event(p->ev_r[s2]);
                 ckc(cudaEventCreateWithFlags(&p->ev_m[s2], cudaEventDisableTiming), "event");
-                own_event(p->ev_m[s2]);
+                resources_.event(p->ev_m[s2]);
             }
             ckc(cudaStreamCreateWithFlags(&p->st3, cudaStreamNonBlocking), "stream");
-            own_stream(p->st3);
+            resources_.stream(p->st3);
         }
         p->Rk[0] = p->R, p->bofk[0] = p->bo_f, p->injfk[0] = p->inj_f, p->ctlk[0] = p->ctl, p->boak[0] = p->bo_a,
         p->injak[0] = p->inj_a;
@@ -1154,41 +1155,41 @@ void Engine::prefill_alloc() {
             if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
             p->pass = (int) pass;
             for (int k = 1; k < p->pass; ++k) {
-                p->Rk[k] = palloc<float>((size_t) pf_c_ * D);
-                p->bofk[k] = palloc<float>((size_t) pf_c_ * N);
-                p->injfk[k] = palloc<float>((size_t) pf_c_ * HC);
-                p->ctlk[k] = palloc<int>((size_t) (1 + (pf_c_ / MAXT)) * 2);
-                p->boak[k] = palloc<float>((size_t) pf_c_ * N);
-                p->injak[k] = palloc<float>((size_t) pf_c_ * HC);
+                p->Rk[k] = palloc<float>(resources_, (size_t) pf_c_ * D);
+                p->bofk[k] = palloc<float>(resources_, (size_t) pf_c_ * N);
+                p->injfk[k] = palloc<float>(resources_, (size_t) pf_c_ * HC);
+                p->ctlk[k] = palloc<int>(resources_, (size_t) (1 + (pf_c_ / MAXT)) * 2);
+                p->boak[k] = palloc<float>(resources_, (size_t) pf_c_ * N);
+                p->injak[k] = palloc<float>(resources_, (size_t) pf_c_ * HC);
             }
             p->overlap = !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0;
             if (p->overlap) {
                 ckc(cudaStreamCreateWithFlags(&p->ring_st, cudaStreamNonBlocking), "ring stream");
-                own_stream(p->ring_st);
+                resources_.stream(p->ring_st);
                 for (int k = 0; k < PF_PASS; ++k)
                     for (cudaEvent_t* e : {&p->ev_go[k], &p->ev_ra[k], &p->ev_rf[k]}) {
                         ckc(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
-                        own_event(*e);
+                        resources_.event(*e);
                     }
             }
         }
         if (g_lat_split) {   // edge0_patch6.py (FNX_LAT_SPLIT): the latent halves' host rows (a chunk of half rows, two sets) and flags
-            for (int k = 0; k < 2; ++k) p->lhb[k] = hpalloc<__half>((size_t) pf_c_ * LAT_HW);
-            p->lflags = hpalloc<unsigned>(4);
+            for (int k = 0; k < 2; ++k) p->lhb[k] = hpalloc<__half>(resources_, (size_t) pf_c_ * LAT_HW);
+            p->lflags = hpalloc<unsigned>(resources_, 4);
         }
         // FNX_PF_SP (idea 58, sp_patch.py): a second mixed, the gathers' host rows (half a chunk of rows of D, two sets), flags, stream
         if (env_int("FNX_PF_SP", 0) != 0 && NCARD == 2 && p->overlap && !p->ring_sm) {
             p->sp = true;
             p->mixk[0] = p->mixed;
-            p->mixk[1] = palloc<float>((size_t) pf_c_ * N);
-            for (int k = 0; k < 2; ++k) p->ghb[k] = hpalloc<float>((size_t) (pf_c_ + 1) / 2 * D);
-            p->gflags = hpalloc<unsigned>(4);
+            p->mixk[1] = palloc<float>(resources_, (size_t) pf_c_ * N);
+            for (int k = 0; k < 2; ++k) p->ghb[k] = hpalloc<float>(resources_, (size_t) (pf_c_ + 1) / 2 * D);
+            p->gflags = hpalloc<unsigned>(resources_, 4);
             ckc(cudaStreamCreateWithFlags(&p->ag_st, cudaStreamNonBlocking), "gather stream");
-            own_stream(p->ag_st);
+            resources_.stream(p->ag_st);
             for (int k = 0; k < PF_PASS; ++k)
                 for (cudaEvent_t* e : {&p->ev_hcd[k], &p->ev_agd[k]}) {
                     ckc(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
-                    own_event(*e);
+                    resources_.event(*e);
                 }
             std::fprintf(stderr, "fnx: FNX_PF_SP: card %d reads hc on its ring part of a chunk's rows (passes of 2 chunks and more)\n", c);
         }
@@ -1197,20 +1198,20 @@ void Engine::prefill_alloc() {
             if (stage_rows < 0 || stage_rows > INT32_MAX)
                 throw std::runtime_error("FNX_PF_STAGE_ROWS: want tokens >= 0, got " + std::to_string(stage_rows));
             p->stage_rows = (int) stage_rows;
-            p->ep_gu = (const char**) palloc<char*>((size_t) NL * NEXP);
-            p->ep_dn = (const char**) palloc<char*>((size_t) NL * NEXP);
+            p->ep_gu = (const char**) palloc<char*>(resources_, (size_t) NL * NEXP);
+            p->ep_dn = (const char**) palloc<char*>(resources_, (size_t) NL * NEXP);
             ckc(cudaMallocHost(&p->ep_hgu, (size_t) NL * NEXP * sizeof(char*)), "pinned tables");
-            own_pinned(p->ep_hgu);
+            resources_.pinned_buffer(p->ep_hgu);
             ckc(cudaMallocHost(&p->ep_hdn, (size_t) NL * NEXP * sizeof(char*)), "pinned tables");
-            own_pinned(p->ep_hdn);
+            resources_.pinned_buffer(p->ep_hdn);
             ckc(cudaMallocHost(&p->slot_h, (size_t) NL * NEXP * sizeof(int)), "pinned slots");
-            own_pinned(p->slot_h);
+            resources_.pinned_buffer(p->slot_h);
             ckc(cudaStreamCreateWithFlags(&p->cs, cudaStreamNonBlocking), "copy stream");
-            own_stream(p->cs);
+            resources_.stream(p->cs);
             for (int k = 0; k < 2; ++k)
                 for (cudaEvent_t* e : {&p->ev_ready[k], &p->ev_done[k]}) {
                     ckc(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
-                    own_event(*e);
+                    resources_.event(*e);
                 }
         }
         p->alloc_bytes = pf_card_bytes;
@@ -1276,7 +1277,7 @@ void Engine::prefill_alloc() {
         if (env_int("FNX_PF_DMA_BARRIER", 0) != 0) {
             ckc(cudaSetDevice(p.dev), "set");
             ckc(cudaEventCreateWithFlags(&r.fence_ev, cudaEventDisableTiming), "event");
-            own_event(r.fence_ev);
+            resources_.event(r.fence_ev);
         }
         { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
         r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
@@ -1315,7 +1316,7 @@ void Engine::prefill_stages() {
         ckc(cudaSetDevice(p.dev), "set");
         pf_card_bytes = p.alloc_bytes;   // palloc's out-of-memory message says what this card's prompt path holds
         pf_carve = pf_lend_ ? &pf_stage_ranges_[(size_t) c] : nullptr;
-        for (char*& st : p.stage) st = palloc<char>(p.stage_bytes);
+        for (char*& st : p.stage) st = palloc<char>(resources_, p.stage_bytes);
         pf_carve = nullptr;
         p.alloc_bytes = pf_card_bytes;
         if (env_flag("FNX_PF_TIMING"))
@@ -1397,33 +1398,41 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     for (int k = 0; k < 2 * K; ++k)
         if (!pf_emb_[k]) {
             ckc(cudaMallocHost(&pf_emb_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned emb");
-            own_pinned(pf_emb_[k]);
+            resources_.pinned_buffer(pf_emb_[k]);
             ckc(cudaMallocHost(&pf_ple_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned ple");
-            own_pinned(pf_ple_[k]);
+            resources_.pinned_buffer(pf_ple_[k]);
             ckc(cudaMallocHost(&pf_ctl_[k], (size_t) (1 + (pf_c_ / MAXT)) * 2 * sizeof(int)), "pinned ctl");
-            own_pinned(pf_ctl_[k]);
+            resources_.pinned_buffer(pf_ctl_[k]);
             ckc(cudaMallocHost(&pf_after_[k], (size_t) N * sizeof(float)), "pinned after");
-            own_pinned(pf_after_[k]);
+            resources_.pinned_buffer(pf_after_[k]);
         }
     // every pass's rows embedded on the host while the cards run the pass before; passes alternate between the two
     // halves of the sets
     const int h0 = (int) history_.size();
     const auto tok_at = [&](int q) -> int { return q < h0 ? history_[q] : tokens[q - h0]; };
-    const size_t nt = tokens.size(), per = (size_t) K * pf_c_;
+    const size_t nt = tokens.size();
     // FNX_PF_DRAFT_WINDOW=W: the draft layer over the chunks that reach the prompt's last W rows only (0: every chunk). Its K/V cost a chunk as much as ~13% of the layers; older
     // cells stay as they are (zeros or a finished conversation's finite values, as batched windows leave them), and a draft is only a guess the verify checks
     static const long long draft_win = env_int("FNX_PF_DRAFT_WINDOW", 0);
-    auto chunks_of = [&](size_t i0, int half) {
-        std::vector<PfChunk> ch;
-        for (size_t i = i0; i < std::min(nt, i0 + per); i += pf_c_) {
-            const size_t e = std::min(nt, i + pf_c_);
-            ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, half * K + (int) ch.size(), draft_win <= 0 || e + (size_t) draft_win > nt});
-        }
-        return ch;
+    struct Pass {
+        scream::PrefillSpan<size_t> rows;
+        std::vector<PfChunk> chunks;
     };
-    auto embed = [&](size_t i0, const std::vector<PfChunk>& ch) {
-        size_t i = i0;
-        for (const PfChunk& c : ch) {
+    auto make_pass = [&](size_t first, int half) {
+        Pass pass{};
+        pass.rows = scream::prepare_prefill_chunks(scream::PrefillSpan<size_t>{first, nt},
+            (size_t) pf_c_, K, size_t{0}, [&](int chunk, scream::PrefillSpan<size_t> rows) {
+                const bool draft = draft_win <= 0 || nt - rows.end < (size_t) draft_win;
+                pass.chunks.push_back({std::vector<int>(tokens.begin() + rows.begin, tokens.begin() + rows.end),
+                                       rows.end < nt ? tokens[rows.end] : after, half * K + chunk, draft});
+                return true;
+            });
+        if (first < nt && pass.chunks.empty()) throw std::runtime_error("prefill: no chunk fits the pass");
+        return pass;
+    };
+    auto embed = [&](const Pass& pass) {
+        size_t i = pass.rows.begin;
+        for (const PfChunk& c : pass.chunks) {
             // rows side by side on both CPUs (FNX_PF_EMBED_THREADS): a row touches only its own part of the buffers
             static const int threads = (int) env_int("FNX_PF_EMBED_THREADS", 12);
             const int n = (int) c.tokens.size(), p0 = h0 + (int) i, nth = n >= 256 ? std::max(1, threads) : 1;
@@ -1446,17 +1455,17 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             i += c.tokens.size();
         }
     };
-    std::vector<PfChunk> ch = chunks_of(0, 0);
-    embed(0, ch);
-    for (size_t i = 0, k = 0; i < nt; i += per, ++k) {
-        std::vector<PfChunk> next = chunks_of(i + per, (int) ((k + 1) & 1));
-        prefill_pass(ch, staging, [&] { embed(i + per, next); });
-        size_t e = i;
-        for (const PfChunk& c : ch) {
+    Pass pass = make_pass(0, 0);
+    embed(pass);
+    for (int half = 1; !pass.chunks.empty(); half ^= 1) {
+        Pass next = make_pass(pass.rows.end, half);
+        prefill_pass(pass.chunks, staging, [&] { embed(next); });
+        size_t e = pass.rows.begin;
+        for (const PfChunk& c : pass.chunks) {
             e += c.tokens.size();
             if (on_prefill_chunk) on_prefill_chunk((int) e);
         }
-        ch = std::move(next);
+        pass = std::move(next);
     }
 }
 
@@ -1820,12 +1829,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         if (lph == lp1) {
                             if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 2, (int) l, C, s);
                             lat_bigrows(p.jobs_gu, p.njobs, pf_jobs_, L.lat_lab, s);
-                            moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.lat16), p.gu, s);
+                            moe_gate_up_mma(b.p100_tables, gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.lat16), p.gu, s);
                             if (lchk) lat_check(p.gu, (size_t) P * 2 * ffs, false, 4, (int) l, C, s);
                             lat_swiglu_h16(p.gu, ffs, P, p.h16, p.topi, L.lat_esc, nullptr, s);
                             if (lchk) lat_check(p.h16, (size_t) P * ffs, true, 8, (int) l, C, s);
                             pf_prof_mark(b, PF_DOWN);
-                            moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                            moe_down_mma(b.p100_tables, down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                             if (lchk) lat_check(p.part, (size_t) P * LAT_ELL, false, 16, (int) l, C, s);
                             lat_z16(p.part, p.topi, p.topw, L.lat_lab, L.lat_esc, C, reinterpret_cast<uint16_t*>(p.lat16), s);
                             if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 32, (int) l, C, s);
@@ -1843,10 +1852,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                         moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                     } else {
-                        moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                        moe_gate_up_mma(b.p100_tables, gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
                         swiglu_h16(p.gu, ffs, P, p.h16, s);
                         pf_prof_mark(b, PF_DOWN);
-                        moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                        moe_down_mma(b.p100_tables, down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                     }
                     if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                         if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
@@ -2031,12 +2040,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (lph == lp1) {
                         if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 2, (int) l, C, s);
                         lat_bigrows(p.jobs_gu, p.njobs, pf_jobs_, L.lat_lab, s);
-                        moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.lat16), p.gu, s);
+                        moe_gate_up_mma(b.p100_tables, gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.lat16), p.gu, s);
                         if (lchk) lat_check(p.gu, (size_t) P * 2 * ffs, false, 4, (int) l, C, s);
                         lat_swiglu_h16(p.gu, ffs, P, p.h16, p.topi, L.lat_esc, nullptr, s);
                         if (lchk) lat_check(p.h16, (size_t) P * ffs, true, 8, (int) l, C, s);
                         pf_prof_mark(b, PF_DOWN);
-                        moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                        moe_down_mma(b.p100_tables, down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                         if (lchk) lat_check(p.part, (size_t) P * LAT_ELL, false, 16, (int) l, C, s);
                         lat_z16(p.part, p.topi, p.topw, L.lat_lab, L.lat_esc, C, reinterpret_cast<uint16_t*>(p.lat16), s);
                         if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 32, (int) l, C, s);
@@ -2054,10 +2063,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                 } else {
-                    moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                    moe_gate_up_mma(b.p100_tables, gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
                     pf_prof_mark(b, PF_DOWN);
-                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                    moe_down_mma(b.p100_tables, down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                 }
                 if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                     if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");

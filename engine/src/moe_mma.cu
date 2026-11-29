@@ -34,9 +34,11 @@
 namespace fnx {
 
 #if FNX_ARCH < 70   // no tensor cores: Strata's FP16 expert kernel for GP100 (p100_moe.cu)
-void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, void* st);
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st) {
-    p100_moe(A, sa, jobs, njobs, njobs_cap, xh, gu, st);
+void p100_moe(const P100MoeTables* tables, const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
+              int njobs_cap, const uint16_t* x, float* out, void* st);
+void moe_gate_up_mma(const P100MoeTables* tables, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                     const uint16_t* xh, float* gu, void* st) {
+    p100_moe(tables, A, sa, jobs, njobs, njobs_cap, xh, gu, st);
 }
 namespace {
 __device__ __forceinline__ float silu_60(float x) { return x / (1.0f + __expf(-x)); }
@@ -53,8 +55,9 @@ void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("swiglu_h16: ") + cudaGetErrorString(e));
 }
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st) {
-    p100_moe(A, sa, jobs, njobs, njobs_cap, h16, part, st);
+void moe_down_mma(const P100MoeTables* tables, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                  const uint16_t* h16, float* part, void* st) {
+    p100_moe(tables, A, sa, jobs, njobs, njobs_cap, h16, part, st);
 }
 }  // namespace fnx
 #else
@@ -98,14 +101,16 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
     ck_launch("moe_mma");
 }
 }  // namespace
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st) {
+void moe_gate_up_mma(const P100MoeTables*, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                     const uint16_t* xh, float* gu, void* st) {
     moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st);
 }
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st) {
     k_swiglu_h16<<<(unsigned) std::min<size_t>(4096, ((size_t) P * ffs + 255) / 256), 256, 0, (cudaStream_t) st>>>(gu, ffs, P, reinterpret_cast<__half*>(h16));
     ck_launch("swiglu_h16");
 }
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st) {
+void moe_down_mma(const P100MoeTables*, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                  const uint16_t* h16, float* part, void* st) {
     moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(h16), part, st);
 }
 

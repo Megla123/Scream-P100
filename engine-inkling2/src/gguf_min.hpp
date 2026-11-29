@@ -3,6 +3,8 @@
 // converted: the split engine's own reader re-quantizes tensors by Flash-Next names, which on Hy4 would touch the
 // 35 GB Engram table.
 #pragma once
+#include "../../shared/gguf_container.hpp"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -29,7 +31,6 @@ struct GTensor {
 class GgufMin {
 public:
     explicit GgufMin(const std::string& first_shard);
-    ~GgufMin();
     GgufMin(const GgufMin&) = delete;
     GgufMin& operator=(const GgufMin&) = delete;
     const GTensor& t(const std::string& name) const;   // throws when missing
@@ -43,15 +44,9 @@ public:
     bool has(const std::string& key) const;
     const std::vector<std::string>& sa(const std::string& key) const;   // string arrays (the tokenizer's tokens)
 private:
-    struct Map { void* base = nullptr; size_t size = 0; int fd = -1; };
-    std::vector<Map> maps_;
+    std::vector<scream::gguf::Mapping> maps_;
     std::map<std::string, GTensor> tensors_;
-    std::map<std::string, int64_t> ints_;
-    std::map<std::string, double> floats_;
-    std::map<std::string, std::string> strs_;
-    std::map<std::string, std::vector<uint64_t>> uarr_;
-    std::map<std::string, std::vector<double>> farr_;
-    std::map<std::string, std::vector<std::string>> sarr_;
+    scream::gguf::Metadata metadata_;
     void load(const std::string& path, bool meta);
 };
 

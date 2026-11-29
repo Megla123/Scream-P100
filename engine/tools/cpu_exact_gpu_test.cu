@@ -10,6 +10,7 @@
 #include "kernels.hpp"
 #include "model.hpp"
 #include "p100_over.hpp"
+#include "../core/cuda_resources.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -132,7 +133,7 @@ std::vector<T> host(const T* p, size_t n) {
     return v;
 }
 
-void test_rows(cudaStream_t st) {
+void test_rows(cudaStream_t st, const P100MoeTables* tables) {
     const int ffs = FF / FNX_NCARD;   // the card's share of an expert's FF
     long n_gu = 0, b_gu = 0, n_h = 0, b_h = 0, n_dn = 0, b_dn = 0;
     cx::Pool pool(3, {});
@@ -165,14 +166,14 @@ void test_rows(cudaStream_t st) {
                     ck(cudaMalloc(&dh1, (size_t) nt * ffs * 2), "malloc"), ck(cudaMalloc(&dh2, (size_t) nt * ffs * 2), "malloc"), ck(cudaMalloc(&dh3, (size_t) nt * ffs * 2), "malloc");
                     DW A;
                     A.p = dgu, A.type = gt, A.n_in = N, A.n_out = 2 * ffs, A.row_bytes = gb;
-                    p100_moe_rows_phase(A, gu.size(), djobs, dnj, 1, nt, dx, dg, 0, st);
+                    p100_moe_rows_phase(tables, A, gu.size(), djobs, dnj, 1, nt, dx, dg, 0, st);
                     p100_swiglu_after(dg, ffs, nt, dh1, dlist, st);
                     swiglu_h16(dg, ffs, nt, dh2, st);
                     ck(cudaStreamSynchronize(st), "rows gate|up");
                     p100_cpu_swiglu_probe(dg, nt, ffs, dh3, st);
                     DW D;
                     D.p = ddn, D.type = dt, D.n_in = ffs, D.n_out = N, D.row_bytes = db;
-                    p100_moe_rows_phase(D, dn.size(), djobs, dnj, 1, nt, dh1, dout, 0, st);
+                    p100_moe_rows_phase(tables, D, dn.size(), djobs, dnj, 1, nt, dh1, dout, 0, st);
                     ck(cudaStreamSynchronize(st), "rows down");
                     const std::vector<float> g_card = host(dg, (size_t) nt * 2 * ffs), o_card = host(dout, (size_t) nt * N);
                     const std::vector<uint16_t> h1 = host(dh1, (size_t) nt * ffs), h2 = host(dh2, (size_t) nt * ffs), h3 = host(dh3, (size_t) nt * ffs);
@@ -215,8 +216,10 @@ int main(int argc, char** argv) {
         std::printf("card %d: %s, sm_%d%d; CPU AVX2: %s\n", devn, p.name, p.major, p.minor, cx::have_simd() ? "yes" : "no");
         cudaStream_t st;
         ck(cudaStreamCreate(&st), "stream");
+        scream::CudaResources resources;
+        resources.stream(st);
         test_ops(1 << 23);
-        test_rows(st);
+        test_rows(st, make_p100_moe_tables(resources, st));
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 2;

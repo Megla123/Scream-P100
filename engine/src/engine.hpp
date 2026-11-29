@@ -11,11 +11,14 @@
 #include <map>
 #include <vector>
 
+#include "../core/cuda_resources.hpp"
 #include "elastic.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
 
 namespace fnx {
+
+struct RowSegs;
 
 // the engine has no room for what a call asks (K/V pool pages, the context): thrown before the call changes anything,
 // so the engine holds what it held before it (in a prompt read, the rows read so far) and can go on with other work.
@@ -129,7 +132,7 @@ public:
     // every window graph captured now (windows of 1..MAXT rows, the draft layer's, batched windows over 1..lanes()),
     // the prompt path's buffers and every lane's rotary table:
     // their memory taken at start, not when a request first needs one. Every lane is left empty
-    void warm_graphs();
+    void warm_graphs(int solo_rows = MAXT, bool warm_batch_drafts = true);
     bool precap() const;   // FNX_PRECAP=1: layouts kept (see batch_graph_ready); warm_graphs() captures the uniform ones at the start
     double warm_capture_ms = 0.0;   // warm_graphs()'s mean capture of a batched window (host ms), 0 before it ran
     std::vector<long> free_vram_mib() const;   // per card
@@ -238,6 +241,8 @@ public:
     WinStat win_stat_t[3][MAXT + 1];   // and by the window's row count
 
 private:
+    scream::CudaResources resources_;
+    void release_resources() noexcept;
     Model& m_;
     // FNX_CVEC (load_cvec): a control vector after the FFN writes of layers first..last. dir NL x N (project: the unit v_l,
     // add: d_l; zero rows elsewhere), s NL (project: |d_l|, add: 1; 0: the layer has no direction); every card has dir in
@@ -375,7 +380,7 @@ private:
     int last_kind_ = 0;
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
-    void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
+    void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const RowSegs& layout);   // verify_rows()'s
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;
