@@ -1423,6 +1423,16 @@ Set Strata Inkling's prompt-row budget while another slot is decoding.
 - **Legacy names and notes** STRATA_INK_PREFILL_CAP
 - **Related settings** `engine_options.parallel`
 
+### `env.strata_split_cpu_share`
+
+Control CPU expert work during prefill in the Strata layer-split worker.
+
+- **JSON paths** `settings.env.strata_split_cpu_share, profiles.<profile>.settings.env.strata_split_cpu_share`
+- **Command line** `--set 'env.strata_split_cpu_share=JSON'`
+- **Environment** `SP100_ENV__STRATA_SPLIT_CPU_SHARE`
+- **Valid values** Text 0 disables the CPU share. Use 1 to enable it on a supported layout. With the setting omitted, the worker enables it on a two-card layer split. The worker reads it at startup. Changing the execution path can change numerical results.
+- **Legacy names and notes** STRATA_SPLIT_CPU_SHARE
+
 ### `env.ink2_oa_mtp`
 
 Set Megla HTTP's default number of draft proposals.

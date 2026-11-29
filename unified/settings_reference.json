@@ -863,6 +863,11 @@
         "engine_options.parallel"
       ]
     },
+    "env.strata_split_cpu_share": {
+      "kind": "setting",
+      "summary": "Control CPU expert work during prefill in the Strata layer-split worker.",
+      "values": "Text 0 disables the CPU share. Use 1 to enable it on a supported layout. With the setting omitted, the worker enables it on a two-card layer split. The worker reads it at startup. Changing the execution path can change numerical results."
+    },
     "env.ink2_oa_mtp": {
       "kind": "setting",
       "summary": "Set Megla HTTP's default number of draft proposals.",
