@@ -68,6 +68,8 @@ the model's own license applies to its weights.
 The projector uses the CPU and loads on the first image by default. To use a GPU, run `build.sh` first, then run
 `bash engine-inkling2/build-vision-cuda.sh` to build the CUDA helper. The helper builds for Pascal compute capabilities
 6.0 and 6.1 by default. Set `INK2_VISION_CUDA_ARCHITECTURES` to select different targets.
+The host CPU code uses ggml's portable x86 defaults so a build can move to another compatible host. Set
+`INK2_VISION_NATIVE_CPU=ON` for a helper that will run on the build host or an equivalent CPU.
 
 Run `nvidia-smi -L` to find the GPU UUID and pass it as `--vision-device GPU-…` to `run.sh`. The same option can be
 set with `INK2_VISION_DEVICE`. The projector's device selection applies to the helper process. The engine retains its
