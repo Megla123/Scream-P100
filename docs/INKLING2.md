@@ -1211,7 +1211,7 @@ instead, by itself when CTX > 262144:
 
 The image helper uses llama.cpp's mtmd implementation at `690b87d`. The CPU helper is `build/ink2_vis`. Build the CUDA
 helper with `engine-inkling2/build-vision-cuda.sh` and set `INK2_VISION_DEVICE` to the full NVIDIA GPU UUID to use it.
-`INK2_VISION_RESIDENCY=auto` keeps the CUDA helper resident and starts the CPU helper on demand. Use `resident` or
+`INK2_VISION_RESIDENCY=auto` preloads and retains the CUDA helper. It starts the CPU helper on first use and then retains it. Use `resident` or
 `on-demand` to override that behavior.
 
 The server uses private temporary request directories under the optional `INK2_IMG_DIR` parent, caches embeddings in

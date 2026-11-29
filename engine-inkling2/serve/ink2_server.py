@@ -338,6 +338,10 @@ class VisionInputError(ValueError):
     pass
 
 
+class VisionContextError(VisionInputError):
+    pass
+
+
 PRIVATE_IMAGES = None
 if A.vis:
     image_parent = os.environ.get("INK2_IMG_DIR")
@@ -659,7 +663,7 @@ def place_images(ids, images, starts, work, check):
         for src, at in zip(images, ph):
             base, rows, count = encode_image(src, work, check)
             if len(ids) + offset + count - len(growth) - 1 >= A.ctx - 1:
-                raise VisionInputError(f"image embeddings exceed the context of {A.ctx} tokens")
+                raise VisionContextError(f"image embeddings exceed the context of {A.ctx} tokens")
             out.extend(ids[last:at])
             out.extend(range(base, base + count))
             table.extend((base, count, offset))
@@ -1682,6 +1686,8 @@ class H(BaseHTTPRequestHandler):
 
         def vision_error(status, ex):
             error = {"error": {"message": str(ex)}}
+            if isinstance(ex, VisionContextError):
+                error["error"]["type"] = "exceed_context_size_error"
             try:
                 if stream:
                     stream.data(error)
