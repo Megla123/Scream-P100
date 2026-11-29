@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **Development moved to `main` on 29 Nov 2026.** This branch is no longer updated. Inkling 2 Mini's engine `ink2` is on
+> [`main`](https://github.com/Megla123/Scream-P100) now (`engine-inkling2/`, the guide in
+> [docs/INKLING2.md](https://github.com/Megla123/Scream-P100/blob/main/docs/INKLING2.md)), next to the Flash-Next engine.
+> Clone it with `git clone https://github.com/Megla123/Scream-P100.git`. The last state of this branch is tagged
+> `inkling2-2026-11-29`.
+
 <div align="center">
 
 # 😱 Scream P100
