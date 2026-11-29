@@ -1662,7 +1662,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, {"error": {"message": "invalid generation settings"}})
         settings = (mx, mtp, lookup)
         if not images:
-            return self._complete_chat(body, ids, starts, {}, stream_names, t0, t_tok, settings)
+            return self._complete_chat(body, ids, starts, {}, stream_names, t0, t_tok, settings, msgs, jmode)
         if not A.vis:
             return self._send(400, {"error": {"message": "this server does not accept images"}})
         if len(images) > MAX_IMAGES:
@@ -1705,11 +1705,11 @@ class H(BaseHTTPRequestHandler):
                     return vision_error(504, ex)
                 except Exception as ex:
                     return vision_error(500, ex)
-                return self._complete_chat(body, ids, starts, img_req, stream_names, t0, t_tok, settings, stream)
+                return self._complete_chat(body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode, stream)
         finally:
             VISION_SLOTS.release()
 
-    def _complete_chat(self, body, ids, starts, img_req, stream_names, t0, t_tok, settings, stream=None):
+    def _complete_chat(self, body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode, stream=None):
         mx, mtp, lookup = settings
         tools = body.get("tools") if body.get("tool_choice") != "none" else None
         loop, n_ids = turn_loop(body.get("messages") or []) if tools else None, len(ids)
@@ -1857,7 +1857,7 @@ class H(BaseHTTPRequestHandler):
                         errs = json_errors(val, jmode[0], jmode[1]) if jmode[0] else []
                     except ValueError as ex:
                         val, errs = None, [str(ex)]
-                    if not errs or attempt or images or remaining <= 0 or len(ids) + n + 256 >= A.ctx:
+                    if not errs or attempt or img_req or remaining <= 0 or len(ids) + n + 256 >= A.ctx:
                         break
                     msgs2 = msgs + [{"role": "assistant", "content": text},
                                     {"role": "system", "content": JSON_RETRY.format(errors="; ".join(errs[:8]))}]
