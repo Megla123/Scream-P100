@@ -27,10 +27,10 @@ Inkling 2 Mini (`ink2`, exact): **~97 tok/s writing · ~100 tok/s Koda edits · 
 > exact, ~97 tok/s writing with its DSpark drafter (15 % faster since 26 Nov), ~1,030 tok/s reading (5 % faster since 26 Nov, midday), a 256k or a 512k context and pictures; llama.cpp
 > did 13 / 143 on the same cards. **A chat keeps its place:** the next turn reads only its new messages (0.76 s to the first
 > byte instead of ~20 s on a 16k chat), other conversations wait in RAM, and **since 23 Nov such short reads are 18-22 %
-> faster** (128 new tokens in 336 ms instead of 409). **And since 23 Nov on one P100 too** ([`ink2_1c`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening)): 49 tok/s
+> faster** (128 new tokens in 336 ms instead of 409). **And since 23 Nov on one P100 too** ([`ink2_1c`](docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening)): 49 tok/s
 > writing exactly since 26 Nov (40 before), 48 with a lossy option within 6 GB. **And since 24 Nov several chats at once** (test
-> builds [`ink2_tpb` / `ink2_pp`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)): 121-136 tok/s in all for 2-4 agents, 162-166 for 6,
-> every answer the same as alone. On branch [`inkling2`](https://github.com/Megla123/Scream-P100/tree/inkling2): [what it is and how to run it](#-inkling-2-mini-an-engine-of-its-own).
+> builds [`ink2_tpb` / `ink2_pp`](docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)): 121-136 tok/s in all for 2-4 agents, 162-166 for 6,
+> every answer the same as alone. On `main` since 29 Nov: [what it is and how to run it](#-inkling-2-mini-an-engine-of-its-own).
 
 > 🧪 **Tencent Hy4 flash on the same two P100s**, with an engine of its own: 27 tok/s writing, 337 tok/s reading (442
 > with f16 sums). A test build on branch [`hy4-test`](https://github.com/Megla123/Scream-P100/tree/hy4-test):
@@ -42,7 +42,7 @@ Scream P100 holds **two different engines**, and only the Flash-Next one comes f
 
 | Engine | Models | Where it comes from |
 |---|---|---|
-| **`ink2`** (branch [`inkling2`](https://github.com/Megla123/Scream-P100/tree/inkling2), `engine-inkling2/`) | Inkling 2 Mini | **Not a Strata fork.** Written from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. No Strata code; llama.cpp only as a library for the tokenizer and the picture encoder (mtmd, on the CPU). |
+| **`ink2`** (`engine-inkling2/`) | Inkling 2 Mini | **Not a Strata fork.** Written from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. No Strata code; llama.cpp only as a library for the tokenizer and the picture encoder (mtmd, on the CPU). |
 | **`strata-split-2`** (`engine/`) | Qwen3.8-Flash-Next, Edge0-145B | A port of [Strata](https://github.com/Niko1221/Strata)'s all-cards split engine (from [sFNX](https://github.com/johnfink8/sfnx)) to the P100, served by Strata v0.2.9's server. What is ours and what is Strata's: [docs/PROVENANCE.md](docs/PROVENANCE.md). |
 
 The rest of this part is about the Flash-Next engine. `strata-split-2` runs on the **NVIDIA Tesla P100** (Pascal, sm_60),
@@ -147,8 +147,8 @@ prompt right after the long read took 8.9 s (96 GB: 3.1 s): it reads from the di
 
 ### 🦑 Inkling 2 Mini (`ink2`) on the same two cards
 
-Thinking Machines' Inkling 2 Mini on `ink2`, an engine of its own (branch [`inkling2`](https://github.com/Megla123/Scream-P100/tree/inkling2)),
-**everything exact**, temperature 0, the same machine, the figures of the branch's [guide](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#speed) (writing: the build of 26 Nov at 185 W a card; edits 22 Nov; reading 4k 26 Nov, 14k / 40k 23 Nov). llama.cpp is `690b87d` with a layer split
+Thinking Machines' Inkling 2 Mini on `ink2`, an engine of its own (`engine-inkling2/`),
+**everything exact**, temperature 0, the same machine, the figures of its [guide](docs/INKLING2.md#speed) (writing: the build of 26 Nov at 185 W a card; edits 22 Nov; reading 4k 26 Nov, 14k / 40k 23 Nov). llama.cpp is `690b87d` with a layer split
 across the same two cards, its greedy outputs match ours:
 
 | | llama.cpp (same cards) | **ink2** |
@@ -164,7 +164,7 @@ across the same two cards, its greedy outputs match ours:
 Reading is 6.9x and writing 5.6x (7.5x with drafts) llama.cpp's speed on the same cards, because the whole model sits in VRAM
 and both cards work on every layer at once. On the test set of our Flash-Next builds it writes fresh answers at 81.4 tok/s
 (Flash-Next UD-Q4_K_XL: 59.3 exact, 68.9 lossy) and reads a 37.6k prompt at about 796 tok/s (802 / 987). One machine only:
-[how it was measured, the quality checks and the traps](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#speed).
+[how it was measured, the quality checks and the traps](docs/INKLING2.md#speed).
 
 <details>
 <summary><b>Our machine</b></summary>
@@ -213,10 +213,10 @@ with `setup.sh DATA --model iq3_xxs`. Only the 24 GB M40 was run.
 
 ## 🦑 Inkling 2 Mini: an engine of its own
 
-[![Inkling 2 Mini on two Tesla P100: a chat keeps its place](docs/inkling2-conversations.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#conversations-keep-their-place-p21-p23)
+[![Inkling 2 Mini on two Tesla P100: a chat keeps its place](docs/inkling2-conversations.jpg)](docs/INKLING2.md#conversations-keep-their-place-p21-p23)
 
-> ⚠️ **Measured on one machine only**, on branch [`inkling2`](https://github.com/Megla123/Scream-P100/tree/inkling2)
-> ([docs/INKLING2.md](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md)). Written on 21-22 Nov 2026; nobody else has run it yet. Reports
+> ⚠️ **Measured on one machine only** (on `main` since 29 Nov 2026, before that on branch `inkling2`)
+> ([docs/INKLING2.md](docs/INKLING2.md)). Written on 21-22 Nov 2026; nobody else has run it yet. Reports
 > are welcome.
 
 Thinking Machines' **Inkling 2 Mini** (26.4B looped MoE: layers 6-17 run three times, 128 experts, NVFP4) on the same two
@@ -233,18 +233,18 @@ place:** checkpoints and parked conversations in RAM, so a chat's next turn, a s
 another one pushed off the cards reads only what is new (a 38k conversation back from RAM in 0.8 s instead of 51.5), and
 such a short read costs less since 23 Nov (64 / 128 / 256 new tokens in 251 / 336 / 484 ms instead of 322 / 409 / 562).
 
-[![Inkling 2 Mini on one Tesla P100](docs/inkling2-1c-scream-p100.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#one-p100-ink2_1c-23-nov)
+[![Inkling 2 Mini on one Tesla P100](docs/inkling2-1c-scream-p100.jpg)](docs/INKLING2.md#one-p100-ink2_1c-23-nov)
 
 **One P100** (23 Nov, `ink2_1c`, `INK2_CARDS=1 bash engine-inkling2/run.sh DATA`; **since 26 Nov 49.4 tok/s fresh writing and
-78.9 on the edit with the same bits**, [details](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening)): the same engine on one card. The most used
+78.9 on the edit with the same bits**, [details](docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening)): the same engine on one card. The most used
 experts (by a plan from routing traces) fill the VRAM left after everything else, the others wait in RAM, and an on-card
 LRU cache that the card fills itself after each layer's routing holds the RAM experts in use; the reading path copies them
 in groups while it computes. Exact: **40.2 tok/s** fresh writing, 41.1 on an edit, 378 reading a 34.7k prompt, 45 of 45
 functions like two cards, within **8 GB of RAM** (6.9 GiB used). `INK2_LOSSY=1` requantizes the last 4 layers' Q8 experts
 to NVFP4: **48.0 tok/s** within **6 GB** (5.3 GiB used), 43 of 45 functions. No drafter on one card (it did not pay).
-[Details](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#one-p100-ink2_1c-23-nov).
+[Details](docs/INKLING2.md#one-p100-ink2_1c-23-nov).
 
-[![Inkling 2 Mini: several chats at once on two Tesla P100](docs/inkling2-multi-scream-p100.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)
+[![Inkling 2 Mini: several chats at once on two Tesla P100](docs/inkling2-multi-scream-p100.jpg)](docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)
 
 **Several chats at once** (24 Nov, two test builds, `INK2_MULTI=tpb|pp bash engine-inkling2/run.sh DATA`): agents no longer
 wait for each other's answers. Each conversation gets a slot of its own on the cards (its KV cache and states), and its
@@ -256,10 +256,10 @@ output is the same alone and beside the others, token for token and logit for lo
 - **`ink2_pp`** is a pipeline: half of the layers on each card, so the two cards work on different conversations at once:
   **148 tok/s** with 4, **162-166** with 6.
 
-No pictures or parked conversations in these builds yet. [Details](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov).
+No pictures or parked conversations in these builds yet. [Details](docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov).
 
 ```bash
-git clone -b inkling2 https://github.com/Megla123/Scream-P100.git && cd Scream-P100
+git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
 bash engine-inkling2/build.sh && bash engine-inkling2/setup.sh /data/inkling2
 bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k
 ```
@@ -337,7 +337,7 @@ settles. What has and has not been tested is in [Known limitations](docs/GUIDE.m
 | [tune/README.md](tune/README.md) | `check.py` and `tune.py`: diagnose and tune your own machine |
 | [Branch `poc-4x-p100`](https://github.com/Megla123/Scream-P100/tree/poc-4x-p100/docs/POC-4X.md) | ⚠️ **Unverified proof of concept**, never run on four cards: a build for four P100 behind one PCIe switch (`build.sh --4x`) |
 | [Branch `m40-2x`](https://github.com/Megla123/Scream-P100/blob/m40-2x/docs/M40.md) | ⚠️ **Test build** for two Tesla M40 24 GB (sm_52), measured on one machine only: IQ3_XXS, 256k, 32 GB of RAM (`build.sh --m40`) |
-| [Branch `inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~97 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
+| [docs/INKLING2.md](docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~97 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
 | [Branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md) | ⚠️ **Test build** for Tencent Hy4 flash on the same two P100, an engine of its own, measured on one machine only: IQ3_XXS, 64k, 96 GB of RAM, 337 / 442 tok/s reading (`engine-hy4/`) |
 | [NOTICE.md](NOTICE.md) · [docs/PROVENANCE.md](docs/PROVENANCE.md) · [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) | What is ours and what is Strata's, file by file and line by line |
 
@@ -345,8 +345,14 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
 
 ## 📰 News
 
+- **29 Nov 2026:** 🦑 **Both engines are on `main` now.** Inkling 2 Mini's own engine `ink2` (`engine-inkling2/`, the guide in
+  [docs/INKLING2.md](docs/INKLING2.md)) moved here from branch `inkling2`, next to the Flash-Next engine (`engine/`). One clone
+  has both: `git clone https://github.com/Megla123/Scream-P100.git`. Each engine keeps its own `build.sh`, `setup.sh` and
+  `run.sh`, and nothing of the Flash-Next engine changed. The last states before the merge are tagged `flash-next-2026-11-29`
+  and `inkling2-2026-11-29`. Branch `inkling2` stays for a few weeks, but new work goes to `main`.
+
 - **27 Nov 2026 (evening):** 🦑 **Inkling 2 Mini has a second drafter, DFlash 2: 8 % faster writing, 15 % in English** on
-  branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#dflash-2-a-second-drafter-8--faster-writing-p74-27-nov).
+  branch [`inkling2`](docs/INKLING2.md#dflash-2-a-second-drafter-8--faster-writing-p74-27-nov).
   Inco AI's and z-lab's [DFlash 2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafts a block of 8 tokens in one
   pass, and every written token is still the model's own. On our 56 prompts (512k, 185 W a card) writing went from 91.7 to
   **99.3 tok/s** against DSpark; English questions from 93.0 to **106.7**, code functions from 94.8 to 106.4. Nothing got slower,
@@ -355,58 +361,58 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   default there: 94.9 tok/s alone, 137.4 with 4). Also new: a **budget for the reasoning** by effort, so a reasoning that runs
   long is closed at a sentence end and the model answers. Under the budget the output is the same bit for bit.
 
-  [![Inkling 2 Mini with the DFlash 2 drafter: 91.7 to 99.3 tok/s on 56 prompts at 512k, English questions 93.0 to 106.7](docs/inkling2-dflash2.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#dflash-2-a-second-drafter-8--faster-writing-p74-27-nov)
-  [![DFlash 2 on one P100 and with several chats at once: 94.9 tok/s one chat, 137.4 with four](docs/inkling2-dflash2-1c-tpb.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#dflash-2-a-second-drafter-8--faster-writing-p74-27-nov)
+  [![Inkling 2 Mini with the DFlash 2 drafter: 91.7 to 99.3 tok/s on 56 prompts at 512k, English questions 93.0 to 106.7](docs/inkling2-dflash2.jpg)](docs/INKLING2.md#dflash-2-a-second-drafter-8--faster-writing-p74-27-nov)
+  [![DFlash 2 on one P100 and with several chats at once: 94.9 tok/s one chat, 137.4 with four](docs/inkling2-dflash2-1c-tpb.jpg)](docs/INKLING2.md#dflash-2-a-second-drafter-8--faster-writing-p74-27-nov)
 
 
 - **27 Nov 2026 (mid-morning):** 🦑 **Inkling 2 Mini writes up to 18 % faster deep in a chat, every token the same** on branch
-  [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#attention-at-depth-the-int8-rows-up-front-p70-p72-27-nov):
+  [`inkling2`](docs/INKLING2.md#attention-at-depth-the-int8-rows-up-front-p70-p72-27-nov):
   the full layers' attention now reads its int8 K and V rows up front, in 16-byte loads that arrive while it works
   (`INK2_ATT_PV`). One visit at 240k went from 1,521 to 979 µs. At 240k tokens deep, writing went from 36.8 to **43.5 tok/s**
   without drafts and from 38.4 to **42.2** with them; at 128k it went from 47.7 to 52.8 and from 50.8 to 53.3. Short prompts and
   reading are unchanged. Longer drafts at depth were tried and left out (6-10 % slower).
 
-  [![Inkling 2 Mini, p70 + p72: writing at 240k 36.8 to 43.5 tok/s without drafts and 38.4 to 42.2 with them, every token the same, 185 W a card](docs/inkling2-p72.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#attention-at-depth-the-int8-rows-up-front-p70-p72-27-nov)
+  [![Inkling 2 Mini, p70 + p72: writing at 240k 36.8 to 43.5 tok/s without drafts and 38.4 to 42.2 with them, every token the same, 185 W a card](docs/inkling2-p72.jpg)](docs/INKLING2.md#attention-at-depth-the-int8-rows-up-front-p70-p72-27-nov)
 
 - **27 Nov 2026 (morning):** 🦑 **Inkling 2 Mini's agent no longer stops without a word on a looping tool call** on branches
-  [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#loops-in-the-reasoning-the-answer-or-a-tool-call)
+  [`inkling2`](docs/INKLING2.md#loops-in-the-reasoning-the-answer-or-a-tool-call)
   and [`inkling2-m40`](https://github.com/Megla123/Scream-P100/blob/inkling2-m40/docs/INKLING2-M40.md#loops-26-nov): a call
   whose JSON repeats itself is cut where it began, and the model writes on after a system message that says so
   (`INK2_LOOP_CALL`); a reply that ends in a loop again says "[ink2_server] I stopped here" to the user. While a long prompt
   is read, `/slots` now gives llama-server's `n_prompt_tokens_total`, `_cache` and `_processed` (the last estimated from the
   reading cost by depth), so a chat app's progress line shows the real reading speed. Without a loop the replies are the same.
 
-- **26 Nov 2026 (late evening):** 🦑 **Inkling 2 Mini's loop guard holds at 125k of context** on branches [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#loops-in-the-reasoning-the-answer-or-a-tool-call)
+- **26 Nov 2026 (late evening):** 🦑 **Inkling 2 Mini's loop guard holds at 125k of context** on branches [`inkling2`](docs/INKLING2.md#loops-in-the-reasoning-the-answer-or-a-tool-call)
   and [`inkling2-m40`](https://github.com/Megla123/Scream-P100/blob/inkling2-m40/docs/INKLING2-M40.md#loops-26-nov): a
   reasoning that goes over the same points again under new numbers is now cut (`INK2_LOOP_MASK`), and so is an answer or a
   tool call that repeats a paragraph (`INK2_LOOP_PAR`), long before the old 16,000-character limit; cycles of 2-3 tool calls
   are seen across turns too. At ~126k tokens of context, an answer that ended in 154 copies of one line now stops after the
   first; requests without a loop give the same tokens as before. The M40 branch's server gets the same guards.
 
-- **26 Nov 2026 (evening):** 🦑 **Inkling 2 Mini on one P100 writes 27 % faster, every token the same** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening):
+- **26 Nov 2026 (evening):** 🦑 **Inkling 2 Mini on one P100 writes 27 % faster, every token the same** on branch [`inkling2`](docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening):
   `build/ink2_1c` is now built from the two-card sources, so today's exact patches are in it, and its cache of RAM experts also
   gets 0.8 GiB of slots in the reading path's buffers that writing never touches (p63, on in `run.sh`). Fresh writing 38.9 →
   **49.4 tok/s**, the edit 54.7 → **78.9**, writing after a 34.7k read 31.0 → 40.2, reading unchanged, 0.5 GiB less RAM;
   measured on both our cards side by side.
 
-  [![Inkling 2 Mini on one P100: writing 38.9 to 49.4 tok/s, edits 54.7 to 78.9, every token the same](docs/inkling2-1c-p63.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening)
+  [![Inkling 2 Mini on one P100: writing 38.9 to 49.4 tok/s, edits 54.7 to 78.9, every token the same](docs/inkling2-1c-p63.jpg)](docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening)
 
-- **26 Nov 2026 (afternoon):** 🦑 **Inkling 2 Mini's server breaks a loop across turns** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#loops-in-the-reasoning-the-answer-or-a-tool-call):
+- **26 Nov 2026 (afternoon):** 🦑 **Inkling 2 Mini's server breaks a loop across turns** on branch [`inkling2`](docs/INKLING2.md#loops-in-the-reasoning-the-answer-or-a-tool-call):
   when a coding agent's conversation ends in the same tool call with the same result 3 times (`INK2_LOOP_TURNS`), the
   model gets a system message that it is looping, and the same call written anyway is dropped. On a real 17-times loop
   rebuilt from an agent's database, the model changed its approach at 3, 4 and 10 repeats; other requests are unchanged.
 
 - **26 Nov 2026 (midday):** 🦑 **Inkling 2 Mini reads over 1,000 tok/s and writes up to 16 % faster deep into a long
-  context** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#attention-at-depth-and-two-reading-chunks-at-once-p59-p61-pr-15-26-nov)
+  context** on branch [`inkling2`](docs/INKLING2.md#attention-at-depth-and-two-reading-chunks-at-once-p59-p61-pr-15-26-nov)
   (the same bits). Keoian's [#15](https://github.com/Megla123/Scream-P100/pull/15) reads two chunks of a prompt at once, so
   one chunk's exchange between the cards crosses PCIe while the other computes: on our two x16 cards at 185 W 981 → **1,031
   tok/s** at 4k, +3.7 % at 30k, and it is on by default now. A draft window's rows now read the full layers' keys and values
   once instead of once a row, and the attention's parts are joined by more blocks: writing with drafts at a depth of 64k /
   128k / 240k tokens 76.7 / 46.0 / 33.2 → **81.2 / 50.8 / 38.4 tok/s**. Short prompts write as before, every answer the same.
 
-  [![Inkling 2 Mini, p59 + p61 + PR #15: reading 981 to 1,031 tok/s at 4k, writing at 240k 33.2 to 38.4 tok/s, the same output, 185 W a card](docs/inkling2-kand9b.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#attention-at-depth-and-two-reading-chunks-at-once-p59-p61-pr-15-26-nov)
+  [![Inkling 2 Mini, p59 + p61 + PR #15: reading 981 to 1,031 tok/s at 4k, writing at 240k 33.2 to 38.4 tok/s, the same output, 185 W a card](docs/inkling2-kand9b.jpg)](docs/INKLING2.md#attention-at-depth-and-two-reading-chunks-at-once-p59-p61-pr-15-26-nov)
 
-- **26 Nov 2026:** 🦑 **Inkling 2 Mini writes 15 % faster** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov)
+- **26 Nov 2026:** 🦑 **Inkling 2 Mini writes 15 % faster** on branch [`inkling2`](docs/INKLING2.md#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov)
   (p47-p57, the same bits). Each card now picks the next token itself instead of sending 0.4 MB of logits a row to the host,
   the cards swap a single token's values as 8-byte words with a sequence number (no fence, no flag), a full-attention
   layer's parts are joined in parallel, and a new conversation no longer waits for a checkpoint buffer to be page-locked.
@@ -414,15 +420,15 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   at a depth of 240k tokens 27.3 → 33.3 without drafts (+22 %); on the shared test set fresh writing 71.4 → 81.4 and edits
   139 → 171; reading as before. Every change has a switch whose old value runs the old code; the drafter is the same.
 
-  [![Inkling 2 Mini, patches p47-p57: writing 79.9 to 91.6 tok/s at 512k with the same output, 185 W a card](docs/inkling2-patches-185w.jpg)](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov)
+  [![Inkling 2 Mini, patches p47-p57: writing 79.9 to 91.6 tok/s at 512k with the same output, 185 W a card](docs/inkling2-patches-185w.jpg)](docs/INKLING2.md#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov)
 
-- **24 Nov 2026 (morning):** 🦑 **Inkling 2 Mini reads 3 % faster on every load** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#two-cards-on-the-one-card-sources-the-exchange-by-numa-node-p38-p41-24-nov)
+- **24 Nov 2026 (morning):** 🦑 **Inkling 2 Mini reads 3 % faster on every load** on branch [`inkling2`](docs/INKLING2.md#two-cards-on-the-one-card-sources-the-exchange-by-numa-node-p38-p41-24-nov)
   (p38-p41, the same bits). On a two-socket server with a card on each, the reading exchange's page-locked buffers landed on
   whichever NUMA node the loading thread ran on, and reading 4k / 30k prompts was 947 / 828 or up to 984 / 851 tok/s by the
   load; the engine now allocates each card's buffers on that card's node (`INK2_NUMA`, it prints where they landed): 980-984 /
   851 on every load. Writing with drafts after a 30k prompt is 1.7 % faster (a draft window's attention rows side by side),
   and two cards now run on the one-card build's sources with every expert in VRAM.
-- **24 Nov 2026:** 🦑 **Inkling 2 Mini: several chats at once** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov),
+- **24 Nov 2026:** 🦑 **Inkling 2 Mini: several chats at once** on branch [`inkling2`](docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov),
   two test builds. Until now the engine wrote for one request at a time, and a second agent waited for the first answer.
   `ink2_tpb` keeps production's layout and gives each conversation a slot of its own on both cards; the writing pieces of
   up to 4 conversations share one pass over the experts and the dense matrices, while each conversation's attention and
@@ -431,12 +437,12 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   writers (first token after 0.6-1.3 s, 4.5-6.8 without interleaving the read). `ink2_pp` puts half of the layers on each card and passes the
   hidden state between them, so the cards work on different conversations: 61 / 108 / 148 tok/s with 1 / 2 / 4, 162-166
   with 6. In both, every conversation's tokens and logits are the same alone and together.
-- **23 Nov 2026 (late evening):** 🦑 **Inkling 2 Mini: reasoning effort low by default** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#reasoning-effort-low-by-default-23-nov).
+- **23 Nov 2026 (late evening):** 🦑 **Inkling 2 Mini: reasoning effort low by default** on branch [`inkling2`](docs/INKLING2.md#reasoning-effort-low-by-default-23-nov).
   A request that names no effort (Open WebUI sends none) now gets low (0.2) instead of 0.9: on our quality sets low gave
   45/45 functions in 29.6k tokens, medium (0.7) 42/45 in 52.0k with 3 empty answers. Effort none without tools answers
   without reasoning, and a tool call written without its comma before `args` is read as a call. Sampling at temperature 1.0
   over the whole vocabulary was tried and left out (7/45 functions).
-- **23 Nov 2026 (evening):** 🦑 **Inkling 2 Mini on one P100** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#one-p100-ink2_1c-23-nov): `ink2_1c`,
+- **23 Nov 2026 (evening):** 🦑 **Inkling 2 Mini on one P100** on branch [`inkling2`](docs/INKLING2.md#one-p100-ink2_1c-23-nov): `ink2_1c`,
   the same engine for one card. The whole model does not fit (experts 15.4 GiB), so the experts used most stay in VRAM by a
   plan from routing traces and the others wait in page-locked RAM; after each layer's routing the card copies the picked RAM
   experts into an LRU cache of its own (on written text a fixed choice hit only 85 %, the cache cut the PCIe bytes by ~40 %),
@@ -444,7 +450,7 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   16/16 English, 12/15 Slovenian (as two cards) within 8 GB of RAM. `INK2_LOSSY=1` (the last 4 layers' Q8 experts
   requantized to NVFP4 at load): 48.0 / 45.6 / 396 within 6 GB, 43/45 functions. Writing is 55-65 % of two cards, reading
   about half.
-- **23 Nov 2026:** 🦑 **Inkling 2 Mini reads short pieces 18-22 % faster** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#short-pieces-read-faster-p25-p27).
+- **23 Nov 2026:** 🦑 **Inkling 2 Mini reads short pieces 18-22 % faster** on branch [`inkling2`](docs/INKLING2.md#short-pieces-read-faster-p25-p27).
   Since conversations keep their place, most requests read a few dozen to a few hundred new tokens, and such a piece had a
   fixed cost of ~270 ms. Most of it was the last 4 layers' experts, which are Q8_0 and still went through f32 copies and a
   cuBLAS call an expert: now they go straight from their int8 bytes by the NVFP4 experts' tiles (the same weights, KL of the
@@ -452,7 +458,7 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   After a 16k conversation: 64 / 128 / 256 / 512 new tokens in 251 / 336 / 484 / 762 ms (were 322 / 409 / 562 / 837), 40 in
   237 (290); a prompt from token 0 at 4k / 14k / 40k: 965 / 917 / 798 tok/s (924 / 894 / 783). Writing is the same to the
   token; functions 45/45, English 16/16, Slovenian 12/15, Koda's edits 24/26, as before.
-- **22 Nov 2026 (evening):** 🦑 **Inkling 2 Mini: a chat keeps its place** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#conversations-keep-their-place-p21-p23).
+- **22 Nov 2026 (evening):** 🦑 **Inkling 2 Mini: a chat keeps its place** on branch [`inkling2`](docs/INKLING2.md#conversations-keep-their-place-p21-p23).
   The engine kept one snapshot at the prompt's end, so a chat app that moves a note to the newest message, a shortened
   history, an answer over 3k tokens or another conversation in between made it read the whole prompt again (~20 s at 16k).
   Now checkpoints in RAM (278 MiB each, where messages start) and parked conversations (their KV rows in RAM, up to 32 GiB)
@@ -462,7 +468,7 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   bits. Against the morning build on the same prompts: writing without drafts 56.4 → 62.2 tok/s, with drafts 82.1 → 83.9,
   the test set's fresh answers 67.2 → 71.2, a Python file edit 75.2 → 94.2; functions 45/45 (43/45), Koda's edits 24/26
   (24/26), English 16/16, Slovenian 12/15 (the same). A cold 37.6k read pays ~1 s for its checkpoints (761 tok/s, was 775).
-- **22 Nov 2026 (noon):** 🦑 **Inkling 2 Mini reads 30-37 % faster** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md#reading-faster-p19),
+- **22 Nov 2026 (noon):** 🦑 **Inkling 2 Mini reads 30-37 % faster** on branch [`inkling2`](docs/INKLING2.md#reading-faster-p19),
   still all in f32: at a 256k context a 4k / 14k / 40k prompt now reads at ~940 / 887 / 776 tok/s (was 717 / 655 / 571), a
   37.6k one at 790 (578; Flash-Next Q4 exact: 802). The full layers' query blocks are sized by the prompt instead of the
   longest context, the 512k mode's shared scratch is used at 256k too (0.43 GiB less VRAM), the NVFP4 experts run one CUDA
@@ -470,13 +476,13 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   slices while the next slice is made. Quality against the build before on the same sets: English 16/16, Slovenian 12/15,
   Koda's edits 24/26 (before: 25/26 at a 256k context, 24/26 at 64k), functions 43/45 (44/45): one task flips with
   the new order of the sums.
-- **22 Nov 2026:** 🦑 **Inkling 2 Mini: 512k and pictures** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md).
+- **22 Nov 2026:** 🦑 **Inkling 2 Mini: 512k and pictures** on branch [`inkling2`](docs/INKLING2.md).
   `run.sh DATA 256k` or `512k`: at 512k the full layers' KV rows past 32,768 are int8 (groups of 32, an f16 scale) and
   buffers that never run at once share memory, 15.24 GiB a card; below 32k the output is the 256k mode's bit for bit, the
   speed the same (fresh 67.2, edits 127.8, a 37.6k read 581 tok/s), past it KL ~4·10⁻³ against f16 (our f16 against
   llama.cpp: 1.2·10⁻²); a needle found at 496,073 tokens. Pictures through the model's vision projector (llama.cpp's mtmd
   on the CPU, ~20 s for 1600×900), in both options. Measured on our machine only.
-- **21 Nov 2026 (evening):** 🦑 **Inkling 2 Mini with an engine of its own** on branch [`inkling2`](https://github.com/Megla123/Scream-P100/blob/inkling2/docs/INKLING2.md):
+- **21 Nov 2026 (evening):** 🦑 **Inkling 2 Mini with an engine of its own** on branch [`inkling2`](docs/INKLING2.md):
   Thinking Machines' 26.4B looped MoE on the same two P100, the whole model in VRAM, every sum exact. 56.6 tok/s fresh
   writing (78.8 with the DSpark drafter and prompt lookup), edits 100-127, reading 794 tok/s at 4k and 646 at 36k, context
   up to 262,144; llama.cpp `690b87d` on the same cards: 13.0 and 143. Its greedy outputs match llama.cpp's. Measured on our
