@@ -4,7 +4,7 @@
 > 21-22 Nov 2026. Nobody else has run it yet. Reports are welcome. On `main` since 29 Nov 2026 (before that on branch `inkling2`).
 
 **Options:** a context of **256k** (the KV cache all in f16) or **512k** (the long part of the KV cache in int8, the first 32k
-tokens exactly as at 256k, the same speed), and **pictures** (the model's vision projector on the CPU) in both. **Reading
+tokens exactly as at 256k, the same speed), and **pictures** in both, with the projector on the CPU by default or on a selected CUDA GPU. **Reading
 30-37 % faster since 22 Nov** (p19, [below](#reading-faster-p19)): 790 tok/s on a 37.6k prompt at 256k or 512k, was 578.
 **A conversation keeps its place** (22 Nov evening, p21-p23, [below](#conversations-keep-their-place-p21-p23)): a chat's next
 turn reads only its new messages (first byte after 0.76 s instead of ~20 s on a 16k conversation), a conversation that
@@ -1209,13 +1209,15 @@ instead, by itself when CTX > 262144:
 
 ## Pictures
 
-`build/ink2_vis` (`src/ink2_vis.cpp`) runs llama.cpp's mtmd at `690b87d`, the code llama-server uses for `--mmproj`: the
-projector's preprocessing and ViT on the CPU (the cards are full at long contexts; `CUDA_VISIBLE_DEVICES=` keeps it off
-them), ~20 s for a 1600×900 picture, 920 rows of 2,304 values. The server keeps one `ink2_vis` running, caches rows by the
-picture's SHA-256 (`INK2_IMG_DIR`, default `/tmp/ink2-img`) and gives each picture's rows ids from 2²⁸ up, made from that
-hash, so a conversation's cached state never mixes two pictures. The engine puts the rows in place of the template's
-placeholder and, as llama.cpp does, skips `token_embd_norm` for them. Checked on this branch's card picture: the title read
-word for word (the 960-token prompt read in 1.5 s, the answer written at 85.5 tok/s).
+The image helper uses llama.cpp's mtmd implementation at `690b87d`. The CPU helper is `build/ink2_vis`. Build the CUDA
+helper with `engine-inkling2/build-vision-cuda.sh` and set `INK2_VISION_DEVICE` to the full NVIDIA GPU UUID to use it.
+`INK2_VISION_RESIDENCY=auto` preloads and retains the CUDA helper. It starts the CPU helper on first use and then retains it. Use `resident` or
+`on-demand` to override that behavior.
+
+The server uses private temporary request directories under the optional `INK2_IMG_DIR` parent, caches embeddings in
+memory by image content, and assigns monotonic image IDs. The engine inserts the embedding rows at the template's image
+placeholder and skips `token_embd_norm` for those rows. The original CPU measurement was about 20 s for a 1600×900 image
+with 920 embedding rows.
 
 ## Reasoning effort: low by default (23 Nov)
 
