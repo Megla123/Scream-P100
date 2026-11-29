@@ -346,6 +346,9 @@ if A.vis:
     PRIVATE_IMAGES = tempfile.TemporaryDirectory(prefix="ink2-images-", dir=image_parent)
 
 VISION_BATCH_GATE = threading.Lock()
+VISION_LIFECYCLE_LOCK = threading.Lock()
+VISION_MAIN_LIFECYCLE = False
+SHUTDOWN_DEFERRED = False
 VIS = {"batches": 0, "proc": None, "lock": threading.Lock(), "ids": collections.OrderedDict(), "next_id": IMG_BASE,
        "embeddings": collections.OrderedDict(), "embedding_bytes": 0, "engine_initialized": False}
 VISION_SLOTS = threading.BoundedSemaphore(2)
@@ -356,14 +359,21 @@ MAX_IMAGE_ROWS = 4096
 IMAGE_WIDTH = 2304
 IMAGE_ID_CACHE = 1024
 IMAGE_CACHE_BYTES = 64 << 20
+IMAGE_DOWNLOAD_LOCK = threading.Lock()
+IMAGE_DOWNLOADS = set()
+SHUTTING_DOWN = False
 
 
 def download_image(src, check):
     """Keep the image deadline and client checks active across DNS, headers and body reads."""
-    proc = subprocess.Popen(["curl", "-q", "--silent", "--fail", "--globoff", "--location", "--max-redirs", "5",
-                             "--proto", "=http,https", "--proto-redir", "=http,https",
-                             "--max-time", str(VISION_SECONDS), "--", src],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    with IMAGE_DOWNLOAD_LOCK:
+        if SHUTTING_DOWN:
+            raise ClientDisconnected
+        proc = subprocess.Popen(["curl", "-q", "--silent", "--fail", "--globoff", "--location", "--max-redirs", "5",
+                                 "--proto", "=http,https", "--proto-redir", "=http,https",
+                                 "--max-time", str(VISION_SECONDS), "--", src],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        IMAGE_DOWNLOADS.add(proc)
     try:
         fd = proc.stdout.fileno()
         poller = select.poll()
@@ -376,6 +386,8 @@ def download_image(src, check):
             chunk = os.read(fd, min(65536, MAX_IMAGE_BYTES + 1 - len(data)))
             if not chunk:
                 result = proc.wait(timeout=1)
+                if SHUTTING_DOWN:
+                    raise ClientDisconnected
                 if result == 28:
                     raise TimeoutError("timed out downloading the image")
                 if result != 0:
@@ -385,10 +397,28 @@ def download_image(src, check):
             if len(data) > MAX_IMAGE_BYTES:
                 raise VisionInputError("image exceeds the encoded size limit")
     finally:
-        if proc.poll() is None:
+        try:
             proc.kill()
             proc.wait(timeout=1)
-        proc.stdout.close()
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            proc.stdout.close()
+            with IMAGE_DOWNLOAD_LOCK:
+                if proc.returncode is not None:
+                    IMAGE_DOWNLOADS.discard(proc)
+
+
+def stop_image_downloads():
+    with IMAGE_DOWNLOAD_LOCK:
+        downloads = tuple(IMAGE_DOWNLOADS)
+    for proc in downloads:
+        proc.kill()
+    for proc in downloads:
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _image_bytes(src, check):
@@ -414,7 +444,30 @@ def _image_bytes(src, check):
     return data
 
 
+@contextmanager
+def vision_lifecycle():
+    """Serialize child publication and cleanup, including across service shutdown."""
+    global VISION_MAIN_LIFECYCLE, SHUTDOWN_DEFERRED
+    main = threading.current_thread() is threading.main_thread()
+    if main:
+        VISION_MAIN_LIFECYCLE = True
+    try:
+        with VISION_LIFECYCLE_LOCK:
+            yield
+    finally:
+        if main:
+            VISION_MAIN_LIFECYCLE = False
+            if SHUTDOWN_DEFERRED:
+                SHUTDOWN_DEFERRED = False
+                _finish_shutdown()
+
+
 def stop_vision():
+    with vision_lifecycle():
+        _stop_vision_locked()
+
+
+def _stop_vision_locked():
     proc = VIS["proc"]
     if proc is None:
         return
@@ -468,21 +521,39 @@ def image_id(digest, count):
 
 def start_vision(check):
     """Start the projector and wait for READY. The caller owns the encoder lock after startup."""
-    if VIS["proc"] is not None and VIS["proc"].poll() is not None:
-        stop_vision()
-    if VIS["proc"] is None:
+    with vision_lifecycle():
+        if SHUTTING_DOWN:
+            raise ClientDisconnected
+        proc = VIS["proc"]
+        if proc is not None:
+            if proc.poll() is None:
+                return proc
+            _stop_vision_locked()
         gpu = A.vision_device != "cpu"
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=A.vision_device if gpu else "")
         exe = os.path.abspath(A.vis) if os.path.dirname(A.vis) else A.vis
         args = [exe, "--mmproj", os.path.abspath(A.mmproj), "--model", os.path.abspath(A.model),
                 "--max-tokens", str(MAX_IMAGE_ROWS)]
+        ready = ["ready", str(IMAGE_WIDTH)]
         if gpu:
             args.append("--gpu")
-        VIS["proc"] = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-                                       cwd=PRIVATE_IMAGES.name, start_new_session=True, env=env)
-        os.set_blocking(VIS["proc"].stdin.fileno(), False)
-        if vision_fields(VIS["proc"], check) != ["ready", str(IMAGE_WIDTH)]:
+            ready.append("gpu")
+            if VISION_RESIDENT:
+                args.append("--warmup")
+                ready.append("warmed")
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                                cwd=PRIVATE_IMAGES.name, start_new_session=True, env=env)
+        VIS["proc"] = proc
+    if SHUTTING_DOWN:
+        raise ClientDisconnected
+    try:
+        os.set_blocking(proc.stdin.fileno(), False)
+        if vision_fields(proc, check) != ready:
             raise RuntimeError(f"ink2_vis could not start on {A.vision_device}; see server log")
+    except Exception:
+        stop_vision()
+        raise
+    return proc
 
 
 def preload_vision():
@@ -531,15 +602,23 @@ def encode_image(src, work, check):
             cache.move_to_end(digest)
             values, count = hit
             return image_id(digest, count), values, count
-        start_vision(check)
+        proc = start_vision(check)
         img.write_bytes(data)
-        proc = VIS["proc"]
-        command = f"{work.name}/{img.name} {work.name}/{rows.name}\n".encode()
+        input_path = f"{work.name}/{img.name}"
+        command = f"{input_path} {work.name}/{rows.name}\n".encode()
         if proc.stdin.write(command) != len(command):
             raise RuntimeError("ink2_vis did not accept the image")
         answer = vision_fields(proc, check)
-        if answer and answer[0] == "err":
+        # Legacy CPU helpers share the CPU READY line and echo the submitted path on decode failure.
+        legacy_input = A.vision_device == "cpu" and answer == ["err", "cannot", "read", "image", input_path]
+        if answer == ["err", "input"] or legacy_input:
             raise VisionInputError("the projector could not decode this image")
+        if answer == ["err", "encode"]:
+            raise RuntimeError(f"ink2_vis failed to encode an image on {A.vision_device}; see server log")
+        if answer == ["err", "read"]:
+            raise RuntimeError("ink2_vis could not read the prepared image")
+        if answer == ["err", "write"]:
+            raise RuntimeError("ink2_vis could not write the embedding file")
         if len(answer) != 4 or answer[0] != "ok" or not answer[1].isdigit() or answer[2] != str(IMAGE_WIDTH):
             raise RuntimeError("invalid ink2_vis response")
         count = int(answer[1])
@@ -1342,21 +1421,34 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.end_headers()
+            self.wfile.write(b)
+        except ConnectionError:
+            self.close_connection = True
 
     def _body(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
-    def _gone(self):
-        # A peer may shut down its write side after the request and still read
-        # the response. Watch for socket errors or full hangup. Streaming
-        # writes also detect a graceful client close once TCP reports the reset.
+    def _gone(self, streaming):
+        # Streaming clients can half-close their request and still read the
+        # reply. SSE writes detect the reset when such a client has actually
+        # left. For JSON replies, treat EOF as cancellation to avoid waiting
+        # until the final write to detect an abandoned request.
         poller = select.poll()
-        poller.register(self.connection, 0)
-        return any(events & (select.POLLHUP | select.POLLERR | select.POLLNVAL)
-                   for _, events in poller.poll(0))
+        poller.register(self.connection, 0 if streaming else select.POLLIN)
+        for _, events in poller.poll(0):
+            if events & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                return True
+            if events & select.POLLIN:
+                try:
+                    return not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                except BlockingIOError:
+                    return False
+                except OSError:
+                    return True
+        return False
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -1437,7 +1529,7 @@ class H(BaseHTTPRequestHandler):
         stream = ChatStream(self, "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)) if body.get("stream") else None
 
         def check_vision():
-            if self._gone():
+            if self._gone(stream is not None):
                 raise ClientDisconnected
             if stream:
                 stream.keepalive()
@@ -1512,7 +1604,7 @@ class H(BaseHTTPRequestHandler):
             cid = stream.chunk["id"]
 
         def service():
-            if self._gone():
+            if self._gone(stream is not None):
                 raise ClientDisconnected
             if stream:
                 stream.keepalive()
@@ -1652,6 +1744,7 @@ class H(BaseHTTPRequestHandler):
                                     "choices": [{"index": 0, "finish_reason": finish, "message": message}],
                                     "usage": usage, "timings": timings})
         except ClientDisconnected:
+            self.close_connection = True
             print("ink2_server: the client left", file=sys.stderr, flush=True)
         except Exception as ex:
             if stream:
@@ -1686,6 +1779,22 @@ def ticker():
 
 
 def _stop(*_):   # the node stops a profile with SIGTERM to this process: the engine (started by ink2-ovoj.sh) goes with it
+    global SHUTTING_DOWN, SHUTDOWN_DEFERRED
+    if SHUTTING_DOWN:
+        return
+    SHUTTING_DOWN = True
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if VISION_MAIN_LIFECYCLE:
+        # The signal handler interrupted eager startup or cleanup on this thread.
+        # Finish after releasing the lock and publishing any newly spawned child.
+        SHUTDOWN_DEFERRED = True
+        return
+    _finish_shutdown()
+
+
+def _finish_shutdown():
+    stop_image_downloads()
     pid = int(os.environ.get("INK2_ENGINE_PID") or 0)
     if pid:
         try:

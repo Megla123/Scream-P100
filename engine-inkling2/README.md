@@ -29,9 +29,11 @@ python3 engine-inkling2/tools/multi_bench.py http://127.0.0.1:8080 1,2,4   # wit
 
 Streaming responses send SSE comments after 15 seconds without output, including while queued or reading the prompt.
 Set `INK2_STREAM_TOOL_ARGUMENTS=1` on the server to enable incremental arguments for declared functions in the standard
-Inkling tool format. The default sends whole tool calls. The native engine skips disconnected socket requests and checks
-for cancellation between prefill chunks. These checks require rebuilding `ink2_v1`. Run
-`python3 engine-inkling2/tools/stream_check.py` to verify the HTTP protocol and disconnect handling with a simulated engine.
+Inkling tool format. The default sends whole tool calls. Streaming clients can close their write side and keep reading SSE.
+For non-streaming requests, the server treats a client write-side close as cancellation so it can release queued or active
+work before sending the JSON reply. Rebuild `ink2_v1` or `ink2_1c` to enable native cancellation checks before queued socket
+requests start and between prefill chunks. The experimental `ink2_tpb` and `ink2_pp` builds lack those native checks.
+Run `python3 engine-inkling2/tools/stream_check.py` to verify the HTTP protocol and disconnect handling with a simulated engine.
 
 | Path | What |
 |---|---|
@@ -73,8 +75,9 @@ own CUDA device selection.
 
 Use `--vision-residency` or `INK2_VISION_RESIDENCY` to choose `auto` (load the GPU projector at startup and retain it,
 load the CPU projector on first use), `resident` (preload and retain either device), or `on-demand` (release after image
-preparation and reuse recent embeddings). A GPU selection requires the CUDA helper and projector weights. The server
-reports a startup or encoding failure if the selected device is unavailable. Requests can contain up to four images,
-each up to 16 MiB encoded. The experimental multi-conversation builds continue to serve text only.
+preparation and reuse recent embeddings). GPU mode requires projector weights and a CUDA helper that reports GPU
+readiness. Rebuild older CUDA helpers with `build-vision-cuda.sh`. A resident GPU projector must encode a synthetic 1600×900 image before the server starts listening. An undecodable image is a
+request error. If the helper cannot encode an image or write its embeddings, the server reports a server error and
+restarts the helper on the next image that needs encoding. Requests can contain up to four images, each up to 16 MiB encoded. The experimental multi-conversation builds continue to serve text only.
 
 Run `python3 engine-inkling2/tools/vision_device_check.py` to check device selection and lifecycle with a simulated helper.
