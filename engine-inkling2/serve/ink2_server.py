@@ -1385,21 +1385,34 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.end_headers()
+            self.wfile.write(b)
+        except ConnectionError:
+            self.close_connection = True
 
     def _body(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
-    def _gone(self):
-        # A peer may shut down its write side after the request and still read
-        # the response. Watch for socket errors or full hangup. Streaming
-        # writes also detect a graceful client close once TCP reports the reset.
+    def _gone(self, streaming):
+        # Streaming clients can half-close their request and still read the
+        # reply. SSE writes detect the reset when such a client has actually
+        # left. For JSON replies, treat EOF as cancellation to avoid waiting
+        # until the final write to detect an abandoned request.
         poller = select.poll()
-        poller.register(self.connection, 0)
-        return any(events & (select.POLLHUP | select.POLLERR | select.POLLNVAL)
-                   for _, events in poller.poll(0))
+        poller.register(self.connection, 0 if streaming else select.POLLIN)
+        for _, events in poller.poll(0):
+            if events & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                return True
+            if events & select.POLLIN:
+                try:
+                    return not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                except BlockingIOError:
+                    return False
+                except OSError:
+                    return True
+        return False
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -1555,7 +1568,7 @@ class H(BaseHTTPRequestHandler):
             cid = stream.chunk["id"]
 
         def service():
-            if self._gone():
+            if self._gone(stream is not None):
                 raise ClientDisconnected
             if stream:
                 stream.keepalive()
@@ -1695,6 +1708,7 @@ class H(BaseHTTPRequestHandler):
                                     "choices": [{"index": 0, "finish_reason": finish, "message": message}],
                                     "usage": usage, "timings": timings})
         except ClientDisconnected:
+            self.close_connection = True
             print("ink2_server: the client left", file=sys.stderr, flush=True)
         except Exception as ex:
             if stream:
