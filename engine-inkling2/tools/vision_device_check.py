@@ -42,6 +42,24 @@ for line in sys.stdin:
 """
 
 
+LEGACY_CPU_HELPER = """#!/usr/bin/env python3
+from pathlib import Path
+import sys
+
+print("ready 2304", flush=True)
+for line in sys.stdin:
+    image, rows = line.split()
+    payload = Path(image).read_bytes()
+    if payload == b"malformed":
+        print(f"err cannot read image {image}", flush=True)
+    elif payload == b"encode":
+        print("err encode rc 3", flush=True)
+    else:
+        Path(rows).write_bytes(bytes(2304 * 4))
+        print("ok 1 2304 1", flush=True)
+"""
+
+
 FAKE_CURL = """#!/usr/bin/env python3
 import os
 from pathlib import Path
@@ -146,9 +164,9 @@ class VisionDevice(unittest.TestCase):
     def source(payload):
         return "data:image/png;base64," + base64.b64encode(payload).decode()
 
-    def encode(self, module):
+    def encode(self, module, payload=b"picture"):
         with TemporaryDirectory(dir=module.PRIVATE_IMAGES.name) as path:
-            return module.encode_image(self.source(b"picture"), Path(path), lambda: None)
+            return module.encode_image(self.source(payload), Path(path), lambda: None)
 
     def launch_log(self, module):
         return (Path(module.PRIVATE_IMAGES.name) / "launch").read_text()
@@ -200,6 +218,22 @@ class VisionDevice(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ink2_vis could not start"):
                 module.preload_vision()
         self.assertIsNone(module.VIS["proc"])
+
+    def test_resident_legacy_cpu_survives_malformed_image_and_recovers_from_backend_failure(self):
+        self.helper.write_text(LEGACY_CPU_HELPER)
+        module = self.load("--vision-residency", "resident")
+        module.preload_vision()
+        original = module.VIS["proc"]
+        with self.assertRaisesRegex(module.VisionInputError, "could not decode this image"):
+            self.encode(module, b"malformed")
+        self.assertEqual(self.encode(module)[-1], 1)
+        self.assertIs(module.VIS["proc"], original)
+        with self.assertRaisesRegex(RuntimeError, "invalid ink2_vis response"):
+            self.encode(module, b"encode")
+        self.assertIsNotNone(original.poll())
+        self.assertIsNone(module.VIS["proc"])
+        self.assertEqual(self.encode(module, b"another picture")[-1], 1)
+        self.assertIsNot(module.VIS["proc"], original)
 
     def test_on_demand_gpu_rejects_legacy_ready(self):
         module = self.load("--vision-device", GPU, "--vision-residency", "on-demand")

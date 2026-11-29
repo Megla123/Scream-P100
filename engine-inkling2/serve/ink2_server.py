@@ -604,11 +604,14 @@ def encode_image(src, work, check):
             return image_id(digest, count), values, count
         proc = start_vision(check)
         img.write_bytes(data)
-        command = f"{work.name}/{img.name} {work.name}/{rows.name}\n".encode()
+        input_path = f"{work.name}/{img.name}"
+        command = f"{input_path} {work.name}/{rows.name}\n".encode()
         if proc.stdin.write(command) != len(command):
             raise RuntimeError("ink2_vis did not accept the image")
         answer = vision_fields(proc, check)
-        if answer == ["err", "input"]:
+        # Legacy CPU helpers share the CPU READY line and echo the submitted path on decode failure.
+        legacy_input = A.vision_device == "cpu" and answer == ["err", "cannot", "read", "image", input_path]
+        if answer == ["err", "input"] or legacy_input:
             raise VisionInputError("the projector could not decode this image")
         if answer == ["err", "encode"]:
             raise RuntimeError(f"ink2_vis failed to encode an image on {A.vision_device}; see server log")
