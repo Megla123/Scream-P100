@@ -346,6 +346,9 @@ if A.vis:
     PRIVATE_IMAGES = tempfile.TemporaryDirectory(prefix="ink2-images-", dir=image_parent)
 
 VISION_BATCH_GATE = threading.Lock()
+VISION_LIFECYCLE_LOCK = threading.Lock()
+VISION_MAIN_LIFECYCLE = False
+SHUTDOWN_DEFERRED = False
 VIS = {"batches": 0, "proc": None, "lock": threading.Lock(), "ids": collections.OrderedDict(), "next_id": IMG_BASE,
        "embeddings": collections.OrderedDict(), "embedding_bytes": 0, "engine_initialized": False}
 VISION_SLOTS = threading.BoundedSemaphore(2)
@@ -407,9 +410,7 @@ def download_image(src, check):
 
 
 def stop_image_downloads():
-    global SHUTTING_DOWN
     with IMAGE_DOWNLOAD_LOCK:
-        SHUTTING_DOWN = True
         downloads = tuple(IMAGE_DOWNLOADS)
     for proc in downloads:
         proc.kill()
@@ -443,7 +444,30 @@ def _image_bytes(src, check):
     return data
 
 
+@contextmanager
+def vision_lifecycle():
+    """Serialize child publication and cleanup, including across service shutdown."""
+    global VISION_MAIN_LIFECYCLE, SHUTDOWN_DEFERRED
+    main = threading.current_thread() is threading.main_thread()
+    if main:
+        VISION_MAIN_LIFECYCLE = True
+    try:
+        with VISION_LIFECYCLE_LOCK:
+            yield
+    finally:
+        if main:
+            VISION_MAIN_LIFECYCLE = False
+            if SHUTDOWN_DEFERRED:
+                SHUTDOWN_DEFERRED = False
+                _finish_shutdown()
+
+
 def stop_vision():
+    with vision_lifecycle():
+        _stop_vision_locked()
+
+
+def _stop_vision_locked():
     proc = VIS["proc"]
     if proc is None:
         return
@@ -497,9 +521,14 @@ def image_id(digest, count):
 
 def start_vision(check):
     """Start the projector and wait for READY. The caller owns the encoder lock after startup."""
-    if VIS["proc"] is not None and VIS["proc"].poll() is not None:
-        stop_vision()
-    if VIS["proc"] is None:
+    with vision_lifecycle():
+        if SHUTTING_DOWN:
+            raise ClientDisconnected
+        proc = VIS["proc"]
+        if proc is not None:
+            if proc.poll() is None:
+                return proc
+            _stop_vision_locked()
         gpu = A.vision_device != "cpu"
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=A.vision_device if gpu else "")
         exe = os.path.abspath(A.vis) if os.path.dirname(A.vis) else A.vis
@@ -508,18 +537,23 @@ def start_vision(check):
         ready = ["ready", str(IMAGE_WIDTH)]
         if gpu:
             args.append("--gpu")
+            ready.append("gpu")
             if VISION_RESIDENT:
                 args.append("--warmup")
                 ready.append("warmed")
-        VIS["proc"] = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-                                       cwd=PRIVATE_IMAGES.name, start_new_session=True, env=env)
-        try:
-            os.set_blocking(VIS["proc"].stdin.fileno(), False)
-            if vision_fields(VIS["proc"], check) != ready:
-                raise RuntimeError(f"ink2_vis could not start on {A.vision_device}; see server log")
-        except Exception:
-            stop_vision()
-            raise
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                                cwd=PRIVATE_IMAGES.name, start_new_session=True, env=env)
+        VIS["proc"] = proc
+    if SHUTTING_DOWN:
+        raise ClientDisconnected
+    try:
+        os.set_blocking(proc.stdin.fileno(), False)
+        if vision_fields(proc, check) != ready:
+            raise RuntimeError(f"ink2_vis could not start on {A.vision_device}; see server log")
+    except Exception:
+        stop_vision()
+        raise
+    return proc
 
 
 def preload_vision():
@@ -568,9 +602,8 @@ def encode_image(src, work, check):
             cache.move_to_end(digest)
             values, count = hit
             return image_id(digest, count), values, count
-        start_vision(check)
+        proc = start_vision(check)
         img.write_bytes(data)
-        proc = VIS["proc"]
         command = f"{work.name}/{img.name} {work.name}/{rows.name}\n".encode()
         if proc.stdin.write(command) != len(command):
             raise RuntimeError("ink2_vis did not accept the image")
@@ -1743,8 +1776,21 @@ def ticker():
 
 
 def _stop(*_):   # the node stops a profile with SIGTERM to this process: the engine (started by ink2-ovoj.sh) goes with it
+    global SHUTTING_DOWN, SHUTDOWN_DEFERRED
+    if SHUTTING_DOWN:
+        return
+    SHUTTING_DOWN = True
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if VISION_MAIN_LIFECYCLE:
+        # The signal handler interrupted eager startup or cleanup on this thread.
+        # Finish after releasing the lock and publishing any newly spawned child.
+        SHUTDOWN_DEFERRED = True
+        return
+    _finish_shutdown()
+
+
+def _finish_shutdown():
     stop_image_downloads()
     pid = int(os.environ.get("INK2_ENGINE_PID") or 0)
     if pid:

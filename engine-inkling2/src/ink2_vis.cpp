@@ -123,7 +123,7 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "ink2_vis: projector readiness encode failed\n");
         return 1;
     }
-    std::printf("ready %d%s\n", n_embd, warmup ? " warmed" : "");
+    std::printf("ready %d%s%s\n", n_embd, gpu ? " gpu" : "", warmup ? " warmed" : "");
     std::fflush(stdout);
     std::string line;
     while (std::getline(std::cin, line)) {

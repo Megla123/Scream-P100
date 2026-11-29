@@ -21,7 +21,8 @@ def rep(a, b):
 rep("A, _ = ap.parse_known_args()",
     'ap.add_argument("--slots", type=int, default=4, help="generations at once (the engine\'s conversation slots)")\n'
     "A, _ = ap.parse_known_args()")
-rep("LOCK = threading.Lock()", "LOCK = threading.BoundedSemaphore(A.slots)   # make_multi.py: up to --slots conversations at once")
+rep("\nLOCK = threading.Lock()\n",
+    "\nLOCK = threading.BoundedSemaphore(A.slots)   # make_multi.py: up to --slots conversations at once\n")
 rep('"total_slots": 1,', '"total_slots": A.slots,')
 rep('"build_info": "ink2_v1"', f'"build_info": "{name}"')
 Path(dst).write_text(s, encoding="utf-8", newline="\n")

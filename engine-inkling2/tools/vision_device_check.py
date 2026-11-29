@@ -21,9 +21,6 @@ GPU = "GPU-abcdef12-3456-7890-abcd-ef0123456789"
 HELPER = """#!/usr/bin/env python3
 import os
 from pathlib import Path
-import signal
-import subprocess
-import sys
 import sys
 
 gpu = "--gpu" in sys.argv
@@ -31,7 +28,9 @@ warmup = "--warmup" in sys.argv
 Path("launch").write_text(f'{os.environ["CUDA_VISIBLE_DEVICES"]}:{gpu}:{warmup}')
 if gpu and warmup and os.environ.get("FAIL_GPU"):
     sys.exit(1)
-print("ready 2304" + (" warmed" if warmup and not os.environ.get("LEGACY_READY") else ""), flush=True)
+gpu_ready = gpu and not os.environ.get("LEGACY_READY")
+print("ready 2304" + (" gpu" if gpu_ready else "")
+      + (" warmed" if warmup and not os.environ.get("NO_WARMUP_READY") else ""), flush=True)
 for line in sys.stdin:
     image, rows = map(Path, line.split())
     payload = image.read_bytes()
@@ -69,6 +68,57 @@ def download():
         pass
 
 threading.Thread(target=download, daemon=True).start()
+while True:
+    signal.pause()
+"""
+
+
+SHUTDOWN_DURING_SPAWN = """
+import os
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from stream_check import load_server
+
+directory = Path(sys.argv[1])
+eager = sys.argv[2] == "eager"
+server = load_server(directory, extra_args=[
+    "--vis", str(directory / "helper"), "--mmproj", "fake",
+    "--vision-residency", "resident" if eager else "on-demand",
+], settings={"INK2_IMG_DIR": str(directory), "INK2_VISION_DEVICE": "cpu"})
+popen = subprocess.Popen
+finish_shutdown = server._finish_shutdown
+shutdown_started = threading.Event()
+
+def launch(*args, **kwargs):
+    proc = popen(*args, **kwargs)
+    (directory / "projector.pid").write_text(str(proc.pid))
+    # Deliver SIGTERM after Popen creates its child and before the caller publishes it.
+    os.kill(os.getpid(), signal.SIGTERM)
+    if not eager and not shutdown_started.wait(3):
+        raise RuntimeError("shutdown handler did not run during worker spawn")
+    return proc
+
+def finish():
+    shutdown_started.set()
+    finish_shutdown()
+
+server.subprocess.Popen = launch
+server._finish_shutdown = finish
+signal.signal(signal.SIGTERM, server._stop)
+if eager:
+    server.preload_vision()
+    raise RuntimeError("eager preload returned after SIGTERM")
+
+def start():
+    try:
+        server.start_vision(lambda: None)
+    except server.ClientDisconnected:
+        pass
+
+threading.Thread(target=start, daemon=True).start()
 while True:
     signal.pause()
 """
@@ -146,10 +196,51 @@ class VisionDevice(unittest.TestCase):
 
     def test_gpu_ready_requires_warmup_confirmation(self):
         module = self.load(INK2_VISION_DEVICE=GPU)
-        with patch.dict(os.environ, {"LEGACY_READY": "1"}):
+        with patch.dict(os.environ, {"NO_WARMUP_READY": "1"}):
             with self.assertRaisesRegex(RuntimeError, "ink2_vis could not start"):
                 module.preload_vision()
         self.assertIsNone(module.VIS["proc"])
+
+    def test_on_demand_gpu_rejects_legacy_ready(self):
+        module = self.load("--vision-device", GPU, "--vision-residency", "on-demand")
+        with patch.dict(os.environ, {"LEGACY_READY": "1"}):
+            with self.assertRaisesRegex(RuntimeError, "ink2_vis could not start"):
+                self.encode(module)
+        self.assertEqual(self.launch_log(module), GPU + ":True:False")
+        self.assertIsNone(module.VIS["proc"])
+
+    def test_shutdown_prevents_new_projector_launch(self):
+        module = self.load()
+        with (patch.object(module, "_finish_shutdown") as finish,
+              patch.object(module.signal, "signal"),
+              patch.object(module.subprocess, "Popen") as launch):
+            module._stop()
+            finish.assert_called_once_with()
+            with self.assertRaises(module.ClientDisconnected):
+                self.encode(module)
+            launch.assert_not_called()
+
+    def test_pid_only_shutdown_during_projector_spawn_reaps_child(self):
+        env = dict(os.environ)
+        env.pop("INK2_ENGINE_PID", None)
+        pid_file = self.directory / "projector.pid"
+        for mode in ("eager", "worker"):
+            with self.subTest(mode=mode):
+                pid_file.unlink(missing_ok=True)
+                with subprocess.Popen([sys.executable, "-c", SHUTDOWN_DURING_SPAWN, str(self.directory), mode],
+                                      cwd=Path(__file__).resolve().parent, env=env, start_new_session=True) as server:
+                    try:
+                        self.assertEqual(server.wait(timeout=5), 0)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid_file.read_text()), 0)
+                    finally:
+                        if server.poll() is None:
+                            server.kill()
+                        if pid_file.exists():
+                            try:
+                                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
 
     def test_http_distinguishes_bad_image_from_helper_failures(self):
         module = self.load("--vision-residency", "resident")
