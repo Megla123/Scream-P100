@@ -280,26 +280,63 @@ class Streaming(unittest.TestCase):
         self.assertIn("execution deadline", events[-1]["error"]["message"])
         self.assertEqual(conn.recv(1), b"")
 
-    def test_client_can_finish_writing_and_still_read_its_response(self):
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                client = self.resources.enter_context(socket.create_connection(("127.0.0.1", self.http.server_port), timeout=3))
-                body = json.dumps({"model": "inkling2-mini", "stream": stream}).encode()
-                client.sendall(
-                    (f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
-                     f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
-                )
-                client.shutdown(socket.SHUT_WR)
-                conn, _ = self.engine()
-                engine_record(conn, t=[self.ink.T_TEXT, ord("x")])
-                self.finish(conn)
-                with http.client.HTTPResponse(client) as response:
-                    response.begin()
-                    self.assertEqual(response.status, 200)
-                    if stream:
-                        self.assertEqual(frames(response)[-1], b"[DONE]")
-                    else:
-                        self.assertEqual(json.load(response)["choices"][0]["message"]["content"], "x")
+    def test_streaming_client_can_finish_writing_and_still_read_its_response(self):
+        client = self.resources.enter_context(socket.create_connection(("127.0.0.1", self.http.server_port), timeout=3))
+        body = json.dumps({"model": "inkling2-mini", "stream": True}).encode()
+        client.sendall(
+            (f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+        )
+        client.shutdown(socket.SHUT_WR)
+        conn, _ = self.engine()
+        engine_record(conn, t=[self.ink.T_TEXT, ord("x")])
+        self.finish(conn)
+        with http.client.HTTPResponse(client) as response:
+            response.begin()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(frames(response)[-1], b"[DONE]")
+
+    def test_abandoned_nonstream_request_leaves_queue(self):
+        waiting = threading.Event()
+        finished = threading.Event()
+        gone = self.ink.H._gone
+        finish_request = self.http.finish_request
+        checks = 0
+
+        def notify_when_waiting(handler, streaming):
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                waiting.set()
+            return gone(handler, streaming)
+
+        def notify_when_finished(*args):
+            try:
+                finish_request(*args)
+            finally:
+                finished.set()
+
+        self.http.finish_request = notify_when_finished
+        with self.ink.LOCK, patch.object(self.ink.H, "_gone", notify_when_waiting):
+            client = self.request(stream=False)
+            self.assertTrue(waiting.wait(1), "request did not reach the queue")
+            client.close()
+            self.assertTrue(finished.wait(1), "disconnected request still queued")
+        self.assertEqual(self.ink.STATE["requests"], 0)
+
+    def test_abandoned_nonstream_request_releases_active_engine(self):
+        client = self.request(stream=False)
+        conn, _ = self.engine()
+        client.close()
+        self.assertEqual(conn.recv(1), b"")
+
+        client = self.request(stream=False)
+        conn, _ = self.engine()
+        engine_record(conn, t=[self.ink.T_TEXT, ord("x")])
+        self.finish(conn)
+        with client.getresponse() as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.load(response)["choices"][0]["message"]["content"], "x")
 
     def test_client_descriptor_above_select_limit(self):
         soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
