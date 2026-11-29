@@ -1493,7 +1493,7 @@ class H(BaseHTTPRequestHandler):
         stream = ChatStream(self, "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)) if body.get("stream") else None
 
         def check_vision():
-            if self._gone():
+            if self._gone(stream is not None):
                 raise ClientDisconnected
             if stream:
                 stream.keepalive()
