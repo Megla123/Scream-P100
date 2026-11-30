@@ -28,6 +28,20 @@
     "extends": "inkling",
     "settings": {
       "backend": "ink2_v1"
+    },
+    "ingredients": {
+      "prerequisites": {
+        "pillow": {
+          "description": "Required in the selected server_python environment when the Megla HTTP adapter serves images with a vision projector on CPU or GPU. Optional for text-only serving.",
+          "required": false,
+          "source": {
+            "url": "https://pypi.org/project/Pillow/"
+          },
+          "install": [
+            "python -m pip install Pillow"
+          ]
+        }
+      }
     }
   },
   "inkling-2-mini-one-card": {

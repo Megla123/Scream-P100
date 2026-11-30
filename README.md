@@ -364,6 +364,10 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   - Only the two UD-Q4_K_XL templates set the new switches; every other profile and mode keeps its settings. With the
     switches off, the engine does exactly what it did before.
   - Also new, off by default: `FNX_NUMA_RING` (no gain on our server). [Details](docs/GUIDE.md#faster-writing-for-ud-q4_k_xl-30-nov).
+  - **Later the same day:** Keoian's learned stop rule `FNX_DRAFT_STOP_ISO` (#13) is now on by default in the UD-Q4_K_XL
+    templates. On top of the above, at 125 W a card: fresh writing +2.5 %, sampled writing +3-4 %, writing after long
+    reads +4-7 %, the same first-token logits (45 of 45) and greedy answers.
+    [Details](docs/GUIDE.md#keoians-learned-stop-rule-on-by-default-30-nov-later).
 
   [![Exact UD-Q4_K_XL, 30 Nov: code edits 61.5 to 67.6 tok/s, writing 510k deep 34.2 to 37.9, the same first-token logits](docs/flashnext-fn3.jpg)](docs/GUIDE.md#faster-writing-for-ud-q4_k_xl-30-nov)
 

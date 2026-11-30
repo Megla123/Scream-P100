@@ -922,6 +922,78 @@
       "values": "Text. Empty or unset uses the upstream note.",
       "related": ["env.ink2_loop_call"]
     },
+    "env.ink2_loop_resample": {
+      "kind": "setting",
+      "summary": "Select sampling for a Megla request recovering from a tool loop.",
+      "values": "0 retains the request's sampler settings, 1 (default) uses temperature 1 and a fixed seed with the configured note, and 2 can sample before adding the note. The shared sampler uses its supported top-k limit.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_seed": {
+      "kind": "setting",
+      "summary": "Set the fixed Megla tool-loop recovery seed.",
+      "values": "Nonnegative integer up to 9223372036854775807. Default 20261130. Used when loop resampling is enabled.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_collapse": {
+      "kind": "setting",
+      "summary": "Collapse repeated tool-loop steps in the Megla prompt.",
+      "values": "1 (default) keeps the first step and summarizes repetitions. 0 disables collapse.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_sig": {
+      "kind": "setting",
+      "summary": "Detect repeated Megla calls after masking variable values.",
+      "values": "Nonnegative integer signature repetition threshold. Default 4. Zero disables signature matching.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_cycle_max": {
+      "kind": "setting",
+      "summary": "Limit the tool-call cycle length checked by Megla.",
+      "values": "Integer. Default 5. Values below 2 disable detection of multi-step cycles.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_think_once": {
+      "kind": "setting",
+      "summary": "Apply one Megla reasoning budget across a response.",
+      "values": "1 (default) retains the reasoning tally and prevents reopening reasoning where the engine supports token bans. 0 resets the tally between blocks.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_ban": {
+      "kind": "setting",
+      "summary": "Rewind a looping Megla call and ban its starting token.",
+      "values": "1 (default) enables rewinding and token bans on compatible engines. 0 drops the repeated call without attempting a ban.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_user": {
+      "kind": "setting",
+      "summary": "Add a user-role reminder when a Megla tool loop persists.",
+      "values": "1 (default) enables the reminder when system-note recovery is enabled. 0 disables it.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_user_msg": {
+      "kind": "setting",
+      "summary": "Customize the Megla user-role tool-loop reminder.",
+      "values": "Text. Supports the placeholders {what} and {n}. Empty or unset uses the upstream reminder.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_last": {
+      "kind": "setting",
+      "summary": "Run a Megla response without tools when a loop persists.",
+      "values": "Nonnegative integer repetition threshold for repeated calls. Default 6. Zero disables this fallback. Multi-step cycles use a three-round threshold when enabled.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_tool_error": {
+      "kind": "setting",
+      "summary": "Use the tool-error message marker in Megla prompts.",
+      "values": "0 (default) leaves the marker disabled. 1 enables it.",
+      "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_lenient": {
+      "kind": "setting",
+      "summary": "Recognize alternate tool-call forms in the Megla adapter.",
+      "values": "1 (default) enables lenient parsing, including supported XML forms. 0 disables these additional forms.",
+      "related": ["env.ink2_loop_call"]
+    },
     "env.ink2_empty_step": {
       "kind": "setting",
       "summary": "Retry an empty Megla tool-enabled response once.",
@@ -1055,7 +1127,7 @@
     "env.fnx_draft_stop_iso": {
       "kind": "setting",
       "summary": "Load a fitted Flash-Next MTP draft-stop rule.",
-      "values": "Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability in serial generation. Batched generation does not use this rule.",
+      "values": "Path to a fitted rule table. Unset disables the rule. The upstream UD-Q4_K_XL 96 GB run profiles supply the matching table with the default draft vocabulary. A matching entry overrides the adaptive length planner and minimum draft probability in serial generation. Batched generation does not use this rule.",
       "related": [
         "env.fnx_draft_stop_iso_theta",
         "env.fnx_draft_trace"

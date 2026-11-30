@@ -1532,6 +1532,138 @@ Set Megla's system note when generation loops inside a tool call.
 - **Legacy names and notes** INK2_LOOP_CALL_NOTE
 - **Related settings** `env.ink2_loop_call`
 
+### `env.ink2_loop_resample`
+
+Select sampling for a Megla request recovering from a tool loop.
+
+- **JSON paths** `settings.env.ink2_loop_resample, profiles.<profile>.settings.env.ink2_loop_resample`
+- **Command line** `--set 'env.ink2_loop_resample=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_RESAMPLE`
+- **Valid values** 0 retains the request's sampler settings, 1 (default) uses temperature 1 and a fixed seed with the configured note, and 2 can sample before adding the note. The shared sampler uses its supported top-k limit.
+- **Legacy names and notes** INK2_LOOP_RESAMPLE
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_seed`
+
+Set the fixed Megla tool-loop recovery seed.
+
+- **JSON paths** `settings.env.ink2_loop_seed, profiles.<profile>.settings.env.ink2_loop_seed`
+- **Command line** `--set 'env.ink2_loop_seed=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_SEED`
+- **Valid values** Nonnegative integer up to 9223372036854775807. Default 20261130. Used when loop resampling is enabled.
+- **Legacy names and notes** INK2_LOOP_SEED
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_collapse`
+
+Collapse repeated tool-loop steps in the Megla prompt.
+
+- **JSON paths** `settings.env.ink2_loop_collapse, profiles.<profile>.settings.env.ink2_loop_collapse`
+- **Command line** `--set 'env.ink2_loop_collapse=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_COLLAPSE`
+- **Valid values** 1 (default) keeps the first step and summarizes repetitions. 0 disables collapse.
+- **Legacy names and notes** INK2_LOOP_COLLAPSE
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_sig`
+
+Detect repeated Megla calls after masking variable values.
+
+- **JSON paths** `settings.env.ink2_loop_sig, profiles.<profile>.settings.env.ink2_loop_sig`
+- **Command line** `--set 'env.ink2_loop_sig=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_SIG`
+- **Valid values** Nonnegative integer signature repetition threshold. Default 4. Zero disables signature matching.
+- **Legacy names and notes** INK2_LOOP_SIG
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_cycle_max`
+
+Limit the tool-call cycle length checked by Megla.
+
+- **JSON paths** `settings.env.ink2_loop_cycle_max, profiles.<profile>.settings.env.ink2_loop_cycle_max`
+- **Command line** `--set 'env.ink2_loop_cycle_max=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_CYCLE_MAX`
+- **Valid values** Integer. Default 5. Values below 2 disable detection of multi-step cycles.
+- **Legacy names and notes** INK2_LOOP_CYCLE_MAX
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_think_once`
+
+Apply one Megla reasoning budget across a response.
+
+- **JSON paths** `settings.env.ink2_think_once, profiles.<profile>.settings.env.ink2_think_once`
+- **Command line** `--set 'env.ink2_think_once=JSON'`
+- **Environment** `SP100_ENV__INK2_THINK_ONCE`
+- **Valid values** 1 (default) retains the reasoning tally and prevents reopening reasoning where the engine supports token bans. 0 resets the tally between blocks.
+- **Legacy names and notes** INK2_THINK_ONCE
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_ban`
+
+Rewind a looping Megla call and ban its starting token.
+
+- **JSON paths** `settings.env.ink2_loop_ban, profiles.<profile>.settings.env.ink2_loop_ban`
+- **Command line** `--set 'env.ink2_loop_ban=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_BAN`
+- **Valid values** 1 (default) enables rewinding and token bans on compatible engines. 0 drops the repeated call without attempting a ban.
+- **Legacy names and notes** INK2_LOOP_BAN
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_user`
+
+Add a user-role reminder when a Megla tool loop persists.
+
+- **JSON paths** `settings.env.ink2_loop_user, profiles.<profile>.settings.env.ink2_loop_user`
+- **Command line** `--set 'env.ink2_loop_user=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_USER`
+- **Valid values** 1 (default) enables the reminder when system-note recovery is enabled. 0 disables it.
+- **Legacy names and notes** INK2_LOOP_USER
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_user_msg`
+
+Customize the Megla user-role tool-loop reminder.
+
+- **JSON paths** `settings.env.ink2_loop_user_msg, profiles.<profile>.settings.env.ink2_loop_user_msg`
+- **Command line** `--set 'env.ink2_loop_user_msg=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_USER_MSG`
+- **Valid values** Text. Supports the placeholders {what} and {n}. Empty or unset uses the upstream reminder.
+- **Legacy names and notes** INK2_LOOP_USER_MSG
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_last`
+
+Run a Megla response without tools when a loop persists.
+
+- **JSON paths** `settings.env.ink2_loop_last, profiles.<profile>.settings.env.ink2_loop_last`
+- **Command line** `--set 'env.ink2_loop_last=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_LAST`
+- **Valid values** Nonnegative integer repetition threshold for repeated calls. Default 6. Zero disables this fallback. Multi-step cycles use a three-round threshold when enabled.
+- **Legacy names and notes** INK2_LOOP_LAST
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_tool_error`
+
+Use the tool-error message marker in Megla prompts.
+
+- **JSON paths** `settings.env.ink2_tool_error, profiles.<profile>.settings.env.ink2_tool_error`
+- **Command line** `--set 'env.ink2_tool_error=JSON'`
+- **Environment** `SP100_ENV__INK2_TOOL_ERROR`
+- **Valid values** 0 (default) leaves the marker disabled. 1 enables it.
+- **Legacy names and notes** INK2_TOOL_ERROR
+- **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_lenient`
+
+Recognize alternate tool-call forms in the Megla adapter.
+
+- **JSON paths** `settings.env.ink2_lenient, profiles.<profile>.settings.env.ink2_lenient`
+- **Command line** `--set 'env.ink2_lenient=JSON'`
+- **Environment** `SP100_ENV__INK2_LENIENT`
+- **Valid values** 1 (default) enables lenient parsing, including supported XML forms. 0 disables these additional forms.
+- **Legacy names and notes** INK2_LENIENT
+- **Related settings** `env.ink2_loop_call`
+
 ### `env.ink2_empty_step`
 
 Retry an empty Megla tool-enabled response once.
@@ -1768,7 +1900,7 @@ Load a fitted Flash-Next MTP draft-stop rule.
 - **JSON paths** `settings.env.fnx_draft_stop_iso, profiles.<profile>.settings.env.fnx_draft_stop_iso`
 - **Command line** `--set 'env.fnx_draft_stop_iso=JSON'`
 - **Environment** `SP100_ENV__FNX_DRAFT_STOP_ISO`
-- **Valid values** Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability in serial generation. Batched generation does not use this rule.
+- **Valid values** Path to a fitted rule table. Unset disables the rule. The upstream UD-Q4_K_XL 96 GB run profiles supply the matching table with the default draft vocabulary. A matching entry overrides the adaptive length planner and minimum draft probability in serial generation. Batched generation does not use this rule.
 - **Legacy names and notes** FNX_DRAFT_STOP_ISO
 - **Related settings** `env.fnx_draft_stop_iso_theta, env.fnx_draft_trace`
 

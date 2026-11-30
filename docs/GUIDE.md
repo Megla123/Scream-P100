@@ -375,6 +375,40 @@ experts are picked.
 - **`FNX_NUMA_RING`**, each card's exchange buffers on its own CPU's memory: no measurable gain (docs/SWITCHES.md).
 - **Refilling a read's lent slots** (`FNX_PF_REFILL`): 0.2 % fewer copies.
 
+### Keoian's learned stop rule, on by default (30 Nov, later)
+
+Keoian's `FNX_DRAFT_STOP_ISO` (#13, [The learned stop rule](#the-learned-stop-rule-fnx_draft_stop_iso)) is on in the two
+UD-Q4_K_XL templates too now, with its own tables (`engine/data/stop_iso_flash_next_ud_q4_k_xl.txt`, unchanged). The
+code has been in `engine/` since #13; only the templates name the file. On the engine with the three changes above,
+the rule decides the MTP chain's length draft by draft, where the length planner decides before drafting.
+
+Measured on our two P100 at 125 W a card, 512k profile, 10,000 MiB conversation cache. With the rule (C) and without
+it (P), in turn C P C P, each on a fresh load; the numbers are the means of the two pairs:
+
+| Test | Without (P) | With (C) | Change |
+|---|---:|---:|---:|
+| Fresh writing | 56.0 | **57.4** | +2.5 % |
+| Code edit (Python) | 67.9 | **68.9** | +1.5 % |
+| Text edit (Markdown) | 71.8 | 71.95 | the same |
+| Koda's sampling (1.0 / 0.95 / 20) | 55.2 | **57.2** | +3.6 % |
+| Klepet's sampling (0.3-0.6 / 0.9 / 20) | 55.5 | **57.2** | +3.1 % |
+| Writing 700 tokens after a 39k read | 51.65 | **53.55** | +3.7 % |
+| ... after 134k | 48.25 | **50.9** | +5.5 % |
+| ... after 284k | 44.45 | **47.4** | +6.6 % |
+| ... after 510k | 37.4 | **39.0** | +4.3 % |
+
+- **Same answers:** the first-token logits of 45 requests were the same in all four runs (KL 0). The greedy answers
+  (6 of 6) and the edits were the same to the character.
+- **Sampled answers** differ from the planner's: the chain's length decides how many random numbers each round draws.
+  The distribution is the model's either way. With the rule, a fixed seed gives the same answer from one load to the
+  next (9 of 9); the planner's lengths follow measured times, so its sampled answers do not repeat.
+- **The pairs differed:** the first pair was about even, the second gained 5-9 % in fresh, sampled and deep writing.
+- **Reading** is not affected by the rule. It moved between 750 and 845 tok/s with the page cache's state.
+
+**Turning it off.** Remove `FNX_DRAFT_STOP_ISO` from the profile. `fill_profile.py` leaves it out wherever it was not
+measured: the 64 GB and 32 GB modes, the Coder mask, the fast profile, `--cpu-experts`, `--pictures-gpu`, any
+`--route-prior` above 0, and another `--draft-vocab` (the tables were fit with the Slovenian one).
+
 ## Coder
 
 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF)

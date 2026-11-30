@@ -31,7 +31,16 @@ latest checkpoint before that place. A conversation that ends in the same tool c
 repeats a paragraph after 3 copies (INK2_LOOP_PAR), and the loop across turns also sees cycles of 2-3 steps and results that
 differ only in numbers (turn_loop2). A looping tool call is cut and the model writes on after a system message
 (INK2_LOOP_CALL); a reply that ends in a loop with nothing to show says so to the user. While a prompt is read, /slots says how
-far (llama-server's n_prompt_tokens_cache / _processed and n_prompt_tokens_total, the read so far estimated)."""
+far (llama-server's n_prompt_tokens_cache / _processed and n_prompt_tokens_total, the read so far estimated).
+Loops at tool calls, each with its own switch (loop_of(), collapse(), reply()): the loop's step is sampled at the model's own
+settings (T 1.0, top-p 1, top-k 0, min-p 0) with a fixed seed instead of greedily (INK2_LOOP_RESAMPLE); repeated steps in the
+prompt are collapsed into one line each run (INK2_LOOP_COLLAPSE); a loop is also seen as the same call with the same result
+(numbers, hex, times and uuids masked) counted over the turn with other calls between, and as cycles of up to 5 steps
+(INK2_LOOP_SIG, INK2_LOOP_CYCLE_MAX); one reasoning budget a step and no new reasoning after a forced close (INK2_THINK_ONCE); the
+looping call cannot be written again (INK2_LOOP_BAN: back to its first token, banned there through the engine's "ban"); a user
+message after the system one when the loop goes on (INK2_LOOP_USER); a step without tools after 6 copies (INK2_LOOP_LAST); calls
+in other forms read too (INK2_LENIENT); tool errors as <|content_tool_error|> with INK2_TOOL_ERROR=1 (off by default). A tool
+result's name is the nearest call's with its id. An engine without "ban" is seen at once and the looping call is dropped."""
 import argparse
 import array
 import base64
@@ -121,6 +130,7 @@ T_MODEL = next(i for i, t in SPECIAL.items() if t == "<|message_model|>")
 T_TOOL = next(i for i, t in SPECIAL.items() if t == "<|content_invoke_tool_json|>")
 T_END = next(i for i, t in SPECIAL.items() if t == "<|end_message|>")
 T_IMGPH = next(i for i, t in SPECIAL.items() if t == "<|unused_200054|>")
+T_ERR = next((i for i, t in SPECIAL.items() if t == "<|content_tool_error|>"), None)
 
 LOCK = threading.Lock()
 STATE = {"busy": False, "n_prompt": 0, "n_decoded": 0, "n_ctx": A.ctx, "t_start": 0.0, "requests": 0, "tokens_out": 0, "part": "",
@@ -188,6 +198,38 @@ def _image_src(part):
     return v.get("url", "") if isinstance(v, dict) else str(v)
 
 
+def call_name(messages, i):
+    """The name of the call a tool result (messages[i]) answers: the nearest call before it with its tool_call_id (the
+    template appends the name of every call with that id, so a client that uses an id twice got two names glued together)"""
+    cid = messages[i].get("tool_call_id")
+    if not cid:
+        return None
+    for prev in reversed(messages[:i]):
+        if prev.get("role") == "assistant" and prev.get("tool_calls"):
+            for tc in prev["tool_calls"]:
+                if tc.get("id") == cid and (tc.get("function") or {}).get("name"):
+                    return tc["function"]["name"]
+    return None
+
+
+# A tool result that is an error, as OpenCode (1.19) and MCP tools write them (all 294 errors of one OpenCode database, none of
+# its 9,815 other results); "Error: " and the like only for a tool that is not a shell (its output is the program's)
+_TOOL_ERR = re.compile(r"^(?:Could not find oldString in the file|No changes to apply: oldString and newString are identical|"
+                       r"Found multiple matches for oldString|The \w+ tool was called with invalid arguments|Model tried to call "
+                       r"unavailable tool|File not found: |Offset \d+ is out of range for this file|The user has specified a rule "
+                       r"which prevents you from using this specific tool call|The user rejected permission to use this specific "
+                       r"tool call|Tool execution aborted|Ripgrep JSON record exceeded|ripgrep execution failed|Subagent depth "
+                       r"limit reached|MCP error -?\d+|Error executing tool |StatusCode: non 2xx status code [(]|Transport error "
+                       r"[(]|Cannot read binary file: |Subagent failed [(]task_id: |NotFound: FileSystem[.])")
+_TOOL_ERR2 = re.compile(r"^(?:Error: |Failed to execute code: |Headless FreeCAD script FAILED|File .{1,400} not found|Not connected$)")
+_SHELLS = {"bash", "shell", "terminal", "run_command", "execute_command", "powershell", "cmd"}
+
+
+def tool_error(content, name):
+    t = content if isinstance(content, str) else ""
+    return bool(_TOOL_ERR.match(t) or (str(name or "").lower() not in _SHELLS and _TOOL_ERR2.match(t)))
+
+
 def render(messages, effort, tools=None, images=None):
     """The GGUF chat template as text (Inkling 2's own, rendered by hand; tools/template_check.py compares it with the Jinja
     template): tool_declare first when there are tools, "Thinking effort level" before the first non-system message, each
@@ -207,7 +249,7 @@ def render(messages, effort, tools=None, images=None):
             specs.append({"description": fn.get("description") or "", "name": fn.get("name"), "parameters": fn.get("parameters") or {},
                           "type": (t.get("type") if isinstance(t, dict) else None) or "function"})
         s += "<|message_system|>tool_declare<|content_xml|>" + _tojson(specs, sort_keys=True, separators=(",", ":")) + "<|end_message|>"
-    for m in messages:
+    for mi, m in enumerate(messages):
         role = m.get("role", "user")
         if role == "developer":
             role = "system"
@@ -216,32 +258,36 @@ def render(messages, effort, tools=None, images=None):
         if not emitted and role != "system":
             s += effort_msg
             emitted = True
-        head = ROLE[role]
+        head, name = ROLE[role], None
         if role == "tool":
-            if m.get("name"):
-                head += m["name"]
-            elif m.get("tool_call_id"):
-                for prev in messages:
-                    if prev.get("role") == "assistant" and prev.get("tool_calls"):
-                        for tc in prev["tool_calls"]:
-                            if tc.get("id") == m["tool_call_id"] and (tc.get("function") or {}).get("name"):
-                                head = ROLE["tool"] + tc["function"]["name"]
+            name = m.get("name") or call_name(messages, mi)
+            if name:
+                head += name
         elif role == "assistant" and m.get("name"):
             head += m["name"]
         calls = m.get("tool_calls") if role == "assistant" else None
         if role == "assistant" and m.get("reasoning_content"):
             s += head + "<|content_thinking|>" + m["reasoning_content"] + "<|end_message|>"
         content = m.get("content")
+        # an assistant's empty text before its calls or after its reasoning is not written (as for a string), and a tool
+        # error is <|content_tool_error|> (INK2_TOOL_ERROR)
+        skip_empty = role == "assistant" and (calls or m.get("reasoning_content"))
+        ctag = "<|content_text|>"
+        if role == "tool" and TOOL_ERROR and T_ERR is not None and tool_error(content, name):
+            ctag = "<|content_tool_error|>"
         if isinstance(content, str) or content is None:
             text = content or ""
-            if text or not (role == "assistant" and (calls or m.get("reasoning_content"))):
-                s += head + "<|content_text|>" + text + "<|end_message|>"
+            if text or not skip_empty:
+                s += head + ctag + text + "<|end_message|>"
         else:
             for part in content:
                 if isinstance(part, str):
-                    s += head + "<|content_text|>" + part + "<|end_message|>"
+                    if part or not skip_empty:
+                        s += head + ctag + part + "<|end_message|>"
                 elif part.get("type") in (None, "text", "input_text"):
-                    s += head + "<|content_text|>" + (part.get("text") if isinstance(part.get("text"), str) else "") + "<|end_message|>"
+                    text = part.get("text") if isinstance(part.get("text"), str) else ""
+                    if text or not skip_empty:
+                        s += head + ctag + text + "<|end_message|>"
                 elif part.get("type") in ("image", "input_image", "image_url") and images is not None:
                     s += head + "<|content_image|>" + IMG_PH + "<|end_message|>"
                     images.append(_image_src(part))
@@ -831,6 +877,8 @@ class Parts:
             raise ValueError("streamed tool call ended before its envelope was validated")
 
     def _switch(self, out, mode):
+        if self.mode == "tool" and self.tool and LENIENT and not (self.arguments and self.arguments.started):
+            self._tool_done(out, keep_text=False)   # a call left open by the next block: a call when its JSON is whole
         self.require_closed_tool()
         self.arguments = None
         tail = self.dec.decode(b"", final=True)
@@ -838,7 +886,14 @@ class Parts:
             out.append((self.mode, tail))
         self.mode = mode
 
-    def _tool_done(self, out):
+    def finish(self):
+        """The reply ended (EOS, a stop, the length): a call whose JSON is whole but has no <|end_message|> is a call"""
+        out = []
+        if self.mode == "tool" and self.tool and LENIENT and not (self.arguments and self.arguments.started):
+            self._tool_done(out, keep_text=False)
+        return out
+
+    def _tool_done(self, out, keep_text=True):
         payload = bytes(self.tool)
         args = self.arguments
         self.tool.clear()
@@ -851,12 +906,15 @@ class Parts:
         raw = payload.decode("utf-8", errors="replace")
         try:
             d = json.loads(raw)
-            out.append(("tool", {"name": d["name"], "arguments": json.dumps(d.get("args") or {}, ensure_ascii=False)}))
-        except (ValueError, KeyError, TypeError):
+            a = d.get("args") if "args" in d or not LENIENT else d.get("arguments")
+            if isinstance(a, str) and LENIENT:
+                a = json.loads(a) if a.strip() else {}
+            out.append(("tool", {"name": d["name"], "arguments": json.dumps(a or {}, ensure_ascii=False)}))
+        except (ValueError, KeyError, TypeError, AttributeError):
             call = loose_call(raw)
             if call:
                 out.append(("tool", {"name": call[0], "arguments": json.dumps(call[1], ensure_ascii=False)}))
-            else:
+            elif keep_text:
                 out.append(("c", raw))
 
     def _tool_token(self, data, out):
@@ -1270,8 +1328,280 @@ class ClientDisconnected(Exception):
     pass
 
 
-def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget=0, tools=False, reserve=0):
-    """The engine's reply to the prompt ids, at most mx tokens: (tokens, totals, stopped). Each token's parts go to
+# Loops at tool calls: greedy decoding is the classic cause (the model's own setting is T 1.0), copies of a step in
+# the prompt make the next copy likelier (DITTO; DeLoop, Feedback That Backfires: one line instead of the copies, never nothing)
+LOOP_RESAMPLE = int(os.environ.get("INK2_LOOP_RESAMPLE", "1"))   # 0 greedy; 1 the loop's step sampled, with the note; 2 sampled
+LOOP_SEED = int(os.environ.get("INK2_LOOP_SEED", "20261130"))     # without the note first, the note when the looping call comes
+LOOP_COLLAPSE = int(os.environ.get("INK2_LOOP_COLLAPSE", "1"))   # repeated steps in the prompt: the first as it was, then a line
+LOOP_SIG = int(os.environ.get("INK2_LOOP_SIG", "4"))   # the same (tool, args, result) masked so many times in a turn (0: off)
+LOOP_CYCLE_MAX = int(os.environ.get("INK2_LOOP_CYCLE_MAX", "5"))   # cycles of 2 .. so many steps (p67: 2-3, exact)
+THINK_ONCE = int(os.environ.get("INK2_THINK_ONCE", "1"))   # one reasoning budget a step; after a forced close no new reasoning
+LOOP_BAN = int(os.environ.get("INK2_LOOP_BAN", "1"))   # the looping call cannot be written again (else dropped, as p62)
+LOOP_USER = int(os.environ.get("INK2_LOOP_USER", "1"))   # a loop that goes on after the note gets a user message too
+LOOP_LAST = int(os.environ.get("INK2_LOOP_LAST", "6"))   # this many copies (or 3 rounds of a cycle): a step without tools (0: off)
+LOOP_LAST_ROUNDS = 3
+TOOL_ERROR = int(os.environ.get("INK2_TOOL_ERROR", "0"))   # 1: tool errors as <|content_tool_error|> (off until measured on the model)
+LENIENT = int(os.environ.get("INK2_LENIENT", "1"))   # calls written in other forms are read as calls too
+BAN_MAX = 16   # rewinds a reply may make (a token banned where the model wrote it); then the bans stop for that reply
+BAN = {"ok": True}   # the engine knows "ban"; False once it wrote a token it was told not to
+LOOP_USER_MSG = os.environ.get("INK2_LOOP_USER_MSG") or (
+    "Potential loop detected: {what} has now been run {n} times and the result has not changed. Stop repeating it. Use what "
+    "the results already show, try a clearly different approach, or tell me what is blocking you.")
+LOOP_LAST_NOTE = (" Tools are not available for this step: write your answer to the user now, with what you have found so far "
+                  "and what is blocking you.")
+SAME_REASONING = "(The same reasoning as in my previous step.)"
+CLEARED = "[Old tool result content cleared]"   # OpenCode's text for a result it compacted away
+_SIG_MASKS = [(re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<uuid>"),
+              (re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
+              (re.compile(r"\b0x[0-9a-f]+\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,}\b", re.I), "<hex>"),
+              (re.compile(r"\d+"), "#")]
+
+
+def sig_mask(s):
+    """s with uuids, ISO times, hex numbers and digits as placeholders (a call's or a result's signature)"""
+    for rx, rep in _SIG_MASKS:
+        s = rx.sub(rep, s)
+    return s
+
+
+def _content_str(m):
+    c = m.get("content")
+    return c if isinstance(c, str) else _tojson(c, sort_keys=True)
+
+
+def _steps(messages):
+    """the conversation's agent steps (a, end, calls, results): an assistant message with tool calls at a, its tool
+    messages up to end; calls its (name, canonical arguments), results the tool messages' contents"""
+    out, i, n = [], 0, len(messages)
+    while i < n:
+        m = messages[i]
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            j = i + 1
+            while j < n and messages[j].get("role") == "tool":
+                j += 1
+            calls = tuple(_canon_call((tc.get("function") or {}).get("name"), _args(tc.get("function") or {})) for tc in m["tool_calls"])
+            out.append((i, j, calls, tuple(_content_str(x) for x in messages[i + 1:j])))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def loop_of(messages):
+    """the loop the conversation ends in, or None. A dict: kind "same" (p62: n steps back to back with the same calls and
+    results), "cycle" (p67, now of 2 .. LOOP_CYCLE_MAX steps and also when the copies differ only in masked numbers), "norm"
+    (p67: the same calls n times, results the same but for masked numbers), "sig" (the newest step's call with the same masked
+    arguments and result n >= LOOP_SIG times in the turn, other calls between); calls = the calls of the loop (banned, LOOP_BAN),
+    why = LOOP_SYSTEM2's (None: LOOP_SYSTEM), first = the n at which it is first seen (more: the note did not help, LOOP_USER),
+    last = the step goes without tools (LOOP_LAST)."""
+    if LOOP_TURNS <= 0 or not messages or messages[-1].get("role") != "tool":
+        return None
+    st = _steps(messages)
+    if not st or st[-1][1] != len(messages):
+        return None
+    chain = [st[-1]]   # the steps back to back at the end, newest first
+    for s in reversed(st[:-1]):
+        if s[1] != chain[-1][0]:
+            break
+        chain.append(s)
+    ex = [(c, r) for _, _, c, r in chain]
+    mk = [(tuple((n, sig_mask(a)) for n, a in c), tuple(sig_mask(x) for x in r)) for c, r in ex]
+    last = lambda n: LOOP_LAST > 0 and n >= LOOP_LAST   # noqa: E731
+    run = 1
+    while run < len(ex) and ex[run] == ex[0]:
+        run += 1
+    if run >= LOOP_TURNS:
+        return {"kind": "same", "n": run, "first": LOOP_TURNS, "calls": ex[0][0], "why": None, "last": last(run)}
+    for L in range(2, max(LOOP_CYCLE_MAX, 3) + 1) if LOOP_CYCLE > 1 else ():
+        if len(mk) < L * LOOP_CYCLE or len(set(mk[:L])) < 2:
+            continue
+        k = L
+        while k < len(mk) and mk[k] == mk[k - L]:
+            k += 1
+        rounds = k // L
+        if rounds >= LOOP_CYCLE:
+            exact = all(ex[i] == ex[i - L] for i in range(L, rounds * L))
+            return {"kind": "cycle", "n": rounds * L, "first": LOOP_CYCLE * L, "rounds": rounds,
+                    "calls": tuple(dict.fromkeys(c for cs, _ in ex[:L] for c in cs)),
+                    "why": "" if exact else " but for numbers such as times or ids",
+                    "last": LOOP_LAST > 0 and rounds >= LOOP_LAST_ROUNDS}
+    if LOOP_NORM > 1:
+        k = 1
+        while k < len(ex) and ex[k][0] == ex[0][0] and mk[k][1] == mk[0][1]:
+            k += 1
+        if k >= LOOP_NORM:
+            return {"kind": "norm", "n": k, "first": LOOP_NORM, "calls": ex[0][0], "why": " but for numbers such as times or ids",
+                    "last": last(k)}
+    if LOOP_SIG > 1:
+        # the arguments as they are: with digits masked too, a progress note (todowrite's "23/23", a log's line) and a build
+        # after edits were "loops" in the OpenCode DB of 30 Nov; a result OpenCode cleared (compaction) says nothing
+        u = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+        keys = lambda s: [((n, a), sig_mask(r)) if r != CLEARED else None for (n, a), r in zip(s[2], s[3])]   # noqa: E731
+        cnt = collections.Counter(k for s in st if s[0] > u for k in set(keys(s)) if k)
+        hot = [(c, cnt[k]) for c, k in zip(st[-1][2], keys(st[-1])) if k and cnt[k] >= LOOP_SIG]
+        if hot:
+            n = max(x for _, x in hot)
+            return {"kind": "sig", "n": n, "first": LOOP_SIG, "calls": tuple(c for c, _ in hot),
+                    "why": " (with other calls in between)", "last": False}   # not back to back: no step without tools
+    return None
+
+
+def _call_text(name, args):
+    """a call in a collapsed line: NAME key="value" ..., values cut at 120 characters"""
+    try:
+        a = json.loads(args)
+    except ValueError:
+        a = {}
+    out = []
+    for k in sorted(a) if isinstance(a, dict) else ():
+        v = a[k] if isinstance(a[k], str) else _tojson(a[k])
+        v = " ".join(v.split())
+        out.append(f"{k}={_tojson(v[:117] + '...' if len(v) > 120 else v)}")
+    return " ".join([str(name)] + out)
+
+
+def collapse(messages):
+    """INK2_LOOP_COLLAPSE: the conversation with its loops collapsed, (messages, steps collapsed, reasonings collapsed).
+    In a run of back-to-back steps the same calls with the same results (p62's 3 or more), or a block of 2 .. LOOP_CYCLE_MAX
+    steps repeated (p67's 2 copies or more), the first copy stays as it was and the others become one system line, e.g.
+    "(bash command="..." repeated 4 more times, result unchanged)" (their reasoning goes with them); an assistant's reasoning
+    the same as its previous step's (200 characters or more) becomes SAME_REASONING. Only exact copies: a function of the
+    messages alone, so a conversation's next request collapses it the same way (the engine's cache holds)."""
+    st = _steps(messages)
+    drop, lines = set(), {}
+    need1 = LOOP_TURNS if LOOP_TURNS > 0 else 3
+    i = 0
+    while i < len(st):
+        j = i + 1
+        while j < len(st) and st[j][0] == st[j - 1][1]:
+            j += 1
+        ch, k = st[i:j], 0
+        while k < len(ch):
+            step = 1
+            for L in range(1, max(LOOP_CYCLE_MAX, 1) + 1):
+                if k + 2 * L > len(ch):
+                    break
+                blk = [(s[2], s[3]) for s in ch[k:k + L]]
+                if L > 1 and (LOOP_CYCLE <= 1 or len(set(blk)) < 2):
+                    continue
+                r = 1
+                while k + (r + 1) * L <= len(ch) and [(s[2], s[3]) for s in ch[k + r * L:k + (r + 1) * L]] == blk:
+                    r += 1
+                if r >= max(need1 if L == 1 else LOOP_CYCLE, 2):
+                    for s in ch[k + L:k + r * L]:
+                        drop.update(range(s[0], s[1]))
+                    what = "; ".join(_call_text(n, a) for cs, _ in blk for n, a in cs)
+                    more = f"{r - 1} more time" + ("s" if r != 2 else "")
+                    lines[ch[k + L][0]] = (f"({what} repeated {more}, result unchanged)" if L == 1 else
+                                           f"(the steps {what} repeated {more}, results unchanged)")
+                    step = r * L
+                    break
+            k += step
+        i = j
+    out, prev, n_reason = [], None, 0
+    for idx, m in enumerate(messages):
+        if idx in lines:
+            out.append({"role": "system", "content": lines[idx]})
+        if idx in drop:
+            continue
+        if m.get("role") == "user":
+            prev = None
+        elif m.get("role") == "assistant":
+            rc = m.get("reasoning_content")
+            if rc and rc == prev and len(rc) >= 200:
+                m = dict(m, reasoning_content=SAME_REASONING)
+                n_reason += 1
+            if rc:
+                prev = rc
+        out.append(m)
+    return out, sum(1 for s in st if s[0] in drop), n_reason
+
+
+NAME_FIRST = {}   # a tool name -> its first token (what the model writes after <|message_model|> to start a call)
+
+
+def name_first(tools):
+    """the first tokens of the request's tool names (LOOP_LAST bans them where a call would start)"""
+    out = set()
+    for t in tools or []:
+        name = (t.get("function", t) if isinstance(t, dict) else {}).get("name")
+        if not name:
+            continue
+        if name not in NAME_FIRST:
+            with TOKENS.lock:   # one user of ink2_tok's pipe at a time
+                ids = [i for i in TOKENS.raw(str(name)) if i not in SPECIAL]
+            NAME_FIRST[name] = ids[0] if ids else None
+        if NAME_FIRST[name] is not None:
+            out.add(NAME_FIRST[name])
+    return out
+
+
+_XML_INVOKE = re.compile(r'<invoke\s+name=(["\'])([^"\'<>]*)\1\s*>(.*?)</invoke>', re.S)
+_XML_PARAM = re.compile(r'<parameter\s+name=(["\'])([^"\'<>]*)\1(?:\s+string=(["\'])(true|false)\3)?\s*>(.*?)</parameter>'
+                        r'(?=\s*(?:<parameter\s|$))', re.S)
+
+
+def xml_calls(text, tools):
+    """(LENIENT, Basalt's docs/models/inkling2.md): calls written in an answer as <invoke name="X"><parameter name="p">v
+    </parameter></invoke> (bare or in <tool_call> / <function_calls>) that name one of the request's tools, outside code
+    (fences and backticks); a parameter is the raw string with string="true" or for a string in the tool's schema, else JSON
+    when it reads as JSON. [(name, args)]"""
+    if "<invoke" not in text:
+        return []
+    schema = {}
+    for t in tools or []:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        if fn.get("name"):
+            schema[fn["name"]] = ((fn.get("parameters") or {}).get("properties") or {})
+    plain = re.sub(r"`[^`\n]*`", "", re.sub(r"```.*?(?:```|$)", "", text, flags=re.S))
+    out = []
+    for m in _XML_INVOKE.finditer(plain):
+        name = m.group(2)
+        if name not in schema:
+            continue
+        args = {}
+        for p in _XML_PARAM.finditer(m.group(3).strip()):
+            key, flag, v = p.group(2), p.group(4), p.group(5)
+            if flag == "true" or (flag is None and (schema[name].get(key) or {}).get("type") == "string"):
+                args[key] = v
+            else:
+                try:
+                    args[key] = json.loads(v)
+                except ValueError:
+                    args[key] = v
+        out.append((name, args))
+    return out
+
+
+def _canon_val(val):
+    """a ("tool", val) event's call as _canon_call() gives it (None when its arguments are no JSON)"""
+    try:
+        return _canon_call(val["name"], json.loads(val["arguments"]))
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _call_start(out):
+    """where the tool call that out ends in begins (its <|message_model|>), or None"""
+    j = next((i for i in range(len(out) - 1, -1, -1) if out[i] == T_TOOL), None)
+    if j is None:
+        return None
+    return next((i for i in range(j - 1, -1, -1) if out[i] == T_MODEL), None)
+
+
+
+def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget=0, tools=False, reserve=0, ban_calls=(), no_tools=(),
+          abort_calls=False):
+    """ban_calls (canonical (name, arguments)): a call the model writes in full that is one of them is taken back to the token
+    after its <|message_model|>, and that token (the name's first) is banned there (the engine's "ban": the first token of a
+    request); with abort_calls the reply ends there instead (tot["aborted"]). no_tools (the tokens a declared tool's name starts
+    with): no tool call in this reply, every token that would start one is banned where the model writes it. With THINK_ONCE a
+    reasoning closed by the server (a loop cut, the budget, the answer reserve) gets no new one in this reply
+    (<|content_thinking|> banned) and the budget counts all of the reply's reasoning. A ban where the model wrote the token is
+    the same as a mask on every row from there on (greedy, or sampled with the engine's noise by position), and it never meets a
+    draft: the banned row is a request's first. An engine that does not know "ban" writes the token again: BAN["ok"] goes False
+    and the bans stop (the looping call is dropped as before).
+    The engine's reply to the prompt ids, at most mx tokens: (tokens, totals, stopped). Each token's parts go to
     on_part(kind, val) as they come ("r" reasoning, "c" content, "tool" a call). A loop in the reasoning (Loop) stops
     the engine; the reasoning is kept up to the end of the block's first copy, closed by NUDGE, and the model writes its
     answer (<|end_message|><|message_model|><|content_text|>): the engine reads the kept part again from the prompt's
@@ -1284,8 +1614,10 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
     said = False   # p77: the reply has text or a tool call
     r_n, bud = 0, False   # p75: tokens of the current reasoning part; a budget cut asked
     parts.mode = mode
-    tot = {"cached": None, "read_s": 0.0, "write_s": 0.0, "drafted": 0, "accepted": 0, "cuts": 0}
+    tot = {"cached": None, "read_s": 0.0, "write_s": 0.0, "drafted": 0, "accepted": 0, "cuts": 0, "bans": 0}
     hidden = []   # (start, end) in out of the system messages the engine reads and the client never gets
+    no_think = False      # THINK_ONCE, after the server closed a reasoning
+    ban_at, ban_next = {}, None   # position in out -> the tokens banned there; the bans of the next engine request
 
     def shown(stopped, why=None):   # what the client gets; tot["held"]: all the engine holds
         tot["held"], tot["loop_end"] = list(out), why if stopped else None
@@ -1293,11 +1625,22 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
             return out, tot, stopped
         cut = set(i for a, b in hidden for i in range(a, b))
         return [t for i, t in enumerate(out) if i not in cut], tot, stopped
+
+    def banned(t):   # may the model not write t at len(out)?
+        if not BAN["ok"] or tot["bans"] >= BAN_MAX:
+            return False
+        if no_think and t == T_THINK:
+            return True
+        return bool(no_tools) and (t == T_TOOL or (out and out[-1] == T_MODEL and t not in SPECIAL and t != EOS))
     req = dict(req)
     while True:
-        t_req, t_first, final, keep = time.time(), None, None, None
-        lines = engine_lines(dict(req, tokens=ids + out, max=mx - len(out), stream=1), service)
+        t_req, t_first, final, keep, rewind = time.time(), None, None, None, None
+        r = dict(req, tokens=ids + out, max=mx - len(out), stream=1)
+        if ban_next:
+            r["ban"] = sorted(ban_next)
+        lines = engine_lines(r, service)
         req.pop("forget", None)
+        first = bool(ban_next)
         try:
             for msg in lines:
                 if "error" in msg:
@@ -1305,8 +1648,24 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                 if "t" in msg:
                     t_first = t_first or time.time()
                     for t in msg["t"]:
+                        if first and t in ban_next:   # the engine does not know "ban": the bans stop
+                            BAN["ok"] = False
+                            print("ink2_server: the engine does not know \"ban\": token bans off", file=sys.stderr, flush=True)
+                        first = False
+                        if banned(t):   # back to here, t banned here
+                            rewind = (len(out), {t} | (set(no_tools) if no_tools and t != T_THINK else set()), "a token")
+                            break
                         out.append(t)
                         evs = parts.feed([t])
+                        if ban_calls and (abort_calls or (BAN["ok"] and tot["bans"] < BAN_MAX)):   # the looping call written in full
+                            hit = next((v for k, v in evs if k == "tool" and _canon_val(v) in ban_calls), None)
+                            if hit and abort_calls:
+                                tot["aborted"] = hit["name"]
+                                return shown(False)
+                            k0 = _call_start(out) if hit else None
+                            if hit and k0 is not None and k0 + 1 < len(out):
+                                rewind = (k0 + 1, {out[k0 + 1]}, "the call " + hit["name"])
+                                break
                         said = said or any(k in ("tool", "tool_end") or (k == "c" and v.strip()) for k, v in evs)
                         if on_part:
                             for kind, val in evs:
@@ -1315,7 +1674,7 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                         keep = guard.step(parts.mode, evs, len(out), raw)
                         if keep is not None:
                             break
-                        r_n = r_n + 1 if parts.mode == "r" else 0   # p75
+                        r_n = r_n + 1 if parts.mode == "r" else (r_n if THINK_ONCE else 0)   # p75; one budget a reply
                         if (budget and parts.mode == "r" and r_n >= budget and not tot.get("budget")
                                 and (r_n >= budget + BUDGET_WAIT or _SENT_END.search(guard.text[-8:]))):
                             keep, bud = len(out), True
@@ -1326,25 +1685,43 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                             tot["reserve"] = 1
                             break
                     STATE["n_decoded"], STATE["part"] = len(out), parts.mode
-                    if keep is not None:
+                    if keep is not None or rewind is not None:
                         break
                 elif "tokens" in msg:
                     final = msg
         finally:
             lines.close()   # a cut or a client that left: the engine stops at its next write
+        ban_next = None
         if final is not None:
             if tot["cached"] is None:
                 tot["cached"] = final.get("cached", 0)
                 tot["back"], tot["ckpts"] = final.get("back"), final.get("ckpts")
             for k in ("read_s", "write_s", "drafted", "accepted"):
                 tot[k] += final.get(k, 0)
-        elif keep is None:
+        elif keep is None and rewind is None:
             raise RuntimeError("the engine closed without an answer")
         else:   # the cut run sends no totals: its times from here
             tot["cached"] = tot["cached"] if tot["cached"] is not None else 0
             tot["read_s"] += (t_first or t_req) - t_req
             tot["write_s"] += time.time() - (t_first or t_req)
+        if rewind is not None:   # the engine writes on from pos with the banned tokens left out there
+            pos, toks, why = rewind
+            if pos < len(out):   # a call taken back: the parts and the guard as they were after its <|message_model|>
+                out = out[:pos]
+                parts, guard = Parts(stream_names), Loop()
+                parts.mode = "head"
+            ban_next = ban_at.setdefault(pos, set())
+            ban_next |= toks
+            tot["bans"] += 1
+            print(f"ink2_server: a ban ({why}) at {pos}: tokens {sorted(ban_next)[:6]}{' ...' if len(ban_next) > 6 else ''}",
+                  file=sys.stderr, flush=True)
+            continue
         if keep is None:
+            evs = parts.finish()   # a whole call without its <|end_message|>
+            said = said or bool(evs)
+            if on_part:
+                for kind, val in evs:
+                    on_part(kind, val)
             parts.require_closed_tool(token_limit=len(out) >= mx and out[-1] != EOS)
             if EMPTY_STEP and tools and not said and out and out[-1] == EOS:   # p77: an agent's step that would stop without a word
                 if tot.get("empty_retry"):
@@ -1385,6 +1762,7 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                     on_part(kind, val)
             out += forced
             guard, r_n = Loop(), 0
+            no_think = bool(THINK_ONCE)   # no new reasoning in this reply
             continue
         tot["cuts"] += 1
         start, p = guard.hit
@@ -1425,6 +1803,7 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                 on_part(kind, val)
         out += forced
         guard = Loop()
+        no_think = bool(THINK_ONCE)
 
 
 def engine_lines(req, service):
@@ -1607,7 +1986,10 @@ class H(BaseHTTPRequestHandler):
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             images = []
             jmode = json_mode(body) if not tools else None   # p78: the schema as a system message after the last message
-            msgs = (body.get("messages") or []) + ([{"role": "system", "content": json_note(jmode)}] if jmode else [])
+            msgs, collapsed = body.get("messages") or [], (0, 0)
+            if LOOP_COLLAPSE:   # the copies of a loop's steps as one line each
+                msgs, *collapsed = collapse(msgs)
+            msgs = msgs + ([{"role": "system", "content": json_note(jmode)}] if jmode else [])
             ids, starts = TOKENS.ids(render(msgs, effort_of(body), tools, images))
             t_tok = time.time() - t0
             stream_names = set()
@@ -1631,7 +2013,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, {"error": {"message": str(ex), "type": "invalid_request_error"}})
         settings = (mx, mtp, lookup, sampling)
         if not images:
-            return self._complete_chat(body, ids, starts, {}, stream_names, t0, t_tok, settings, msgs, jmode)
+            return self._complete_chat(body, ids, starts, {}, stream_names, t0, t_tok, settings, msgs, jmode, collapsed=collapsed)
         if not A.vis:
             return self._send(400, {"error": {"message": "this server does not accept images"}})
         if len(images) > MAX_IMAGES:
@@ -1676,26 +2058,38 @@ class H(BaseHTTPRequestHandler):
                     return vision_error(504, ex)
                 except Exception as ex:
                     return vision_error(500, ex)
-                return self._complete_chat(body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode, stream)
+                return self._complete_chat(body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode, stream, collapsed=collapsed)
         finally:
             VISION_SLOTS.release()
 
-    def _complete_chat(self, body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode, stream=None):
+    def _complete_chat(self, body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode,
+                       stream=None, collapsed=(0, 0)):
         mx, mtp, lookup, sampling = settings
+        n_col, n_rsn = collapsed
         tools = body.get("tools") if body.get("tool_choice") != "none" else None
-        loop, n_ids = turn_loop(body.get("messages") or []) if tools else None, len(ids)
+        lp, n_ids = loop_of(body.get("messages") or []) if tools else None, len(ids)
+        loop = (lp["n"], lp["calls"]) if lp else None
+        plain, note, extra, no_tools = ids, "", [], ()
         if loop:
             what = " and ".join(dict.fromkeys(name for name, _ in loop[1]))
             note = LOOP_NOTE.format(what=what, n=loop[0]) if "r" in LOOP_MODE else ""
             try:
                 if "s" in LOOP_MODE:
-                    msg = LOOP_SYSTEM.format(what=what, n=loop[0]) if len(loop) == 2 else LOOP_SYSTEM2.format(what=what, n=loop[0], why=loop[2])
+                    msg = LOOP_SYSTEM.format(what=what, n=loop[0]) if lp["why"] is None else LOOP_SYSTEM2.format(what=what, n=loop[0], why=lp["why"])
+                    if lp["last"]:   # the last resort, a step without tools
+                        msg += LOOP_LAST_NOTE
                     ids = ids + tokenize("<|message_system|><|content_text|>" + msg + "<|end_message|>")
+                    if LOOP_USER and lp["n"] > lp["first"]:   # the note did not help: the user's word too (as gemini-cli)
+                        ids = ids + tokenize("<|message_user|><|content_text|>" + LOOP_USER_MSG.format(what=what, n=loop[0]) + "<|end_message|>")
+                        extra.append("a user message")
                 if note:
                     ids = ids + [T_MODEL, T_THINK] + [i for i in tokenize(note) if i not in SPECIAL]
+                if lp["last"]:
+                    no_tools = tuple(sorted(name_first(tools)))
+                    extra.append("a step without tools")
             except Exception as ex:
                 print(f"ink2_server: a loop across turns: the note could not be tokenized ({ex})", file=sys.stderr, flush=True)
-                loop = None
+                loop, lp, ids = None, None, plain
         if len(ids) >= A.ctx - 1:
             error = {"error": {"message": f"prompt of {len(ids)} tokens exceeds the context of {A.ctx}",
                                "type": "exceed_context_size_error"}}
@@ -1709,8 +2103,17 @@ class H(BaseHTTPRequestHandler):
         mx = max(1, min(mx or A.ctx, A.ctx - len(ids) - 1))
         req = {"stop": [EOS], "mtp": mtp, "lookup": lookup, **img_req, **sampling,
                "ckpt": [x for x in starts if x < n_ids - 8][-4096:]}
-        if loop and LOOP_DROP:
+        if loop and LOOP_RESAMPLE:
+            if STRATA_SAMPLER:
+                # Preserve the shared sampler's supported top-k limit and remove request-specific penalties.
+                req["sampling"] = sampling_fields({**SAMPLING_BASE, "temperature": 1.0, "seed": LOOP_SEED})
+            else:
+                req.update(temp_milli=1000, minp_milli=0, seed=LOOP_SEED)
+            extra.append("sampled" + (" without the note first" if LOOP_RESAMPLE == 2 else ""))
+        if loop:   # a call taken back or dropped must not have streamed its arguments
             stream_names.difference_update(name for name, _ in loop[1])
+        if no_tools:
+            stream_names.clear()
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)
         new_stream = stream is None and body.get("stream")
         if new_stream:
@@ -1755,12 +2158,17 @@ class H(BaseHTTPRequestHandler):
             said = False
             dropped = [0]
             jm = {"buf": [], "state": "ok", "hold": True} if jmode else None   # p78: a JSON answer is checked before it is sent
+            ctext = []   # the answer's text (an XML call in it, LENIENT)
             if loop:
                 where = {"s": "as a system message", "r": "in the reasoning"}
-                print(f"ink2_server: a loop across turns: {loop[0]} x {what} (the same call, the same result): the note "
-                      f"{' and '.join(where[m] for m in LOOP_MODE if m in where)}", file=sys.stderr, flush=True)
+                kind = {"same": "the same call, the same result", "cycle": f"a cycle of {lp['n'] // max(lp.get('rounds', 1), 1)} steps",
+                        "norm": "results the same but for numbers", "sig": "the same call and result, other calls between"}[lp["kind"]]
+                print(f"ink2_server: a loop across turns: {loop[0]} x {what} ({kind}): the note "
+                      f"{' and '.join(where[m] for m in LOOP_MODE if m in where)}{''.join(', ' + x for x in extra)}", file=sys.stderr, flush=True)
                 with TOTALS_MUTEX:
                     TOTALS["turn_loops"] += 1
+            if n_col or n_rsn:
+                print(f"ink2_server: collapsed in the prompt: {n_col} repeated steps, {n_rsn} repeated reasonings", file=sys.stderr, flush=True)
 
             def looping(val):   # the loop's call written again after the note
                 if not (loop and LOOP_DROP):
@@ -1787,6 +2195,8 @@ class H(BaseHTTPRequestHandler):
                     return
                 if kind == "c" and val.strip():
                     said = True
+                if kind == "c":
+                    ctext.append(val)
                 stream.part(kind, val)
 
             if stream and loop and note:
@@ -1794,9 +2204,25 @@ class H(BaseHTTPRequestHandler):
             if img_req and not VIS["engine_initialized"]:
                 # A separately restarted HTTP server may attach to an engine with old image IDs.
                 req["forget"] = 1
-            out, tot, stopped = reply(ids, mx, req, engine_service, on_part if stream else None,
-                                      mode="r" if loop and note else "c", stream_names=stream_names,
-                                      budget=think_budget(effort_of(body), bool(tools)), tools=bool(tools), reserve=answer_reserve(mx))
+            bans = set(loop[1]) if loop and LOOP_BAN else ()
+            kw = dict(stream_names=stream_names, budget=think_budget(effort_of(body), bool(tools)), tools=bool(tools),
+                      reserve=answer_reserve(mx), no_tools=no_tools)
+            if loop and LOOP_RESAMPLE == 2 and not note:   # sampled without the note first; held until it is known
+                held = []
+                out, tot, stopped = reply(plain, mx, req, engine_service, (lambda k, v: held.append((k, v))) if stream else None,
+                                          ban_calls=set(loop[1]), abort_calls=True, **kw)
+                if tot.get("aborted"):
+                    print(f"ink2_server: a loop across turns: sampled without the note it wrote {tot['aborted']} again: again with the note",
+                          file=sys.stderr, flush=True)
+                    out, tot, stopped = reply(ids, mx, req, engine_service, on_part if stream else None, ban_calls=bans, **kw)
+                    tot["resample_note"] = 1
+                else:
+                    ids = plain
+                    for k, v in held if stream else ():
+                        on_part(k, v)
+            else:
+                out, tot, stopped = reply(ids, mx, req, engine_service, on_part if stream else None,
+                                          mode="r" if loop and note else "c", ban_calls=bans, **kw)
             if img_req:
                 VIS["engine_initialized"] = True
             n = len(out)
@@ -1813,7 +2239,7 @@ class H(BaseHTTPRequestHandler):
             if not stream:
                 think, content, pp = [note] if loop and note else [], [], Parts()
                 pp.mode = "r" if loop and note else "c"
-                for kind, val in pp.feed(out):
+                for kind, val in pp.feed(out) + pp.finish():
                     if kind == "tool" and jm:
                         suppressed_json_tool = True
                         continue
@@ -1824,6 +2250,15 @@ class H(BaseHTTPRequestHandler):
                                       "function": {"name": val["name"], "arguments": val["arguments"]}})
                     else:
                         (think if kind == "r" else content).append(val)
+            if LENIENT and tools and not jm and not (stream.calls if stream else calls):   # calls written as XML in the answer
+                for name, args in xml_calls("".join(ctext if stream else content), tools):
+                    val = {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+                    print(f"ink2_server: a {name} call written as XML in the answer: read as a call", file=sys.stderr, flush=True)
+                    if stream:
+                        on_part("tool", val)
+                    elif not looping(val):
+                        calls.append({"index": len(calls), "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                                      "function": {"name": val["name"], "arguments": val["arguments"]}})
             n_calls = stream.calls if stream else len(calls)
             if jm:   # p78: the JSON answer checked, once more on a wrong one, then coerced
                 text = "".join(jm["buf"] if stream else content)
@@ -1905,6 +2340,15 @@ class H(BaseHTTPRequestHandler):
                 timings["loop_call_retry"] = 1
             if loop:
                 timings["loop_turns"], timings["loop_dropped"] = loop[0], dropped[0]
+                timings["loop_kind"] = lp["kind"]
+                if extra:
+                    timings["loop_actions"] = extra
+            if tot.get("bans"):
+                timings["loop_bans"] = tot["bans"]   # tokens banned where the model wrote them
+            if tot.get("resample_note"):
+                timings["loop_resample_note"] = 1
+            if n_col or n_rsn:
+                timings["loop_collapsed"] = [n_col, n_rsn]
             with TOTALS_MUTEX:   # /metrics
                 TOTALS["prompt_tokens"] += timings["prompt_n"]
                 TOTALS["prompt_seconds"] += timings["prompt_ms"] / 1000

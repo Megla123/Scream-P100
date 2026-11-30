@@ -216,12 +216,17 @@ def main():
         # 30 Nov 2026 (docs/GUIDE.md, "Faster writing for UD-Q4_K_XL"): FNX_CLOCK_K=3, FNX_QSA_STAGE=1 and every expert on the
         # cards dynamic (FNX_EXPERT_DYN_GIB=20.16 beside FNX_EXPERT_RAM_GIB=51.571) were measured with the exact 96 GB profile
         # only (λ 0, all experts, no CPU path, the picture encoder off the cards). Every other mode keeps the settings it was
-        # measured with; with λ above 0 which experts sit on the cards also changes the picks
-        for k in ("FNX_CLOCK_K", "FNX_QSA_STAGE"):
+        # measured with; with λ above 0 which experts sit on the cards also changes the picks. The same holds for Keoian's
+        # FNX_DRAFT_STOP_ISO (#13), on by default since 30 Nov in the exact 96 GB profile only
+        for k in ("FNX_CLOCK_K", "FNX_QSA_STAGE", "FNX_DRAFT_STOP_ISO"):
             cfg["env"].pop(k, None)
         cfg["env"]["FNX_EXPERT_RAM_GIB"] = "52.071"
         if "FNX_EXPERT_DYN_GIB" in cfg["env"]:
             cfg["env"]["FNX_EXPERT_DYN_GIB"] = "18.430"
+    if a.model == "q4_k_xl" and a.draft_vocab:
+        # the stop rule's tables were fit with the Slovenian draft vocabulary (docs/GUIDE.md, "The learned stop rule"): another
+        # vocabulary keeps the length planner
+        cfg["env"].pop("FNX_DRAFT_STOP_ISO", None)
 
     native =Path(cfg["args"][cfg["args"].index("--native") + 1])
     need = [str(native.with_name(f)) for f in files] + [
@@ -236,6 +241,8 @@ def main():
         need.append(cfg["env"]["FNX_EXPERT_MASK"])
     if "FNX_LATENT_PLE" in cfg["env"]:
         need.append(cfg["env"]["FNX_LATENT_PLE"])
+    if "FNX_DRAFT_STOP_ISO" in cfg["env"]:
+        need.append(cfg["env"]["FNX_DRAFT_STOP_ISO"])
     missing = [p for p in need if not Path(p).exists()]
     if missing:
         sys.exit("missing, nothing written:\n  " + "\n  ".join(missing))
