@@ -1,6 +1,6 @@
 # Native engine performance comparisons
 
-The comparison branch starts at Scream's upstream main revision in [source-pins.json](source-pins.json). That revision supplies Scream Flash-Next and its split/32 GB variant. Use the separately pinned Scream `inkling2` revision for standalone Megla Inkling and the pinned Niko1221/Strata revision for standalone Strata Inkling and Strata layer-split. The comparison branch keeps the original engine sources intact. Use the same benchmark files on the comparison and unified branches.
+The comparison branch starts at Scream's upstream main revision in [source-pins.json](source-pins.json). The Scream main pin supplies Flash-Next and its split/32 GB variant. Build standalone Megla Inkling at the `megla_inkling` pin, which now points to the same upstream main commit. Use the Niko1221/Strata pin for standalone Strata Inkling and Strata layer-split. The comparison branch keeps the original engine sources intact. Use the same benchmark files on the comparison and unified branches.
 
 ## Run the performance suite
 
