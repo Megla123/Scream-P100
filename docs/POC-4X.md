@@ -1,10 +1,12 @@
 # Four Tesla P100 behind one PCIe switch: an unverified proof of concept
 
-> **PROOF OF CONCEPT, checked on one machine only.** We have two P100 and have not run it ourselves. KaneQuah ran it on four
+> **PROOF OF CONCEPT, run on two machines by their owners.** We have two P100 and have not run it ourselves. KaneQuah ran it on four
 > P100 behind a PEX8748 on a chipset x4 ([issue #1](https://github.com/Megla123/Scream-P100/issues/1)): with the fixes from that run, his
 > `ff64_patch.py`, `FNX_PEER_IOMMU_TRUST` and `prompt_peer_patch.py`, IQ3_S's first-token logits matched llama.cpp and our
-> two-card engine, and it wrote as fast as our two cards ("Measured on four cards" below). Not checked: other machines,
-> UD-Q4_K_XL's exact output on four cards, the 512k profile, `FF4X=32` (below). The two-card build is unchanged: `engine/`
+> two-card engine, and it wrote as fast as our two cards ("Measured on four cards" below). itsskin ran it on a dual-socket
+> X99 board with the four cards on the processors' own lanes ([issue #23](https://github.com/Megla123/Scream-P100/issues/23)):
+> 28 % faster fresh writing and 55 % faster edits than two cards on the same machine ("A second machine" below). Not checked:
+> UD-Q4_K_XL's exact output on four cards, the 512k profile, the even split's (`FF4X=32`) logits. The two-card build is unchanged: `engine/`
 > is not touched and `bash build.sh` passes the same values as before. If you run it, "Checking this version" says what
 > helps most.
 
@@ -40,6 +42,39 @@ the same top and second tokens, probabilities within a few hundredths; 12 prompt
 (`1eb2d54`, 160-column slices) was wrong on every prompt; why is in point 3 below. Writing right after a long read is the one
 row well below two cards; nobody has looked into it yet. The fast UD-Q4_K_XL on the same machine with `engine-32g/`'s patches
 stacked on these (by hand, not a `build.sh` option): [issue #4](https://github.com/Megla123/Scream-P100/issues/4).
+
+## A second machine (itsskin)
+
+itsskin's machine ([issue #23](https://github.com/Megla123/Scream-P100/issues/23), quoted with permission): a dual-socket
+X99 board (2 × Xeon E5-2660 v4, two NUMA nodes), four Tesla P100 16 GB on the processors' own lanes, three on Gen3 x16 and
+one on Gen3 x8 (42 GB/s from host to all four at once), 96 GB of RAM, 150 W a card, Ubuntu 26.04, driver 580. Peer access
+is not available across the two sockets, so the cards exchange through page-locked host memory. `bench/bench.py`, one run
+each.
+
+The two splits on four cards (GSQ-RCO IQ3_S, 256k, `FNX_EXPERT_DYN_GIB=18`, `FNX_EXPERT_RAM_GIB=12.5`):
+
+| tok/s | `FF4X=32` (160 × 4, `rows_tail_patch.py`) | `FF4X=64` (192/192/128/128, default) |
+|---|---:|---:|
+| fresh writing | 79.9 | 79.4 |
+| edit, Python | 150.5 | 144.2 |
+| edit, Markdown | 154.6 | 150.4 |
+| reading a 38.9k-token prompt | 1,191 | 1,133 |
+| writing right after that read | 72.7 | 71.4 |
+| reading 2k to 20k tokens, seven prompts | 734 to 1,173 | 674 to 1,116 |
+
+Four cards against two on the same machine, both at 256k (an abliterated GSQ-RCO IQ3_S; two cards = the x16 pair on NUMA
+node 1, `strata-split-2`; four cards `FF4X=32`, `FNX_EXPERT_RAM_GIB=13.5`):
+
+| tok/s | two cards | four cards | |
+|---|---:|---:|---:|
+| fresh writing | 62.3 | 79.6 | +28 % |
+| edit, Python | 95.3 | 148.8 | +56 % |
+| edit, Markdown | 97.3 | 150.8 | +55 % |
+| reading a 38.9k-token prompt | 954 | 1,168 | +22 % |
+| writing right after that read | 55.4 | 72.1 | +30 % |
+
+Here nothing shares a chipset link, so writing right after a long read keeps up with fresh writing, unlike on KaneQuah's
+machine. First-token logits were not part of this report.
 
 ## What limits this machine
 
@@ -95,8 +130,9 @@ cards); our P100 additions assumed two in three places, and four cards need two 
    of five runs (160 columns) added a sixth: 32 columns of the next row's bytes times the next token's activations, or
    whatever lay past the last one. Two cards (ten runs), three (seven and six), six and eight cards never leave run 1 past the
    end. `rows_tail_patch.py` adds the check; with 64-column slices it is always true, so the sums are the same. `FF4X=32 bash
-   build.sh --4x` builds the even split (160 each, no `ff64_patch.py`) with that check: not run yet, and it may be faster,
-   since the widest card carries 160 columns instead of 192.
+   build.sh --4x` builds the even split (160 each, no `ff64_patch.py`) with that check. On itsskin's machine it was 0.6 to
+   8.9 % faster than `FF4X=64` ([#23](https://github.com/Megla123/Scream-P100/issues/23)), since the widest card carries 160
+   columns instead of 192; its logits have not been compared yet.
 4. **Peer access on NVIDIA (`FNX_PEER`), `peer_patch.py` and `cuda_peer.hpp`.** On AMD the engine already pushes the
    decode windows' sums (`k_ring_a2a_push`) and attention merge (`k_att_merge_a2a`) into the other cards' memory when every
    pair passes a start probe, else it uses the host exchange. These kernels are plain CUDA; only the decision and the
@@ -249,7 +285,8 @@ temperature 0; start the engine fresh for each run, since the conversation cache
 4. `python3 bench/bench.py ...` ([GUIDE.md, "Benchmark and compare"](GUIDE.md#benchmark-and-compare)) for the speeds.
 
 Send back the start of `logs/strata-split-4.log` (the `fnx:` lines), `tune/check.py --cards 4`'s report, the comparison and
-the speeds. Still open on KaneQuah's machine: the even split (`FF4X=32`) against the default, in logits and speed.
+the speeds. Still open: the even split's (`FF4X=32`) logits against the default; itsskin measured its speed ("A second
+machine" above).
 
 ## Credits
 
@@ -263,3 +300,5 @@ the speeds. Still open on KaneQuah's machine: the even split (`FF4X=32`) against
   llama.cpp that found the wrong output, `FNX_PEER_IOMMU_TRUST`, `ff64_patch.py` and `prompt_peer_patch.py`
   ([#1](https://github.com/Megla123/Scream-P100/issues/1), [#2](https://github.com/Megla123/Scream-P100/pull/2), [#3](https://github.com/Megla123/Scream-P100/pull/3),
   [#4](https://github.com/Megla123/Scream-P100/issues/4)).
+- itsskin: the second machine, both FF splits and four cards against two at the same context
+  ([#23](https://github.com/Megla123/Scream-P100/issues/23)).
