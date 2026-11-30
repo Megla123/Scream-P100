@@ -102,10 +102,17 @@ class RuntimeSettingsTest(unittest.TestCase):
 
     @unittest.skipUnless((STAGED / "serve/scream_runtime_settings.py").is_file(), "build the staged Strata adapter")
     def test_staged_api_queues_and_snapshots_runtime_settings(self):
+        self.run_staged_fixture("http_fixture")
+
+    @unittest.skipUnless((STAGED / "serve/scream_runtime_settings.py").is_file(), "build the staged Strata adapter")
+    def test_staged_active_recipe_reports_the_applied_worker(self):
+        self.run_staged_fixture("applied_worker_fixture")
+
+    def run_staged_fixture(self, fixture):
         script = ("from pathlib import Path; import runpy, sys; sys.path.insert(0, str(Path(sys.argv[1]).parent)); "
-                  "runpy.run_path(sys.argv[1])['http_fixture']()")
+                  "runpy.run_path(sys.argv[1])[sys.argv[2]]()")
         completed = subprocess.run([sys.executable, "-c", script,
-                                    str(Path(__file__).resolve())], cwd=STAGED, timeout=20,
+                                    str(Path(__file__).resolve()), fixture], cwd=STAGED, timeout=20,
                                    capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
@@ -279,3 +286,84 @@ def http_fixture():
             thread.join(8)
             server.shutdown()
             server.server_close()
+
+
+def applied_worker_fixture():
+    from contextlib import closing
+    from config import read_document, resolve
+    from profile_exchange import import_profile
+    from serve import server as adapter
+    from serve.frontend import ChatTemplate
+    from serve.server_parts.http_api import clean_shared_defaults
+    from unittest.mock import patch
+
+    class Worker(adapter.MockEngine):
+        def __init__(self, exe, args, *, env, cwd=None, log=None, lazy=False, **_):
+            if exe == "split-worker" and not lazy:
+                raise RuntimeError("split worker did not start")
+            super().__init__(adapter.ByteTokenizer(), "ok", max_context=2048)
+            self.spawn = (exe, args, cwd, log, env, lazy)
+            self.info = {}
+
+    with tempfile.TemporaryDirectory() as temp:
+        cfg = {"scream_backend": "strata-split", "cwd": temp, "env": {"SPLIT_ONLY": "1"},
+               "args": ["--native", "primary.gguf", "--max-context", "4096"], "tokenizer": "tokenizer.json",
+               "scream_runtime_settings": {"tuning_flags": [], "tuning_environment": []},
+               "split_fallback": {"scream_backend": "strata", "exe": "layer-worker",
+                                  "args": ["--native", "fallback.gguf", "--max-context", "2048", "--spec", "0",
+                                           "--api-key", "fixture-secret", "--block", "7"],
+                                  "drafting": "auto",
+                                  "env": {"FEATURE": "on", "STRATA_TELEMETRY_KEY": "fixture-secret"}}}
+        with patch.object(adapter, "apply_saved_tuning",
+                          side_effect=lambda original: {**original, "args": [*original["args"], "--batch", "2"],
+                                                        "env": {**original["env"], "PRESET": "applied"}}):
+            tuned = adapter.startup_tuning(cfg)
+        recipe = {"version": 1, "profile": "active",
+                  "settings": {"backend": "strata-split", "port": 0, "env": {"SPLIT_ONLY": "1"},
+                               "strata_config": "split.json", "engine_options": {"--tile": 96}}}
+        runtime_plan = {"path": None, "state": {"shared": None}, "active_recipe": recipe}
+        with (patch.object(adapter, "StrataEngine", Worker),
+              patch.object(adapter, "engine_args", side_effect=lambda value, *_: value["args"]),
+              patch.object(adapter, "with_component_engine", side_effect=lambda value: value),
+              patch.object(adapter, "engine_binary", side_effect=lambda path, _: path),
+              patch.object(adapter, "mtp_retry_args", return_value=None),
+              patch.object(adapter, "nodraft_retry_args", return_value=None),
+              patch.object(adapter, "child_env", return_value={"UNRELATED_PROCESS_VALUE": "fixture-secret"})):
+            for lazy in (False, True):
+                tok = adapter.ByteTokenizer()
+                worker = adapter.start_engine_or_fallback(tuned, "split-worker", None, {}, lazy, tok)
+                service = adapter.Service(worker, tok, ChatTemplate(Path("serve/chat_template.jinja")))
+                service.runtime_settings = RuntimeSettings(tuned, runtime_plan, clean_shared_defaults)
+                listener = adapter.serve(service, port=0)
+
+                def active():
+                    with closing(http.client.HTTPConnection("127.0.0.1", listener.server_address[1], timeout=5)) as conn:
+                        conn.request("GET", "/v1/recipe")
+                        response = conn.getresponse()
+                        assert response.status == 200
+                        return json.load(response)
+
+                try:
+                    if lazy:
+                        before = active()["settings"]
+                        assert before["backend"] == "strata-split"
+                        assert before["env"]["PRESET"] == "applied"
+                        assert before["strata_settings"]["user_args"][-2:] == ["--batch", "2"]
+                        worker._lazy_split_fallback(worker, RuntimeError("split worker did not start"))
+                    snapshot = active()
+                    assert "fixture-secret" not in json.dumps(snapshot)
+                    assert "UNRELATED_PROCESS_VALUE" not in json.dumps(snapshot)
+                    path = Path(temp) / f"fallback-{int(lazy)}.json"
+                    import_profile(path, snapshot, "replay", None)
+                    restored, _ = resolve(read_document(path), {"profile": "replay"}, {})
+                    assert restored["backend"] == "strata"
+                    assert restored["strata_config"] is None
+                    assert restored["env"] == {"FEATURE": "on"}
+                    assert restored["model"] == str(Path(temp) / "fallback.gguf")
+                    assert restored["context"] == 2048
+                    assert restored["engine_options"] == {}
+                    assert restored["strata_settings"]["drafting"] == "off"
+                    assert restored["strata_settings"]["user_args"][-2:] == ["--block", "7"]
+                finally:
+                    listener.shutdown()
+                    listener.server_close()

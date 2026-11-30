@@ -4,73 +4,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from config import (DEFAULTS, MAP_SETTINGS, check_keys, configuration_sources, mapping, normalize_settings,
                     profiles_from, read_document, resolve, validate_ingredients, with_model_ingredient)
-from config_names import SERVICE_CREDENTIAL_ENV
-
-
-CREDENTIAL_NAMES = re.compile(
-    r"(?:^|_)(?:api_keys?|api_token|access_key|access_token|auth_token|auth_key|security_token|bearer(?:_token)?|"
-    r"credential[s]?|password|passwd|private_key|secret(?:_key)?|telemetry_read_key|owner_attest_key|authorization)(?:_|$)"
-)
-CREDENTIAL_ASSIGNMENT = re.compile(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)(?==)")
-CREDENTIAL_OPTION = re.compile(r"(?:^|\s)(--[a-zA-Z0-9-]+)(?=[=\s]|$)")
-CREDENTIAL_HEADER = re.compile(r"\b(?:authorization|x-api-key)\s*:", re.IGNORECASE)
-URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"']+")
-
-
-def credential_name(name, environment=False):
-    normalized = name.lstrip("-").replace("-", "_").lower()
-    if normalized.startswith("no_"):
-        return False
-    return (name.upper() in SERVICE_CREDENTIAL_ENV or normalized in {"key", "token", "hf_token", "hf_home_token"}
-            or (environment and normalized.endswith("_token"))
-            or CREDENTIAL_NAMES.search(normalized) is not None)
-
-
-def clean_url(match):
-    original = match.group()
-    try:
-        url = urlsplit(original)
-    except ValueError:
-        return "<redacted>"
-    query = parse_qsl(url.query, keep_blank_values=True)
-    safe_query = [(key, value) for key, value in query if not credential_name(key)
-                  and key.lower() not in {"signature", "sig", "x-amz-signature"}]
-    if "@" not in url.netloc and len(safe_query) == len(query):
-        return original
-    return urlunsplit((url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, urlencode(safe_query), url.fragment))
-
-
-def recipe_metadata(value, *, environment=False):
-    if isinstance(value, dict):
-        return {key: recipe_metadata(item, environment=key.casefold() == "env") for key, item in value.items()
-                if not credential_name(key, environment=environment)}
-    if isinstance(value, list):
-        result = []
-        pending = False
-        for item in value:
-            if pending:
-                pending = False
-                if not isinstance(item, str) or not item.startswith("--"):
-                    continue
-            if isinstance(item, str) and item.startswith("--") and credential_name(item.split("=", 1)[0].split(" ", 1)[0]):
-                pending = " " not in item and "=" not in item
-                continue
-            result.append(recipe_metadata(item))
-        return result
-    if isinstance(value, str):
-        if (CREDENTIAL_HEADER.search(value)
-                or any(credential_name(match.group(1), environment=True) for match in CREDENTIAL_ASSIGNMENT.finditer(value))
-                or any(credential_name(match.group(1)) for match in CREDENTIAL_OPTION.finditer(value))):
-            return "<redacted>"
-        return URL.sub(clean_url, value)
-    return value
+from runtime_settings import recipe_metadata
 
 
 def recipe_document(name, settings, ingredients):

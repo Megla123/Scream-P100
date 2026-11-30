@@ -271,6 +271,8 @@ scream-p100 --cookbook test-cookbook.json --recipe replay-active --import-recipe
 
 The Active Recipe reports the launch settings and Strata's applied shared request defaults under `settings.strata_settings.shared_defaults`. A pending `POST /settings` update appears in `GET /settings` while the Active Recipe keeps the previously applied values. Completing the first successful generation with the update publishes the new values. Changes accepted by `POST /config` remain in the deferred startup settings until the next configured launch. A VRAM reserve configured through `POST /v1/vram` appears under `settings.strata_settings.vram_reserves` after the worker accepts it. A reserve queued while the model is unloaded is reported after it is applied on load.
 
+For Strata, the Active Recipe includes the worker that started, its effective arguments, and the settings applied by startup tuning. If the split worker falls back to the layer worker, the Active Recipe reports that layer worker after it starts. The captured settings can be imported without the original Strata run configuration file.
+
 Resolved Recipe file and API outputs omit credential fields and unrelated process environment. They can contain local model and auxiliary file paths. Keep the referenced files available and supply any required credentials separately when importing. An existing file is preserved if `--create-recipe` is given its path.
 
 ## Setting precedence
