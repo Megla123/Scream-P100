@@ -140,10 +140,11 @@ class ProfileExchangeTest(unittest.TestCase):
         dflash = self.root / scream.MEGLA_DFLASH
         cookbook = self.put("launch.json", {"settings": {"backend": "ink2_v1", "data_dir": str(self.root),
                                                           "server_python": sys.executable}})
-        for expected in (dspark, dflash):
-            with self.subTest(drafter=expected.name):
-                settings, controls = resolve(json.loads(cookbook.read_text()), {}, {})
-                captured = self.root / (expected.name + ".json")
+        for name, expected in (("dspark", dspark), ("dflash2", dflash), ("off", None)):
+            with self.subTest(drafter=name):
+                overrides = {"inkling_drafter": "off"} if expected is None else {}
+                settings, controls = resolve(json.loads(cookbook.read_text()), overrides, {})
+                captured = self.root / (name + ".json")
 
                 @contextmanager
                 def process(command, env, **kwargs):
@@ -163,16 +164,16 @@ class ProfileExchangeTest(unittest.TestCase):
                     scream.serve_megla(settings, "binary", scream.engine_options(settings), {}, controls)
 
                 dflash.touch()
-                restored = self.root / (expected.name + "-cookbook.json")
+                restored = self.root / (name + "-cookbook.json")
                 imported = self.invoke("--cookbook", restored, "--import-recipe", captured, "--recipe", "active", check=False)
                 self.assertEqual(imported.returncode, 0, imported.stderr)
                 result = self.invoke("--cookbook", restored, "--recipe", "active", "--print-settings")
                 active = json.loads(result.stdout)["settings"]
-                self.assertEqual(scream.megla_worker_options(active, scream.engine_options(active), self.root)["--mtp"],
-                                 str(expected))
+                worker = scream.megla_worker_options(active, scream.engine_options(active), self.root)
+                self.assertEqual(worker.get("--mtp"), str(expected) if expected else None)
                 if expected == dflash:
                     self.assertEqual(active["env"]["INK2_D2_QMIN"], "0.7")
-                else:
+                elif expected == dspark:
                     self.assertIn("--draft-vocab", active["engine_options"])
 
     def test_megla_active_recipe_is_served_only_to_loopback(self):
