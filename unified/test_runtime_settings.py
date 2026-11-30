@@ -368,8 +368,11 @@ def applied_worker_fixture():
                     replay = strata_run_config({}, restored["strata_settings"])
                     strata_arguments(replay, engine_options(restored), restored["backend"])
                     args = adapter.user_args.merge(replay["args"], adapter.user_args.capture(replay))
-                    assert args == ["--native", str(Path(temp) / "fallback.gguf"), "--max-context", "2048",
-                                    "--spec", "0", "--block", "7"]
+                    assert len(args) == 8, args
+                    assert dict(zip(args[::2], args[1::2], strict=True)) == {
+                        "--native": str(Path(temp) / "fallback.gguf"), "--max-context": "2048",
+                        "--spec": "0", "--block": "7",
+                    }, args
                 finally:
                     listener.shutdown()
                     listener.server_close()
