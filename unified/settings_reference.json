@@ -949,7 +949,7 @@
     "env.ink2_loop_cycle_max": {
       "kind": "setting",
       "summary": "Limit the tool-call cycle length checked by Megla.",
-      "values": "Integer. Default 5. Detection uses a minimum of three steps when cycle detection is enabled. Prompt collapse uses a minimum of one step.",
+      "values": "Integer. Default 5. When cycle detection is enabled, it checks lengths from two through the configured maximum, with a floor of three on that maximum. Prompt collapse checks lengths from one through the configured maximum, with a floor of one.",
       "related": ["env.ink2_loop_call"]
     },
     "env.ink2_think_once": {
