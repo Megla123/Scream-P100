@@ -189,13 +189,11 @@ def generation(worker, tokens, keep, *, budget=3):
             }
 
 
-def batch(worker):
+def batch(worker, prompts=(PROMPT_A, PROMPT_B), budget=3):
     started = time.perf_counter()
     admissions, completions, tokens, window_tokens = {}, {}, defaultdict(list), defaultdict(int)
     first_token = None
     prompt_done = None
-    budget = 3
-    prompts = (PROMPT_A, PROMPT_B)
 
     def finish(slot, reason, record, accepted, offered):
         admission = admissions[slot]["record"]
@@ -204,6 +202,7 @@ def batch(worker):
         completions[slot] = {
             "tokens": tokens[slot], "finish": reason, "record": record, "window_tokens": window_tokens[slot],
             "prompt_tokens": int(admission[2]), "reused": int(admission[8]),
+            "prefill_ms": float(admission[3]),
             "drafts_accepted": accepted, "drafts_offered": offered,
             "elapsed_ms": 1000 * (time.perf_counter() - started),
         }
