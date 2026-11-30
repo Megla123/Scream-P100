@@ -1708,6 +1708,17 @@ Set the Flash-Next GCLOCK expert-cache reference count limit.
 - **Legacy names and notes** FNX_CLOCK_K
 - **Related settings** `env.fnx_expert_dyn_gib`
 
+### `env.fnx_qsa_tile`
+
+Score several Flash-Next QSA query rows together in prompt and verification windows.
+
+- **JSON paths** `settings.env.fnx_qsa_tile, profiles.<profile>.settings.env.fnx_qsa_tile`
+- **Command line** `--set 'env.fnx_qsa_tile=JSON'`
+- **Environment** `SP100_ENV__FNX_QSA_TILE`
+- **Valid values** Use 0 for the untiled scorer or 1 to enable tiled scoring. Defaults to 0 if unset. This setting is read at worker startup.
+- **Legacy names and notes** FNX_QSA_TILE
+- **Related settings** `env.fnx_qsa_stage`
+
 ### `env.fnx_qsa_stage`
 
 Stage Flash-Next QSA index keys in shared memory for small attention windows.
@@ -1715,9 +1726,9 @@ Stage Flash-Next QSA index keys in shared memory for small attention windows.
 - **JSON paths** `settings.env.fnx_qsa_stage, profiles.<profile>.settings.env.fnx_qsa_stage`
 - **Command line** `--set 'env.fnx_qsa_stage=JSON'`
 - **Environment** `SP100_ENV__FNX_QSA_STAGE`
-- **Valid values** Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0. Requires FNX_QSA_TILE and a window of at most four rows.
+- **Valid values** Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0. Requires env.fnx_qsa_tile=1 and a window of at most four rows.
 - **Legacy names and notes** FNX_QSA_STAGE
-- **Related settings** `env.fnx_clock_k`
+- **Related settings** `env.fnx_qsa_tile`
 
 ### `env.fnx_expert_dyn_gib`
 

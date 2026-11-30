@@ -1020,13 +1020,17 @@
         "env.fnx_expert_dyn_gib"
       ]
     },
+    "env.fnx_qsa_tile": {
+      "kind": "setting",
+      "summary": "Score several Flash-Next QSA query rows together in prompt and verification windows.",
+      "values": "Use 0 for the untiled scorer or 1 to enable tiled scoring. Defaults to 0 if unset. This setting is read at worker startup.",
+      "related": ["env.fnx_qsa_stage"]
+    },
     "env.fnx_qsa_stage": {
       "kind": "setting",
       "summary": "Stage Flash-Next QSA index keys in shared memory for small attention windows.",
-      "values": "Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0. Requires FNX_QSA_TILE and a window of at most four rows.",
-      "related": [
-        "env.fnx_clock_k"
-      ]
+      "values": "Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0. Requires env.fnx_qsa_tile=1 and a window of at most four rows.",
+      "related": ["env.fnx_qsa_tile"]
     },
     "env.fnx_expert_dyn_gib": {
       "kind": "setting",
