@@ -283,10 +283,12 @@ def cache_layout(runs):
     return {"status": "matched", "slots": slots[0]}
 
 
-def capture(argv, env, prefix, timeout, *, mode="fixed"):
+def capture(argv, env, prefix, timeout, *, mode="fixed", continuation_prefix=None):
     dflash = mode == "dflash2"
     started = time.perf_counter()
     log_path = prefix.with_suffix(".stderr")
+    if continuation_prefix is not None:
+        env = {**env, "STRATA_DUMP_FIRST_LOGITS": str(prefix) + "-logits"}
     with launch(argv, env, log_path, timeout) as worker:
         for fields in worker.messages():
             if fields[0] == "READY":
@@ -297,8 +299,12 @@ def capture(argv, env, prefix, timeout, *, mode="fixed"):
             "command": shlex.join(argv),
             "startup_ms": startup_ms,
             "cases": {name: generation(worker, prompt, keep, budget=64 if dflash else 3)
-                      for name, prompt, keep in workloads},
+                      for name, prompt, keep in workloads
+                      if continuation_prefix is None or name != "continuation"},
         }
+        if continuation_prefix is not None:
+            name, prompt, keep = DFLASH_WORKLOADS[-1]
+            run["cases"][name] = generation(worker, prompt + continuation_prefix, keep, budget=1)
         if dflash:
             run["draft_active"] = any(case["drafts_offered"] for case in run["cases"].values())
         else:
@@ -406,6 +412,8 @@ def main():
     cli.add_argument("--mode", choices=("fixed", "adaptive", "blocking-adaptive", "dflash2"), required=True)
     cli.add_argument("--dflash-pack", type=Path)
     cli.add_argument("--dflash-vocab", type=Path)
+    cli.add_argument("--diagnostic-continuation-prefix", nargs=2, type=int, metavar="TOKEN",
+                     help="append two token IDs and record one greedy continuation token and first logits")
     cli.add_argument("results", type=Path, help="new directory for report and worker logs")
     args = cli.parse_args()
     dflash = args.mode == "dflash2"
@@ -413,6 +421,11 @@ def main():
         cli.error("supply --dflash-pack and --dflash-vocab together in dflash2 mode only")
     if dflash and not (args.dflash_pack.is_file() and args.dflash_vocab.is_file()):
         cli.error("DFlash 2 weights and vocabulary must be existing files")
+    continuation_prefix = args.diagnostic_continuation_prefix
+    if continuation_prefix is not None:
+        if not dflash or any(not 0 <= token < 2**31 for token in continuation_prefix):
+            cli.error("the continuation diagnostic requires DFlash 2 and two nonnegative 32-bit token IDs")
+        continuation_prefix = tuple(continuation_prefix)
     devices = args.device_order.split(",")
     if len(devices) != 2 or len(set(devices)) != 2 or not all(device.startswith("GPU-") for device in devices):
         cli.error("specify two distinct GPU UUIDs")
@@ -433,6 +446,8 @@ def main():
         "device": output(["nvidia-smi", "-i", args.device_order,
                           "--query-gpu=name,uuid,pci.bus_id,driver_version,memory.total", "--format=csv"]).strip(),
     }
+    if continuation_prefix is not None:
+        data["diagnostic_continuation_prefix"] = continuation_prefix
     candidate_module = strata_module(args.candidate)
     if candidate_module is not None:
         data["candidate_module"] = candidate_module
@@ -475,17 +490,21 @@ def main():
         round_results = {}
         for role in order:
             print(f"Round {index + 1}: {role}", flush=True)
-            round_results[role] = capture(argv[role], env, args.results / f"{index + 1}-{role}", args.timeout, mode=args.mode)
+            round_results[role] = capture(argv[role], env, args.results / f"{index + 1}-{role}", args.timeout, mode=args.mode,
+                                          continuation_prefix=continuation_prefix)
         if input_files(args.model, args.pack, args.expert_profile) != data["input_files"]:
             raise RuntimeError("Flash-Next model, pack, or expert profile changed during the comparison")
         if strata_module(args.candidate) != candidate_module:
             raise RuntimeError("The candidate's native Strata module changed during the comparison")
         data["pairs"].append([round_results["baseline"], round_results["candidate"]])
         data["expert_cache_layout"] = cache_layout(data["pairs"])
-        data["comparison"] = compare(data["pairs"], control=args.control)
+        if continuation_prefix is None:
+            data["comparison"] = compare(data["pairs"], control=args.control)
         data["startup_ms"] = timing_samples("startup_ms", [(a["startup_ms"], b["startup_ms"]) for a, b in data["pairs"]])
         temporary.write_text(json.dumps(data, indent=2) + "\n")
         temporary.replace(result)
+    if continuation_prefix is not None:
+        return
     if any(case["correctness"] == "draft_inactive" for case in data["comparison"].values()):
         print("The DFlash 2 worker did not offer any drafts for at least one compared request", file=sys.stderr)
     if any(case["correctness"] == "prefill_unobserved" for case in data["comparison"].values()):
