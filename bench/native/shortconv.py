@@ -15,10 +15,9 @@ def megla(kernels, prefill):
             function(prefill, "k_conv_par") + function(prefill, "k_conv_state"))
 
 
-def megla_rollback(source):
-    # Match the one-card engine's geometry and extract the actual kernel.
+def megla_rollback(source, cards):
     return (constants(source, ("N", "NKV", "HD", "NPHYS", "LS", "LE", "NPASS", "MAXT")) +
-            "constexpr int KVC = NKV * HD, NSLOT = NPHYS + (NPASS - 1) * (LE - LS);\n"
+            f"constexpr int KVC = (NKV / {cards}) * HD, NSLOT = NPHYS + (NPASS - 1) * (LE - LS);\n"
             "constexpr int SLOTST = 6 * KVC + 6 * N, HISTS = 2 * MAXT * (KVC + N);\n" +
             function(source, "k_conv_roll"))
 
@@ -50,7 +49,8 @@ def source_bundle(args):
     megla_history = '#include "shortconv_history.hpp"\n' if revision else ""
     snippets = {
         "megla": megla_history + wrap(megla(*megla_before), megla(*megla_after), header),
-        "megla-rollback": megla_history + wrap(megla_rollback(megla_before[0]), megla_rollback(megla_after[0]), None),
+        "megla-rollback": megla_history + wrap(megla_rollback(megla_before[0], 1), megla_rollback(megla_after[0], 1), None),
+        "megla-rollback-2c": megla_history + wrap(megla_rollback(megla_before[0], 2), megla_rollback(megla_after[0], 2), None),
         "strata": wrap(strata(strata_before), strata(strata_after), header),
         "flash-commit": wrap(flash_commit(flash_before), flash_commit(flash_after),
                              "shortconv_history.hpp" if revision else None),
@@ -63,6 +63,7 @@ if __name__ == "__main__":
     benchmark_cli(__doc__, source_bundle, {
         "megla": ("shortconv.cu", ["-O2", "-DMEGLA_SHORTCONV=1"]),
         "megla-rollback": ("shortconv.cu", ["-O2", "-DMEGLA_ROLLBACK=1"]),
+        "megla-rollback-2c": ("shortconv.cu", ["-O2", "-DMEGLA_ROLLBACK=1"]),
         "strata": ("shortconv.cu", ["-O3", "-DMEGLA_SHORTCONV=0"]),
         "flash-commit": ("shortconv.cu", ["-O3", "-DFLASH_COMMIT=1"]),
     })
