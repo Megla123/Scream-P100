@@ -292,6 +292,7 @@ def applied_worker_fixture():
     from contextlib import closing
     from config import read_document, resolve
     from profile_exchange import import_profile
+    from scream import engine_options, strata_arguments, strata_run_config
     from serve import server as adapter
     from serve.frontend import ChatTemplate
     from serve.server_parts.http_api import clean_shared_defaults
@@ -364,6 +365,11 @@ def applied_worker_fixture():
                     assert restored["engine_options"] == {}
                     assert restored["strata_settings"]["drafting"] == "off"
                     assert restored["strata_settings"]["user_args"][-2:] == ["--block", "7"]
+                    replay = strata_run_config({}, restored["strata_settings"])
+                    strata_arguments(replay, engine_options(restored), restored["backend"])
+                    args = adapter.user_args.merge(replay["args"], adapter.user_args.capture(replay))
+                    assert args == ["--native", str(Path(temp) / "fallback.gguf"), "--max-context", "2048",
+                                    "--spec", "0", "--block", "7"]
                 finally:
                     listener.shutdown()
                     listener.server_close()

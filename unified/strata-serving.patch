@@ -4,7 +4,7 @@ index 13cb445..3768ad7 100644
 +++ b/serve/frontend.py
 @@ -3093,11 +3093,14 @@ class InklingOutputParser(JsonOutputParser):
      so `reasoning_effort=none`, interleaved thinking, and direct tool calls all parse cleanly."""
- 
+
      def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
 -                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
 +                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
@@ -18,7 +18,7 @@ index 13cb445..3768ad7 100644
 +        self._streamed_call = None
          self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
          self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
- 
+
 @@ -3112,13 +3115,29 @@ class InklingOutputParser(JsonOutputParser):
      def clean(self) -> bool:
          """A clean point to close the thinking at: nothing held in the base parser, the dialect holds no half tag, and the
@@ -29,7 +29,7 @@ index 13cb445..3768ad7 100644
 +
 +    def _can_stream_tool(self) -> bool:
 +        return self.state == "content" and super().clean and not self._in_code()
- 
+
 -    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
 +    def _dispatch(self, chunks) -> list[Event]:
          out: list[Event] = []
@@ -60,7 +60,7 @@ index 9f613ae..fb38560 100644
  import os
  import re
 +from typing import Union
- 
+
  MSG_MODEL = "<|message_model|>"
  CONTENT_THINK = "<|content_thinking|>"
 @@ -46,6 +47,7 @@
@@ -68,13 +68,13 @@ index 9f613ae..fb38560 100644
  _MAX_HEADER_CHARS = 128
  _MAX_THINK_ACC = 65536
 +ChannelEvent = tuple[str, Union[str, tuple[str, str], tuple[str, dict]]]
- 
- 
+
+
  def _safe_json_call(name: str, arguments) -> str:
 @@ -122,7 +124,7 @@
  class InklingDialect:
      """Stateful streaming translator: one instance per assistant reply."""
- 
+
 -    def __init__(self):
 +    def __init__(self, stream_names=(), can_stream=None):
          self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text
@@ -91,13 +91,13 @@ index 9f613ae..fb38560 100644
 +    @property
 +    def tool_pending(self) -> bool:
 +        return self._tool_stream is not None
- 
+
      def _tags_for(self):
          if self.state == "idle":
 @@ -165,11 +174,11 @@
              return -1, None, len(self.buf) - 1
          return -1, None, -1
- 
+
 -    def feed_channels(self, text: str = "", final: bool = False, reason: str | None = None) -> list[tuple[str, str]]:
 +    def feed_channels(self, text: str = "", final: bool = False, reason: str | None = None) -> list[ChannelEvent]:
          """Stream raw Inkling-2-Mini output into typed `("reasoning" | "content", text)` chunks.
@@ -111,7 +111,7 @@ index 9f613ae..fb38560 100644
 @@ -188,12 +197,12 @@
              self._finish_typed(out, reason=reason)
          return out
- 
+
 -    def feed_token(self, piece: str, *, is_special: bool) -> list[tuple[str, str]]:
 +    def feed_token(self, piece: str, *, is_special: bool) -> list[ChannelEvent]:
          """Token-aware streaming entry point (#6675): ordinary BPE tokens (`is_special=False`) are emitted as
@@ -135,7 +135,7 @@ index 9f613ae..fb38560 100644
 @@ -231,7 +240,7 @@
          if chunk and len(self._think_acc) < _MAX_THINK_ACC:
              self._think_acc += chunk[:_MAX_THINK_ACC - len(self._think_acc)]
- 
+
 -    def _emit_typed(self, chunk: str, out: list[tuple[str, str]]) -> None:
 +    def _emit_typed(self, chunk: str, out: list[ChannelEvent]) -> None:
          if not chunk:
@@ -180,7 +180,7 @@ index 9f613ae..fb38560 100644
 @@ -301,7 +322,7 @@
          elif self.state == "text_end":
              self._end_ws = ""
- 
+
 -    def _handle_tag_typed(self, tag: str, out: list[tuple[str, str]]) -> None:
 +    def _handle_tag_typed(self, tag: str, out: list[ChannelEvent], *, special_token=False) -> None:
          if tag in (END_SAMPLING, ENDOFTEXT):
@@ -208,7 +208,7 @@ index 9f613ae..fb38560 100644
 @@ -359,8 +383,15 @@
              self.tool_acc = ""
              return
- 
+
 -    def _finish_typed(self, out: list[tuple[str, str]], reason: str | None = None) -> None:
 -        if self.state == "header" and self.header_acc:
 +    def _finish_typed(self, out: list[ChannelEvent], reason: str | None = None) -> None:
@@ -265,20 +265,20 @@ diff --git a/serve/server.py b/serve/server.py
          if len(f) >= 11:                                  # decode hit rate fields
              self.last.update(hits=int(f[9]), lookups=int(f[10]))
          if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-@@ -1397,6 +1412,13 @@
-         if getattr(self, "split_engine", False) or getattr(self, "hy4_engine", False) or getattr(self, "inkling_engine", False) or prompt_len <= orig_len:
+@@ -1398,6 +1413,13 @@
              return ""
          return f" pen_from={orig_len - 1}"
-+
+
 +    def inkling_lookup_key(self, sampling: dict) -> str:
 +        limit = getattr(self, "info", {}).get("lookup")
 +        lookup = sampling.get("lookup")
 +        if getattr(self, "inkling_engine", False) and type(limit) is int and limit > 0 and type(lookup) is int:
 +            return f" lookup={max(0, min(lookup, limit))}"
 +        return ""
- 
++
      @staticmethod
      def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False) -> str:
+         keys = ""
 @@ -1717,6 +1739,8 @@
                          self.last["prompt_ms"] = (self.last.get("prompt_ms") or 0.0) + float(value)
                      except ValueError:
@@ -298,7 +298,7 @@ diff --git a/serve/server.py b/serve/server.py
          # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
 @@ -2121,11 +2146,14 @@
          prompt, left = list(ids), int(max_new)
- 
+
          def leg_keys() -> str:
 -            """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
 -            once </think> is in `out` the hold is over and no key goes."""
@@ -338,7 +338,7 @@ diff --git a/serve/server.py b/serve/server.py
                  raise ValueError("prefill_only is a text prompt and max_new 0")
 @@ -3126,6 +3157,8 @@
          return Path(tempfile.mkdtemp(prefix="strata-vision-"))
- 
+
      def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
 +        self.inkling_embeddings = cfg.get("inkling_embeddings") is True
 +        self.embedding_width = 0
@@ -390,12 +390,12 @@ diff --git a/serve/server.py b/serve/server.py
          # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
 -        words = line.split()
          self.reader = words[2] if len(words) > 2 else None
- 
+
      #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
 @@ -3373,7 +3412,7 @@
                  if said <= self.STRAY_KEEP:
                      print(f"[strata] the image encoder printed on its output, not an answer: {stray[:200]}", flush=True)
- 
+
 -    def _readline(self, timeout: float, what: str) -> str:
 +    def _readline(self, timeout: float, what: str, cancel=None) -> str:
          """One line from the encoder, waiting at most `timeout` s (#1317).  On a timeout the encoder is killed, so the
@@ -403,7 +403,7 @@ diff --git a/serve/server.py b/serve/server.py
          proc = self.proc
 @@ -3386,14 +3425,26 @@
                  got.put("")
- 
+
          threading.Thread(target=read, daemon=True).start()
 -        try:
 -            return got.get(timeout=timeout)
@@ -432,7 +432,7 @@ diff --git a/serve/server.py b/serve/server.py
 +                except OSError:
 +                    pass
 +                raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
- 
+
      def alive(self) -> bool:
          return self.proc is not None and not self.stopped and self.proc.poll() is None
 @@ -3539,10 +3590,11 @@
@@ -443,7 +443,7 @@ diff --git a/serve/server.py b/serve/server.py
 +            opts = {"cancel": cancel} if getattr(self, "inkling_embeddings", False) else {}
 +            out.append(self.encode(src, keep=[p for p, _ in out], **opts))
          return out
- 
+
 -    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
 +    def encode(self, source: str | bytes, keep=(), cancel=None) -> tuple[Path, int]:
          """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
@@ -497,8 +497,8 @@ diff --git a/serve/server.py b/serve/server.py
                  held = {str(p) for p in keep} | {str(out)}
 @@ -3628,6 +3695,11 @@
          shutil.rmtree(self.dir, ignore_errors=True)
- 
- 
+
+
 +def scream_split_worker(cfg: dict, exe: str | None = None) -> bool:
 +    # The launch alias identifies the Scream split worker and its separate options.
 +    return cfg.get("scream_backend") == "strata-split" and Path(exe or cfg.get("exe") or "").name == "strata-split-2"
@@ -560,7 +560,7 @@ diff --git a/serve/server.py b/serve/server.py
      # "drafting": auto | mtp | dflash2 | off (strata_control/drafting.py; the Models screen and `strata launch --drafting` write it): which drafter
      # guesses ahead. ONE drafter per run: DFlash2 alone (no --mtp, --draft-fallback none) or the MTP alone (no DFlash2 option). Auto is DFlash2 where the engine
      # has it, on one card and on a layer split over several cards. A choice that cannot be applied (no drafter file yet, several requests at once) starts the other one if it is on this computer,
-@@ -3831,9 +3914,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) ->
+@@ -3831,9 +3914,10 @@
          args = [arg for arg in args if arg != "--prompt-cache-spread"]
          if announce:
              print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
@@ -574,7 +574,7 @@ diff --git a/serve/server.py b/serve/server.py
 
 
  CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
-@@ -4108,6 +4191,10 @@
+@@ -4108,6 +4192,10 @@
      """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
      compiled it) first on the library search path."""
      env = arena_env(quiet_crash_env(dict(os.environ)))   # no debugger on a user's machine (ggml's abort path forks gdb); glibc arenas capped (strata_control/childenv.py)
@@ -585,7 +585,7 @@ diff --git a/serve/server.py b/serve/server.py
      if gpu_all_off(cfg):                             # every card Off: the engine sees none (a CPU engine runs; the others say so at start)
          env["CUDA_VISIBLE_DEVICES"] = ""
          env["HIP_VISIBLE_DEVICES"] = ""
-@@ -4124,8 +4211,9 @@
+@@ -4124,8 +4212,9 @@
      elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
          env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
          env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
@@ -597,7 +597,7 @@ diff --git a/serve/server.py b/serve/server.py
      # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
      # the user already set OMP_NUM_THREADS explicitly.
      pw = _configured_pool_workers(cfg)
-@@ -4304,7 +4392,9 @@
+@@ -4304,7 +4393,9 @@
          self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
          self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
          self.model_arch = None                        # the config's family ("qwen4exp", "qwen35moe"): None = no model-card defaults
@@ -608,7 +608,7 @@ diff --git a/serve/server.py b/serve/server.py
          self.shared_path = None                       # where they are kept between starts (next to the config)
          self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
          self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
-@@ -4409,7 +4499,8 @@
+@@ -4409,7 +4500,8 @@
              self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
          elif self.inkling:
              self.stop_ids |= inkling_kind.end_ids(tokenizer)
@@ -618,7 +618,7 @@ diff --git a/serve/server.py b/serve/server.py
          self.family = None                            # the model family: set_family() below (None: the Qwen form)
          self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
          # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
-@@ -4798,7 +4889,29 @@
+@@ -4798,7 +4890,29 @@
          """The VRAM the engine keeps free for other programs outside an elastic encoder's turn: the last POST /v1/vram
          reserve, or 0 when none was asked (the cache grows back to its full size; None would leave the reserve the engine
          started with, a segment or more below the size it had)."""
@@ -646,10 +646,10 @@ diff --git a/serve/server.py b/serve/server.py
 +        for device, value in self._device_reserves().items():
 +            self.engine.vram(value + extra, device=device)
 +        return out
- 
+
      def _engine_has_vram_command(self) -> bool:
          """Does the running engine know the VRAM command?  The Strata engine says so in its INFO line (vram_elastic=0 or 1, every engine
-@@ -4827,7 +4940,7 @@
+@@ -4827,7 +4941,7 @@
              self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
          if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
              try:
@@ -658,7 +658,7 @@ diff --git a/serve/server.py b/serve/server.py
                  self.vision_held = True
                  print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                        f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
-@@ -4852,7 +4965,7 @@
+@@ -4852,7 +4966,7 @@
          if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
              # the CPU reader needs no VRAM: the cache takes back what it made room for
              try:
@@ -667,7 +667,7 @@ diff --git a/serve/server.py b/serve/server.py
              except ValueError as e:
                  print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
              self.vision_held = False
-@@ -4883,7 +4996,7 @@
+@@ -4883,7 +4997,7 @@
              v.unload()
              back = ""
              if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
@@ -676,7 +676,7 @@ diff --git a/serve/server.py b/serve/server.py
                  back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                          f"{out.get('expert_cache_full_mib')} MiB)")
              # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
-@@ -5105,11 +5218,27 @@
+@@ -5105,11 +5219,27 @@
          print("[strata] the engine is running again", flush=True)
          if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
              images_api.restore_session(self)
@@ -706,10 +706,10 @@ diff --git a/serve/server.py b/serve/server.py
 +                else:
 +                    if self.runtime_settings:
 +                        self.runtime_settings.mark_reserve_applied(value, device)
- 
+
      vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
- 
-@@ -5132,12 +5253,12 @@
+
+@@ -5132,12 +5262,12 @@
              self.engine._ctl_held = True                 # engine.vram() below must not wait for the lines this call holds
          try:
              if not self.loaded():
@@ -724,7 +724,7 @@ diff --git a/serve/server.py b/serve/server.py
              print(f"[strata] VRAM: {out.get('vram_free_mib')} MiB free, expert cache {out.get('expert_cache_mib')} of "
                    f"{out.get('expert_cache_full_mib')} MiB ({out.get('expert_slots')} experts)", flush=True)
              return {"status": "ok", **out}
-@@ -5225,8 +5346,10 @@
+@@ -5225,8 +5355,10 @@
          if not self.fifo.acquire(blocking=False):
              return "busy"
          try:
@@ -736,7 +736,7 @@ diff --git a/serve/server.py b/serve/server.py
                  return "not loaded"
              with self.status_lock:
                  if self.status.get("busy") or self.status.get("queued"):
-@@ -5234,7 +5357,7 @@
+@@ -5234,7 +5366,7 @@
              if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                  return "busy"
              self.engine.unload()
@@ -745,10 +745,10 @@ diff --git a/serve/server.py b/serve/server.py
                  self.vision.unload()
              self.vision_held = False
              print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
-@@ -5257,9 +5380,20 @@
+@@ -5257,9 +5389,20 @@
                      print(f"[strata] idle unload: {e}", flush=True)
          threading.Thread(target=loop, daemon=True).start()
- 
+
 +    @property
 +    def shared(self):
 +        return self.runtime_settings.shared() if self.runtime_settings else self._shared
@@ -767,7 +767,7 @@ diff --git a/serve/server.py b/serve/server.py
          if self.shared_path:
              try:
                  if self.shared:
-@@ -5680,7 +5814,10 @@
+@@ -5680,7 +5823,10 @@
          had_images = bool(images)
          self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
          self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
@@ -779,7 +779,7 @@ diff --git a/serve/server.py b/serve/server.py
              kind_mod = inkling_kind if self.inkling else hy4_kind
              if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                  raise ValueError(kind_mod.NO_IMAGES_REPLY)
-@@ -5726,8 +5863,9 @@
+@@ -5726,8 +5872,9 @@
                      if src.startswith(("http://", "https://")) else src
              images = [fetch(src) for src in images]
          if images:
@@ -791,7 +791,7 @@ diff --git a/serve/server.py b/serve/server.py
              # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
              # run on the GPU at the same time - an encode during a running request left that request stuck at
              # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-@@ -5745,10 +5883,10 @@
+@@ -5745,10 +5892,10 @@
                  # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                  # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                  # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -804,7 +804,7 @@ diff --git a/serve/server.py b/serve/server.py
                          # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                          if k == len(encoded):
                              raise ValueError("the prompt and its images do not match")
-@@ -5812,7 +5950,8 @@
+@@ -5812,7 +5959,8 @@
                  # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                  # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                  # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
@@ -814,7 +814,7 @@ diff --git a/serve/server.py b/serve/server.py
                  write_temporary(combined, [p for p, _ in encoded])
          auto_prefix = False
          inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
-@@ -6056,9 +6195,12 @@
+@@ -6056,9 +6204,12 @@
                      print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                            f"the answer (budget {budget})", flush=True)
                  budget = max(1, max_new - reserve)
@@ -830,7 +830,7 @@ diff --git a/serve/server.py b/serve/server.py
          inkling_special_ids = None
          if self.inkling and hasattr(parser, "feed_token"):
              types = getattr(self.tok, "token_types", None)
-@@ -6069,6 +6211,7 @@
+@@ -6069,6 +6220,7 @@
                      if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                  }
          detok, n, finish = Detokenizer(self.tok), 0, "length"
@@ -838,7 +838,7 @@ diff --git a/serve/server.py b/serve/server.py
          run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
          thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
          stop_list = stop_strings(sampling)
-@@ -6404,6 +6547,12 @@
+@@ -6404,6 +6556,12 @@
                                    "reads its prompt from the start", flush=True)
                              finish = "length"
                              break
@@ -851,7 +851,7 @@ diff --git a/serve/server.py b/serve/server.py
                          if recover_prompt is not None and not cancel.is_set() and n < max_new:
                              recovery_count += 1
                              # Only the two settings that keep the same words coming are raised (temperature to at
-@@ -6509,10 +6658,7 @@
+@@ -6509,10 +6667,7 @@
                                            flush=True)
                                      max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                      prompt = prompt + seg + extra
@@ -863,7 +863,7 @@ diff --git a/serve/server.py b/serve/server.py
                                      detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                      if forced_text:     # a forced call (tool_choice): its opening again, read as
                                          for ev in cut(parser.feed(forced_text)):     # if the model had written it
-@@ -6577,6 +6723,8 @@
+@@ -6577,6 +6732,8 @@
                                f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
                                "strata-<model>.json; 0 turns this off). If a new request with a short prompt does the "
                                "same, restart the server and report it (#606)", flush=True)
@@ -872,7 +872,7 @@ diff --git a/serve/server.py b/serve/server.py
                  except GpuBusy:
                      # #3040 (PR #5044's approach): a batch engine can use up its BGEN retries before it has admitted this
                      # request.  The monitor keeps an error row, but it is not a completed generation: no prompt tokens
-@@ -6699,7 +6847,7 @@
+@@ -6699,7 +6856,7 @@
              if emb:
                  Path(emb).unlink(missing_ok=True)
          if not parser_done:
@@ -881,7 +881,7 @@ diff --git a/serve/server.py b/serve/server.py
                  answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
                  yield "event", ev
          for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
-@@ -7751,14 +7899,31 @@
+@@ -7751,14 +7908,31 @@
              if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                  if self._authorized():
                      try:
@@ -915,7 +915,7 @@ diff --git a/serve/server.py b/serve/server.py
                  return
              if path == "/config":                            # #564: the Settings view's keys of the run config
                  if self._authorized():
-@@ -7897,6 +8051,12 @@
+@@ -7897,6 +8071,12 @@
              path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
              if path.startswith("/v1/") and self._foreign_page():
                  return
@@ -928,7 +928,7 @@ diff --git a/serve/server.py b/serve/server.py
              if path == "/settings":
                  self._settings()
                  return
-@@ -8002,6 +8162,10 @@
+@@ -8002,6 +8182,10 @@
                          self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                      return
                  if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
@@ -939,7 +939,7 @@ diff --git a/serve/server.py b/serve/server.py
                      check_model = getattr(svc, "check_model", None)
                      if callable(check_model):
                          model_err = check_model(req)
-@@ -8215,11 +8379,19 @@
+@@ -8215,11 +8399,19 @@
                  self._json(404, {"error": {"message": "this server was started without a run config"}})
                  return
              try:
@@ -958,10 +958,10 @@ diff --git a/serve/server.py b/serve/server.py
 +                view["keys"] = [item for item in view["keys"] if item["key"] in svc.runtime_settings.startup_fields]
 +                view["note"] = "Edits are queued for the next configured launch. Environment and CLI precedence still apply."
 +            return view
- 
+
          def _config_post(self):
              """#564: change a few documented keys of the run config - JSON from Strata's own page only, as
-@@ -8232,21 +8404,27 @@
+@@ -8232,21 +8424,27 @@
                  return
              try:
                  req = json.loads(body or b"{}")
@@ -996,23 +996,23 @@ diff --git a/serve/server.py b/serve/server.py
          def _foreign_origin(self) -> bool:
              """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
              or an origin the config trusts (trusted_origins: the web app behind a reverse proxy or tunnel); no Origin
-@@ -8283,6 +8461,12 @@
-                 shared = svc.set_shared(req["defaults"])
+@@ -8284,6 +8482,12 @@
              except ValueError as e:
                  self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
-+                return
+                 return
 +            except OSError as e:
 +                self._json(500, {"error": {"type": "server_error", "message": f"settings could not be saved: {e}"}})
 +                return
 +            if svc.runtime_settings:
 +                self._json(200, {"shared": bool(shared), "defaults": shared, "pending": True})
-                 return
++                return
              print("[strata] other apps now use the Chat settings: " + ", ".join(f"{k}={v}" for k, v in shared.items())
                    if shared else "[strata] other apps use their own settings again", flush=True)
-@@ -8955,32 +9139,81 @@
+             self._json(200, {"shared": bool(shared), "defaults": shared})
+@@ -8955,32 +9159,81 @@
      return httpd
- 
- 
+
+
 +def startup_tuning(cfg):
 +    """Apply backend preset defaults while building the configured startup snapshot."""
 +    plan = cfg.get("scream_runtime_settings")
@@ -1109,7 +1109,7 @@ diff --git a/serve/server.py b/serve/server.py
      cfg2.update(fb)
      cfg2 = with_component_engine(cfg2)
      if engine_component.is_reference(cfg2["exe"]):
-@@ -8990,8 +9223,15 @@
+@@ -8990,9 +9243,16 @@
      env2 = child_env(cfg2, offline=offline)
      configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
      effort2 = effort_end_args(cfg2, exe2, tok)
@@ -1126,8 +1126,9 @@ diff --git a/serve/server.py b/serve/server.py
 +    if cfg2.get("scream_backend"):
 +        engine.scream_recipe_worker = (cfg2, engine.spawn[1])
      return engine
- 
-@@ -9454,8 +9694,9 @@
+
+
+@@ -9454,8 +9714,9 @@
      if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
          print(retired.server_line(_ds), flush=True)
          return 2
@@ -1139,7 +1140,7 @@ diff --git a/serve/server.py b/serve/server.py
      attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
      launch_attestation = None
      if a.owner_fd is not None:
-@@ -9569,7 +9810,9 @@
+@@ -9569,7 +9830,9 @@
      if a.engine == "strata":
          if not cfg:
              ap.error("--engine strata needs --config")
@@ -1150,7 +1151,7 @@ diff --git a/serve/server.py b/serve/server.py
          vision = None
          # The engine's own environment. It carries the offline policy too: an engine that fetched a
          # missing shard or a plugin would break the promise the flag makes.
-@@ -9584,8 +9827,9 @@
+@@ -9584,8 +9847,9 @@
              print(line, flush=True)
          if cfg.get("vision"):
              elastic = cfg["vision"].get("elastic") is True
@@ -1161,7 +1162,7 @@ diff --git a/serve/server.py b/serve/server.py
                    "vision encoder unloaded; it starts with the model ...", flush=True)
              # relative paths are the config's cwd's, as for the engine below
              vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
-@@ -9603,7 +9847,7 @@
+@@ -9603,7 +9867,7 @@
                        'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                        "encoder's GPU, or the first picture may not get it", flush=True)
              vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
@@ -1170,7 +1171,7 @@ diff --git a/serve/server.py b/serve/server.py
          print("model unloaded; the first request loads it ..." if lazy else
                "loading the model (the first start takes a minute or two) ...", flush=True)
          warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080
-@@ -9897,7 +10141,14 @@
+@@ -9897,7 +10161,14 @@
      svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
      if a.config:
          svc.config_path = a.config                      # #564: the web page's Settings view
@@ -1191,8 +1192,8 @@ index 02a01c4..52c1a76 100644
 --- a/serve/test_inkling_dialect.py
 +++ b/serve/test_inkling_dialect.py
 @@ -14,6 +14,50 @@
- 
- 
+
+
  class TestInklingDialect(unittest.TestCase):
 +    @staticmethod
 +    def native_tool_parser(incremental=True):
@@ -1244,7 +1245,7 @@ index 02a01c4..52c1a76 100644
 @@ -450,6 +494,13 @@
          self.assertEqual(len(calls), 1)
          self.assertEqual(calls[0].arguments["content"], "MSG = '<|message_model|>'")
- 
+
 +    def test_native_loop_stop_does_not_recover_an_unclosed_buffered_tool(self):
 +        parser = frontend.InklingOutputParser(tools=[{"name": "edit", "parameters": {"type": "object"}}])
 +        raw = ('<|message_model|>edit<|content_invoke_tool_json|>'
