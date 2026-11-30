@@ -107,8 +107,8 @@ class Streaming(unittest.TestCase):
         engine_record(conn, tokens=[], cached=0)
         conn.shutdown(socket.SHUT_WR)
 
-    def tool(self, conn, value, end=True, **outer):
-        raw = json.dumps(dict(name="edit", args=value, **outer), ensure_ascii=False).encode()
+    def tool(self, conn, value, end=True, *, name="edit", **outer):
+        raw = json.dumps(dict(name=name, args=value, **outer), ensure_ascii=False).encode()
         engine_record(conn, t=[self.ink.T_MODEL, self.ink.T_TOOL, *raw])
         if end:
             engine_record(conn, t=[self.ink.T_END])
@@ -397,19 +397,31 @@ class Streaming(unittest.TestCase):
                     self._assert_schema_tool_retry(streaming, response_format, render)
 
     def _assert_schema_tool_retry(self, streaming, response_format, render):
-        client = self.request(stream=streaming, tool_choice="none",
+        messages = [{"role": "user", "content": "Read both files and give a JSON answer."}]
+        for index in (1, 2):
+            call_id = f"call_{index}"
+            messages.extend((
+                {"role": "assistant", "tool_calls": [{"id": call_id, "type": "function",
+                  "function": {"name": "read_file", "arguments": json.dumps({"path": f"file{index}.txt"})}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": str(index)},
+            ))
+        client = self.request(stream=streaming, tool_choice="none", messages=messages,
+                              tools=[{"type": "function", "function": {"name": "read_file"}}],
                               response_format=response_format, max_tokens=160)
         if streaming:
             response = self.resources.enter_context(client.getresponse())
         conn, _ = self.engine()
-        self.tool(conn, {"patch": "first"})
+        self.tool(conn, {"path": "file1.txt"}, name="read_file")
         self.finish(conn)
         conn, _ = self.engine()
-        retry_message = render.call_args.args[0][-1]
+        retry_messages = render.call_args.args[0]
+        self.assertEqual([message["role"] for message in retry_messages[:5]],
+                         ["user", "assistant", "tool", "assistant", "tool"])
+        retry_message = retry_messages[-1]
         self.assertEqual(retry_message["role"], "system")
         self.assertIn("Tools are unavailable", retry_message["content"])
         self.assertIn("only the JSON", retry_message["content"])
-        self.tool(conn, {"patch": "retry"})
+        self.tool(conn, {"path": "file2.txt"}, name="read_file")
         engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":42}'])
         self.finish(conn)
         if streaming:
