@@ -251,8 +251,13 @@ def batch(worker):
             if (slot not in admissions or slot in completions or int(fields[2]) != len(tokens[slot])
                     or not finished_within_budget(len(tokens[slot]), fields[3], budget)):
                 raise RuntimeError(f"unexpected batch completion {fields}")
-            extras = dict(field.split("=", 1) for field in fields[5:])
-            offered, accepted = map(int, extras.get("drafts", "0:0").split(":"))
+            trailer = fields[5:]
+            if len(trailer) == 3 and all(field.isdecimal() for field in trailer):
+                # The 32 GB worker reports accepted, offered, and rounds positionally.
+                accepted, offered, _ = map(int, trailer)
+            else:
+                extras = dict(field.split("=", 1) for field in trailer)
+                offered, accepted = map(int, extras.get("drafts", "0:0").split(":"))
             if not 0 <= accepted <= offered:
                 raise RuntimeError(f"invalid draft counts in batch completion {fields}")
             finish(slot, fields[3], fields, accepted, offered)

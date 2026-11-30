@@ -155,6 +155,13 @@ class FlashPrefillHarnessTest(unittest.TestCase):
         self.assertEqual(comparison["timings"]["first_token_ms"]["status"], "unavailable")
         self.assertEqual(comparison["correctness"], "exact")
 
+    def test_split_worker_positional_batch_draft_counts(self):
+        split_worker = WORKER.replace(' read=0.6 drafts=4:2', ' 2 4 1')
+        with tempfile.TemporaryDirectory() as folder:
+            run = capture([sys.executable, "-c", split_worker], {}, Path(folder) / "split", 5)
+        slot = run["batch"]["slots"][1]
+        self.assertEqual((slot["drafts_offered"], slot["drafts_accepted"]), (4, 2))
+
     def test_batch_can_stop_after_decoding_in_both_slots(self):
         stops = WORKER.replace(
             'print(f"BT {slot} 5\\nBT {slot} 6\\nBDONE {slot} 3 length 1.0{extra}", flush=True)',
