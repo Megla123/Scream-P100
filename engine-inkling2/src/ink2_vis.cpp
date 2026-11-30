@@ -213,7 +213,7 @@ int main(int argc, char ** argv) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::printf("ok %zu %d %.0f\n", n_tokens, n_embd, ms);
             std::fflush(stdout);
-            return 1;
+            continue;
         }
         mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx.get(), img.c_str(), false, mtmd_helper_init_opt_default());
         mtmd_helper::video_ptr video(bw.video_ctx);
