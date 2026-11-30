@@ -1770,11 +1770,15 @@ struct Engine {
             f = K.F2;
         }
         rms(K, f, L.ffn_norm, K.FN, T, eps);
+        const bool cache_in_router = NC == 1 && T == 1 && fz && !(f2 & 8) && L.ec.nfill;
         const bool f2r = (f2 & 8) && fz;   // p22: the router's rows and the routing in one launch
         if (f2r) k_route2<<<NE, 256, 0, K.st>>>(L.gate_inp, K.FN, K.lg, T, L.probs_b, wscale, K.topi, K.topw, K.jobs);
         else if (stare) gemv32(K, L.gate_inp, NE, N, K.FN, N, K.lg, NE, T);
         else k_gemv32_rows<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);
         if (f2r) {
+        } else if (cache_in_router) {
+            k_route_jobs_cached<<<1, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw, K.jobs,
+                                                   L.ec, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
         } else if (fz) {
             k_route_jobs<<<T, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw, K.jobs);
         } else {
@@ -1783,7 +1787,8 @@ struct Engine {
         }
         const int nj = T * TOPK;
         if (L.ec.nfill) {   // p32: picked RAM experts into the layer's cache (the tables then point there; p34: or the scratch)
-            k_cache_assign<<<1, 32, 0, K.st>>>(L.ec, K.topi, nj, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
+            if (!cache_in_router)
+                k_cache_assign<<<1, 32, 0, K.st>>>(L.ec, K.topi, nj, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
             k_cache_fill<<<dim3(32, nj), 256, 0, K.st>>>(L.ec);
         }
         if (std::FILE* trace = routing_trace.get()) {   // p31: the writing path's routing, a line a slot: slot T e e e ...

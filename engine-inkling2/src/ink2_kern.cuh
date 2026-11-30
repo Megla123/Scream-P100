@@ -1259,8 +1259,8 @@ struct ECache {
     uint8_t* const* sp = nullptr;         // p63: [S] the slots' addresses (the cache's block, then pieces of the reading path's buffers)
     int S0 = 0;                           // p63: slots from S0 on lie in the reading path's buffers (emptied before a prompt is read)
 };
-__global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned* stamp, const uint8_t** gt, const uint8_t** dt) {
-    if (threadIdx.x || blockIdx.x) return;
+__device__ __forceinline__ void cache_assign_rows(ECache c, const int* topi, int nj, const unsigned* stamp,
+                                                    const uint8_t** gt, const uint8_t** dt) {
     const unsigned st = *stamp;
     int nf = 0;
     if (c.nscr) {   // p34: the last forward's scratch picks get their RAM bases back
@@ -1325,6 +1325,11 @@ __global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned
     }
     *c.nfill = nf;
     if (c.nscr) *c.nscr = ns;
+}
+__global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned* stamp,
+                               const uint8_t** gt, const uint8_t** dt) {
+    if (threadIdx.x || blockIdx.x) return;
+    cache_assign_rows(c, topi, nj, stamp, gt, dt);
 }
 __global__ void __launch_bounds__(256) k_cache_fill(ECache c) {   // block (x, j): a share of fill j's bytes, 16 at a time
     const int j = blockIdx.y;
@@ -1612,7 +1617,10 @@ __global__ void __launch_bounds__(256) k_ctrl_down1(const float* __restrict__ W,
 }
 
 // the router's top-k with the experts' jobs written too (T rows)
-__global__ void k_route_jobs(const float* logits, const float* bias, float wscale, int* topi, float* topw, EJob* jobs) {
+template <bool AssignCache>
+__device__ __forceinline__ void route_jobs(const float* logits, const float* bias, float wscale, int* topi,
+                                           float* topw, EJob* jobs, ECache cache,
+                                           const unsigned* stamp, const uint8_t** gu, const uint8_t** dn) {
     __shared__ float sv[NE];
     __shared__ int si[NE];
     __shared__ float pr[NE];
@@ -1631,7 +1639,21 @@ __global__ void k_route_jobs(const float* logits, const float* bias, float wscal
             topw[t * TOPK + k] = (pr[si[k]] / s) * wscale;
             jobs[t * TOPK + k] = EJob{t, k, si[k]};
         }
+        if constexpr (AssignCache)
+            cache_assign_rows(cache, topi, TOPK, stamp, gu, dn);
     }
+}
+
+__global__ void k_route_jobs(const float* logits, const float* bias, float wscale, int* topi, float* topw, EJob* jobs) {
+    route_jobs<false>(logits, bias, wscale, topi, topw, jobs, {}, nullptr, nullptr, nullptr);
+}
+
+// The one-row router has one block. Its lead thread owns both the ranked
+// expert list and the cache assignment, so the fill still uses a separate launch.
+__global__ void k_route_jobs_cached(const float* logits, const float* bias, float wscale, int* topi,
+                                    float* topw, EJob* jobs, ECache cache, const unsigned* stamp,
+                                    const uint8_t** gu, const uint8_t** dn) {
+    route_jobs<true>(logits, bias, wscale, topi, topw, jobs, cache, stamp, gu, dn);
 }
 
 // p4f: the writing path's attention (T = 1) by KV head: a block = one of the card's KV heads and KC2 keys, for its 3 query heads at once
