@@ -15,7 +15,49 @@ std::vector<float> input(size_t count, unsigned seed) {
     return values;
 }
 
-#if FLASH_COMMIT
+#if MEGLA_ROLLBACK
+void run_megla_rollback(CudaTimings& timer, int slots, int kept, int repeats, int launches) {
+    using namespace baseline;
+    const auto saved = input(slots * SLOTST, 17);
+    const auto accepted = input(slots * HISTS, 27);
+    auto expected = saved;
+    for (int slot = 0; slot < slots; ++slot) {
+        int state_offset = slot * SLOTST;
+        int history_offset = slot * HISTS;
+        for (int channels : {KVC, KVC, N, N}) {
+            for (int tap = 0; tap < 3; ++tap) {
+                const int row = kept + tap;
+                for (int channel = 0; channel < channels; ++channel) {
+                    expected[state_offset + tap * channels + channel] = row < 3
+                        ? saved[state_offset + row * channels + channel]
+                        : accepted[history_offset + (row - 3) * channels + channel];
+                }
+            }
+            state_offset += 3 * channels;
+            history_offset += MAXT * channels;
+        }
+    }
+
+    DeviceBuffer<float> original_state(saved), unified_state(saved);
+    DeviceBuffer<float> saved_state(saved), history(accepted), expected_state(expected);
+    const int blocks = (slots * SLOTST + 255) / 256;
+    const auto original = [&](cudaStream_t stream) {
+        baseline::k_conv_roll<<<blocks, 256, 0, stream>>>(
+            original_state.data(), saved_state.data(), history.data(), kept);
+    };
+    const auto unified = [&](cudaStream_t stream) {
+        candidate::k_conv_roll<<<blocks, 256, 0, stream>>>(
+            unified_state.data(), saved_state.data(), history.data(), kept);
+    };
+    const auto name = std::to_string(slots) + "-slots/" + std::to_string(kept) + "-kept";
+    original(nullptr);
+    unified(nullptr);
+    cuda_check(cudaDeviceSynchronize());
+    require_equal("original/" + name, expected_state, original_state);
+    require_equal("unified/" + name, expected_state, unified_state);
+    compare_case(timer, name, repeats, launches, original, unified);
+}
+#elif FLASH_COMMIT
 void run_flash_commit(CudaTimings& timer, int layers, int kept, int repeats, int launches) {
     // Qwen Flash-Next has 16 key heads, 48 value heads and three history taps.
     constexpr int state_width = 128, key_heads = 16, value_heads = 48, window = 6;
@@ -142,7 +184,10 @@ int main(int argc, char** argv) {
     cuda_check(cudaGetDeviceProperties(&gpu, 0));
     if (100 * gpu.major + 10 * gpu.minor != BENCHMARK_ARCH) return 1;
     CudaTimings timer;
-#if FLASH_COMMIT
+#if MEGLA_ROLLBACK
+    for (int slots : {24, 36, 48})
+        for (int kept : {1, 2, 3, 5, 15}) run_megla_rollback(timer, slots, kept, repeats, launches);
+#elif FLASH_COMMIT
     for (int layers : {1, 18, 36})
         for (int kept : {0, 1, 2, 3, 6}) run_flash_commit(timer, layers, kept, repeats, launches);
 #else
