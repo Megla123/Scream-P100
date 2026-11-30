@@ -1090,6 +1090,12 @@
       "values": "Finite positive seconds. Defaults to 7200. Applies to streaming, buffered responses, and schema retries as one execution budget. Queue time has a separate limit.",
       "related": []
     },
+    "env.fnx_batch_stats": {
+      "kind": "setting",
+      "summary": "Log timing breakdowns for Flash-Next split-worker batched decode.",
+      "values": "Use integer text 1 to enable or 0 to disable (default). Read once by the native batch decoder. Writes means for each block of 100 batch decode windows, including verification, drafting, and time between windows. Serial requests do not contribute.",
+      "related": ["engine_options.batch"]
+    },
     "env.fnx_clock_k": {
       "kind": "setting",
       "summary": "Set the Flash-Next GCLOCK expert-cache reference count limit.",

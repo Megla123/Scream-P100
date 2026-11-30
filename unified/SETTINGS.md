@@ -1839,6 +1839,17 @@ Limit the time a Megla HTTP request can use its inference slot.
 - **Valid values** Finite positive seconds. Defaults to 7200. Applies to streaming, buffered responses, and schema retries as one execution budget. Queue time has a separate limit.
 - **Legacy names and notes** INK2_ENGINE_SECONDS
 
+### `env.fnx_batch_stats`
+
+Log timing breakdowns for Flash-Next split-worker batched decode.
+
+- **JSON paths** `settings.env.fnx_batch_stats, profiles.<profile>.settings.env.fnx_batch_stats`
+- **Command line** `--set 'env.fnx_batch_stats=JSON'`
+- **Environment** `SP100_ENV__FNX_BATCH_STATS`
+- **Valid values** Use integer text 1 to enable or 0 to disable (default). Read once by the native batch decoder. Writes means for each block of 100 batch decode windows, including verification, drafting, and time between windows. Serial requests do not contribute.
+- **Legacy names and notes** FNX_BATCH_STATS
+- **Related settings** `engine_options.batch`
+
 ### `env.fnx_clock_k`
 
 Set the Flash-Next GCLOCK expert-cache reference count limit.
