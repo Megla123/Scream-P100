@@ -186,7 +186,7 @@ Ingredients inherit from the default and parent profiles by object key. A child 
 
 ### Intended future use
 
-The built-in Inkling 2 Mini Recipe lists Pillow as an optional prerequisite. Install it with the interpreter selected by `server_python` when the Megla HTTP adapter serves images through a CPU or GPU projector. Text-only serving does not need it.
+The built-in Inkling 2 Mini Recipe lists Pillow as an optional prerequisite. Install it with the interpreter selected by `server_python` for managed Z97 Megla HTTP vision through a CPU or GPU projector. The Strata adapter uses it for image preprocessing such as resizing and format conversion. Text-only serving does not need it.
 
 The local model file already uses the ordinary model loader. The remaining fields are descriptive metadata. Launch and profile exchange leave downloads, requirement checks, installation, builds, and service startup to the operator. A future explicit setup operation can use a model's hosted reference and revision to fetch a selected artifact into a local cache, then use the same model resolver to launch it. The prerequisite and service sections can also support checking local dependencies, presenting setup steps, and discovering recommended services before deployment.
 

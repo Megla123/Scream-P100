@@ -1583,7 +1583,7 @@ Limit the tool-call cycle length checked by Megla.
 - **JSON paths** `settings.env.ink2_loop_cycle_max, profiles.<profile>.settings.env.ink2_loop_cycle_max`
 - **Command line** `--set 'env.ink2_loop_cycle_max=JSON'`
 - **Environment** `SP100_ENV__INK2_LOOP_CYCLE_MAX`
-- **Valid values** Integer. Default 5. Values below 2 disable detection of multi-step cycles.
+- **Valid values** Integer. Default 5. Detection uses a minimum of three steps when cycle detection is enabled. Prompt collapse uses a minimum of one step.
 - **Legacy names and notes** INK2_LOOP_CYCLE_MAX
 - **Related settings** `env.ink2_loop_call`
 

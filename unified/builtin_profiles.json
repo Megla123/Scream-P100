@@ -32,7 +32,7 @@
     "ingredients": {
       "prerequisites": {
         "pillow": {
-          "description": "Required in the selected server_python environment when the Megla HTTP adapter serves images with a vision projector on CPU or GPU. Optional for text-only serving.",
+          "description": "Use the selected server_python environment. Required for managed Z97 Megla HTTP vision on CPU or GPU. Strata uses it for image preprocessing such as resizing and format conversion. Optional for text-only serving.",
           "required": false,
           "source": {
             "url": "https://pypi.org/project/Pillow/"

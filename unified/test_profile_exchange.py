@@ -47,6 +47,8 @@ class ProfileExchangeTest(unittest.TestCase):
         exported = self.root / "site.json"
         self.invoke("--cookbook", source, "--export-recipe", exported, SP100_CONTEXT="8192")
         data = json.loads(exported.read_text())
+        pillow = data.pop("ingredients")["prerequisites"]["pillow"]
+        self.assertIs(pillow["required"], False)
         self.assertEqual(data, {"version": 1, "profile": "site", "settings": {
             "backend": "strata-inkling", "host": "0.0.0.0", "port": 8081, "context": 65536, "vision_residency": "auto",
             "strata_settings": {"vision": {"model": "vocab.gguf", "mmproj": "new.gguf"}}, "env": {"FEATURE": None},
@@ -318,8 +320,12 @@ with TestServer(("127.0.0.1", 0), handler) as service:
         cookbook = self.put("cookbook.json", {"profiles": {"default": {"settings": {"port": 9000}}}})
         output = self.invoke("--cookbook", cookbook, "--recipe", "inkling-2-mini-strata",
                              "--ignore-default-recipe", "--export-profile", "-")
-        self.assertEqual(json.loads(output.stdout), {"version": 1, "profile": "inkling-2-mini-strata",
-                                                   "settings": {"backend": "strata-inkling"}})
+        exported = json.loads(output.stdout)
+        pillow = exported.pop("ingredients")["prerequisites"]["pillow"]
+        self.assertIs(pillow["required"], False)
+        self.assertIn("server_python", pillow["description"])
+        self.assertEqual(exported, {"version": 1, "profile": "inkling-2-mini-strata",
+                                    "settings": {"backend": "strata-inkling"}})
 
     def test_one_card_export_uses_portable_settings(self):
         cookbook = self.put("one-card.json", {"settings": {"env": {"ink2_1c_cache_mb": 768}}})

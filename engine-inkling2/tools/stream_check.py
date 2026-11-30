@@ -69,6 +69,17 @@ def tool_deltas(events):
             for call in event["choices"][0]["delta"].get("tool_calls", [])]
 
 
+def repeated_tool_history(count):
+    return [
+        message
+        for i in range(count)
+        for message in (
+            {"role": "assistant", "tool_calls": [{"function": {"name": "edit", "arguments": '{"patch":"same"}'}}]},
+            {"role": "tool", "tool_call_id": f"call_{i}", "content": "same result"},
+        )
+    ]
+
+
 class Streaming(unittest.TestCase):
     def setUp(self):
         self.resources = ExitStack()
@@ -146,6 +157,19 @@ class Streaming(unittest.TestCase):
         self.assertNotEqual(first_call[0]["id"], deltas[-1]["id"])
         self.assertEqual(tail[-2]["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual(tail[-1], b"[DONE]")
+
+    def test_streamed_tool_envelope_can_close_at_eos(self):
+        response = self.resources.enter_context(self.request().getresponse())
+        conn, _ = self.engine()
+        value = {"patch": "payload " * 80}
+        self.tool(conn, value, end=False)
+        self.finish(conn)
+        events = frames(response)
+        fragments = tool_deltas(events)
+        self.assertGreater(len(fragments), 1)
+        self.assertEqual(json.loads("".join(f["function"]["arguments"] for f in fragments)), value)
+        self.assertEqual(events[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(events[-1], b"[DONE]")
 
     def test_unfinished_call_is_an_error(self):
         response = self.resources.enter_context(self.request(max_tokens=400).getresponse())
@@ -264,6 +288,32 @@ class Streaming(unittest.TestCase):
         self.assertEqual(content, "ok")
         self.assertEqual(events[-2]["timings"]["loop_bans"], 1)
         self.assertEqual(events[-2]["timings"]["loop_dropped"], 0)
+        self.assertEqual(events[-1], b"[DONE]")
+
+    def test_implicit_loop_call_is_banned(self):
+        history = repeated_tool_history(self.ink.LOOP_TURNS)
+        self.ink.tokenize = lambda _: [1, 2]
+        response = self.resources.enter_context(self.request(messages=history).getresponse())
+        conn, _ = self.engine()
+        self.tool(conn, {"patch": "same"}, end=False)
+        self.finish(conn)
+        again, request = self.engine()
+        self.assertEqual(request["ban"], [self.ink.T_TOOL])
+        engine_record(again, t=[self.ink.T_TEXT, *b"ok", self.ink.T_END])
+        self.finish(again)
+        self.assertEqual(tool_deltas(frames(response)), [])
+
+    def test_last_resort_cannot_emit_xml_tool_calls(self):
+        history = repeated_tool_history(self.ink.LOOP_LAST)
+        self.ink.tokenize = lambda _: [1, 2]
+        self.ink.name_first = lambda _: {ord("e")}
+        response = self.resources.enter_context(self.request(messages=history).getresponse())
+        conn, _ = self.engine()
+        xml = b'<invoke name="edit"><parameter name="patch">different</parameter></invoke>'
+        engine_record(conn, t=[self.ink.T_TEXT, *xml, self.ink.T_END])
+        self.finish(conn)
+        events = frames(response)
+        self.assertEqual(tool_deltas(events), [])
         self.assertEqual(events[-1], b"[DONE]")
 
     def test_shared_sampler_uses_loop_recovery_parameters(self):

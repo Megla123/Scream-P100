@@ -877,7 +877,7 @@ class Parts:
             raise ValueError("streamed tool call ended before its envelope was validated")
 
     def _switch(self, out, mode):
-        if self.mode == "tool" and self.tool and LENIENT and not (self.arguments and self.arguments.started):
+        if self.mode == "tool" and self.tool and LENIENT:
             self._tool_done(out, keep_text=False)   # a call left open by the next block: a call when its JSON is whole
         self.require_closed_tool()
         self.arguments = None
@@ -886,11 +886,17 @@ class Parts:
             out.append((self.mode, tail))
         self.mode = mode
 
-    def finish(self):
-        """The reply ended (EOS, a stop, the length): a call whose JSON is whole but has no <|end_message|> is a call"""
+    def finish(self, token_limit=False):
+        """Recognize a complete tool envelope at an implicit reply boundary."""
         out = []
-        if self.mode == "tool" and self.tool and LENIENT and not (self.arguments and self.arguments.started):
-            self._tool_done(out, keep_text=False)
+        if self.mode == "tool" and self.tool and LENIENT:
+            try:
+                self._tool_done(out, keep_text=False)
+            except ValueError as error:
+                if token_limit:
+                    raise ToolOutputLimit("output token limit reached before the streamed tool call closed") from error
+                raise
+        self.require_closed_tool(token_limit=token_limit)
         return out
 
     def _tool_done(self, out, keep_text=True):
@@ -1632,6 +1638,20 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
         if no_think and t == T_THINK:
             return True
         return bool(no_tools) and (t == T_TOOL or (out and out[-1] == T_MODEL and t not in SPECIAL and t != EOS))
+    def loop_rewind(events):
+        if not ban_calls or not (abort_calls or (BAN["ok"] and tot["bans"] < BAN_MAX)):
+            return None
+        hit = next((v for k, v in events if k == "tool" and _canon_val(v) in ban_calls), None)
+        if not hit:
+            return None
+        if abort_calls:
+            tot["aborted"] = hit["name"]
+            return None
+        start = _call_start(out)
+        if start is not None and start + 1 < len(out):
+            return start + 1, {out[start + 1]}, "the call " + hit["name"]
+        return None
+
     req = dict(req)
     while True:
         t_req, t_first, final, keep, rewind = time.time(), None, None, None, None
@@ -1657,14 +1677,11 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                             break
                         out.append(t)
                         evs = parts.feed([t])
-                        if ban_calls and (abort_calls or (BAN["ok"] and tot["bans"] < BAN_MAX)):   # the looping call written in full
-                            hit = next((v for k, v in evs if k == "tool" and _canon_val(v) in ban_calls), None)
-                            if hit and abort_calls:
-                                tot["aborted"] = hit["name"]
+                        if ban_calls and evs:
+                            rewind = loop_rewind(evs)
+                            if tot.get("aborted"):
                                 return shown(False)
-                            k0 = _call_start(out) if hit else None
-                            if hit and k0 is not None and k0 + 1 < len(out):
-                                rewind = (k0 + 1, {out[k0 + 1]}, "the call " + hit["name"])
+                            if rewind is not None:
                                 break
                         said = said or any(k in ("tool", "tool_end") or (k == "c" and v.strip()) for k, v in evs)
                         if on_part:
@@ -1704,6 +1721,12 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
             tot["cached"] = tot["cached"] if tot["cached"] is not None else 0
             tot["read_s"] += (t_first or t_req) - t_req
             tot["write_s"] += time.time() - (t_first or t_req)
+        end_events = []
+        if rewind is None and keep is None:
+            end_events = parts.finish(token_limit=len(out) >= mx and out[-1] != EOS)
+            rewind = loop_rewind(end_events)
+            if tot.get("aborted"):
+                return shown(False)
         if rewind is not None:   # the engine writes on from pos with the banned tokens left out there
             pos, toks, why = rewind
             if pos < len(out):   # a call taken back: the parts and the guard as they were after its <|message_model|>
@@ -1717,12 +1740,10 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                   file=sys.stderr, flush=True)
             continue
         if keep is None:
-            evs = parts.finish()   # a whole call without its <|end_message|>
-            said = said or bool(evs)
+            said = said or bool(end_events)
             if on_part:
-                for kind, val in evs:
+                for kind, val in end_events:
                     on_part(kind, val)
-            parts.require_closed_tool(token_limit=len(out) >= mx and out[-1] != EOS)
             if EMPTY_STEP and tools and not said and out and out[-1] == EOS:   # p77: an agent's step that would stop without a word
                 if tot.get("empty_retry"):
                     return shown(True, EMPTY_STOP)
@@ -2112,7 +2133,8 @@ class H(BaseHTTPRequestHandler):
             extra.append("sampled" + (" without the note first" if LOOP_RESAMPLE == 2 else ""))
         if loop:   # a call taken back or dropped must not have streamed its arguments
             stream_names.difference_update(name for name, _ in loop[1])
-        if no_tools:
+        tools_disabled = bool(lp and lp["last"])
+        if tools_disabled:
             stream_names.clear()
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)
         new_stream = stream is None and body.get("stream")
@@ -2188,7 +2210,7 @@ class H(BaseHTTPRequestHandler):
                 if kind == "tool" and jm:
                     suppressed_json_tool = True
                     return
-                if kind == "tool" and looping(val):
+                if kind == "tool" and (tools_disabled or looping(val)):
                     return
                 if jm and jm["hold"] and kind == "c":   # p78
                     jm["buf"].append(val)
@@ -2243,14 +2265,14 @@ class H(BaseHTTPRequestHandler):
                     if kind == "tool" and jm:
                         suppressed_json_tool = True
                         continue
-                    if kind == "tool" and looping(val):
+                    if kind == "tool" and (tools_disabled or looping(val)):
                         continue
                     if kind == "tool":
                         calls.append({"index": len(calls), "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                                       "function": {"name": val["name"], "arguments": val["arguments"]}})
                     else:
                         (think if kind == "r" else content).append(val)
-            if LENIENT and tools and not jm and not (stream.calls if stream else calls):   # calls written as XML in the answer
+            if LENIENT and tools and not tools_disabled and not jm and not (stream.calls if stream else calls):   # calls written as XML in the answer
                 for name, args in xml_calls("".join(ctext if stream else content), tools):
                     val = {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
                     print(f"ink2_server: a {name} call written as XML in the answer: read as a call", file=sys.stderr, flush=True)
