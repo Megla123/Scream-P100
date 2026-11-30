@@ -1418,6 +1418,14 @@ static bool qsa_score_tiles(const float* q, const __half* pl, const KvPages& g, 
                             cudaStream_t s) {
     static const bool on = env_int("FNX_QSA_TILE", 0) != 0;
     if (!on) return false;
+    // FNX_QSA_STAGE (qsa_stage_patch.py): up to 4 rows with the keys staged in shared memory (k_idx_score_s: the same scores bit for
+    // bit; 29 Nov at 262k T 2-4 0.125-0.147 -> 0.071-0.096 ms a layer), 5 rows and more on k_idx_score_a
+    static const bool stage = env_int("FNX_QSA_STAGE", 0) != 0;
+    if (stage && T <= 4) {
+        if (T <= 2) k_idx_score_s<2><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+        else k_idx_score_s<4><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+        return true;
+    }
     int nb = 1;
     while (nb < T) nb <<= 1;
     while (nb < 256 && nb < T * ((max_pools + 255) / 256)) nb <<= 1;

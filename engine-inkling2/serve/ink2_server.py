@@ -1779,9 +1779,14 @@ class H(BaseHTTPRequestHandler):
                 dropped[0] += 1
                 print(f"ink2_server: a loop across turns: the same {val['name']} call after the note, dropped", file=sys.stderr, flush=True)
                 return True
+            suppressed_json_tool = False
+
             def on_part(kind, val):
-                nonlocal said
-                if kind == "tool" and (jm or looping(val)):
+                nonlocal said, suppressed_json_tool
+                if kind == "tool" and jm:
+                    suppressed_json_tool = True
+                    return
+                if kind == "tool" and looping(val):
                     return
                 if jm and jm["hold"] and kind == "c":   # p78
                     jm["buf"].append(val)
@@ -1815,7 +1820,10 @@ class H(BaseHTTPRequestHandler):
                 think, content, pp = [note] if loop and note else [], [], Parts()
                 pp.mode = "r" if loop and note else "c"
                 for kind, val in pp.feed(out):
-                    if kind == "tool" and (jm or looping(val)):
+                    if kind == "tool" and jm:
+                        suppressed_json_tool = True
+                        continue
+                    if kind == "tool" and looping(val):
                         continue
                     if kind == "tool":
                         calls.append({"index": len(calls), "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
@@ -1836,8 +1844,11 @@ class H(BaseHTTPRequestHandler):
                         val, errs = None, [str(ex)]
                     if not errs or attempt or img_req or remaining <= 0 or len(ids) + n + 256 >= A.ctx:
                         break
+                    retry_note = ("Tools are unavailable for this response. Answer with only the JSON required by the response format."
+                                  if suppressed_json_tool and not text.strip()
+                                  else JSON_RETRY.format(errors="; ".join(errs[:8])))
                     msgs2 = msgs + [{"role": "assistant", "content": text},
-                                    {"role": "system", "content": JSON_RETRY.format(errors="; ".join(errs[:8]))}]
+                                    {"role": "system", "content": retry_note}]
                     ids2, _ = TOKENS.ids(render(msgs2, effort_of(body), None, []))
                     if len(ids2) >= A.ctx - 64:
                         break

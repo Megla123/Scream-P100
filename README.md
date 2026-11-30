@@ -115,6 +115,7 @@ built from this repository's 17 Nov sources (`e56c3f60`, before the 18 Nov switc
 | **Flash-Next IQ3_S** (ISTA-DASLab GSQ-RCO) | 512k | 96 GB | **66.5** | **110.7 / 115.8** | **1,012** |
 | Flash-Next IQ3_S, 64 GB mode ¹ | 256k | 64 GB (55.6 GiB) | 63.8 | 93.6 / 99.2 | 807 |
 | Flash-Next UD-Q4_K_XL (Unsloth) ² | 512k | 96 GB | 52.3 | 60.2 / 63.6 | 963 |
+| Flash-Next UD-Q4_K_XL, **30 Nov** settings ³ | 512k | 96 GB | 55.5 | **67.6 / 71.5** | 958 |
 | Flash-Next UD-Q4_K_XL, **64 GB mode** ⁶ | 512k | 64 GB (55.5 GiB) | 37.6 | 38.9 / 42.8 | 429 |
 | Flash-Next UD-Q4_K_XL, **Coder** experts ⁷ | 512k | 96 GB | 59.3 | 100.6 / 91.8 | 802 |
 | Flash-Next UD-Q4_K_XL, **Coder** experts, **32 GB mode** ⁷ | 512k | 32 GB (22.5 GiB) | 50.1 | 73.6 / 63.4 | 987 |
@@ -128,6 +129,10 @@ the most RAM the engine used in these tests (page-locked and its own memory, not
 profile; its long read is 36,424 tokens on a freshly loaded engine with the lookup table in the page cache, as it
 mostly is in use (a 29,700-token read in our production on the night of 18 Nov: 974 tok/s). `bench.py` on 16 Nov, before the switch:
 50.9, 62.5 / 63.7 and 795, its read the first after a load with the page cache emptied, so it waits for the disk.<br>
+³ With 30 Nov's settings (`FNX_CLOCK_K=3`, every expert on the cards dynamic, `FNX_QSA_STAGE=1`): our own test chain on
+30 Nov at 185 W a card, interleaved with the settings before them (54.7, 61.5 / 64.6, 963), the means of two runs each; the
+same first-token logits (KL 0). Writing after a 510k read 37.9 tok/s against 34.2. See
+[Faster writing for UD-Q4_K_XL](docs/GUIDE.md#faster-writing-for-ud-q4_k_xl-30-nov).<br>
 ⁴ Our own test chain on 18-19 Nov, not `bench.py`, in the same window as the exact UD-Q4_K_XL row ².
 Answers are worded differently from the exact profile, see [Fast UD-Q4_K_XL](docs/GUIDE.md#fast-ud-q4_k_xl).<br>
 ⁵ Our own test chain on 19 Nov in a 28 GiB memory cgroup on our 96 GB server (we have no 32 GB machine), the model files
@@ -347,6 +352,20 @@ settles. What has and has not been tested is in [Known limitations](docs/GUIDE.m
 Our scripts and docs refer to sections as *(README, "Section")*. Those sections are now in [docs/GUIDE.md](docs/GUIDE.md).
 
 ## 📰 News
+
+- **30 Nov 2026:** ⚡ **The exact UD-Q4_K_XL writes up to 11 % faster, the same bits.** The expert cache on the cards now
+  counts how often each expert is used (`FNX_CLOCK_K=3`) and uses every VRAM slot it has (`FNX_EXPERT_DYN_GIB=20.16`).
+  Deep in a chat, a new kernel stages the indexer's keys in shared memory (`FNX_QSA_STAGE=1`).
+  - Against the build before, run in turn on our two P100 at 185 W a card (512k): code edits went from 61.5 to
+    **67.6 tok/s** (+9.9 %) and Markdown edits from 64.6 to **71.5** (+10.6 %). Writing after a 510k read went from 34.2
+    to **37.9** (+10.8 %), after a 134k read from 45.8 to 48.9.
+  - Fresh writing +1.4 % (within the noise); reading the same.
+  - The first-token logits are the same in 23 of 23 requests (KL 0). The cost is 1.2 GiB more page-locked RAM.
+  - Only the two UD-Q4_K_XL templates set the new switches; every other profile and mode keeps its settings. With the
+    switches off, the engine does exactly what it did before.
+  - Also new, off by default: `FNX_NUMA_RING` (no gain on our server). [Details](docs/GUIDE.md#faster-writing-for-ud-q4_k_xl-30-nov).
+
+  [![Exact UD-Q4_K_XL, 30 Nov: code edits 61.5 to 67.6 tok/s, writing 510k deep 34.2 to 37.9, the same first-token logits](docs/flashnext-fn3.jpg)](docs/GUIDE.md#faster-writing-for-ud-q4_k_xl-30-nov)
 
 - **29 Nov 2026:** 🦑 **Both engines are on `main` now.** Inkling 2 Mini's own engine `ink2` (`engine-inkling2/`, the guide in
   [docs/INKLING2.md](docs/INKLING2.md)) moved here from branch `inkling2`, next to the Flash-Next engine (`engine/`). One clone

@@ -211,8 +211,19 @@ def main():
         cfg["env"]["FNX_PF_TAIL_MIB"] = "2700"
         cfg["env"].pop("FNX_EXPERT_DYN_GIB", None)
         cfg["args"][cfg["args"].index("--conversation-cache-mib") + 1] = "1500"
+    if a.model == "q4_k_xl" and (low or a.ram != "96" or a.coder or a.fast or a.cpu_experts or a.pictures_gpu
+                                 or float(a.route_prior) != 0):
+        # 30 Nov 2026 (docs/GUIDE.md, "Faster writing for UD-Q4_K_XL"): FNX_CLOCK_K=3, FNX_QSA_STAGE=1 and every expert on the
+        # cards dynamic (FNX_EXPERT_DYN_GIB=20.16 beside FNX_EXPERT_RAM_GIB=51.571) were measured with the exact 96 GB profile
+        # only (λ 0, all experts, no CPU path, the picture encoder off the cards). Every other mode keeps the settings it was
+        # measured with; with λ above 0 which experts sit on the cards also changes the picks
+        for k in ("FNX_CLOCK_K", "FNX_QSA_STAGE"):
+            cfg["env"].pop(k, None)
+        cfg["env"]["FNX_EXPERT_RAM_GIB"] = "52.071"
+        if "FNX_EXPERT_DYN_GIB" in cfg["env"]:
+            cfg["env"]["FNX_EXPERT_DYN_GIB"] = "18.430"
 
-    native = Path(cfg["args"][cfg["args"].index("--native") + 1])
+    native =Path(cfg["args"][cfg["args"].index("--native") + 1])
     need = [str(native.with_name(f)) for f in files] + [
             cfg["args"][cfg["args"].index("--draft-vocab") + 1],
             cfg["env"]["FNX_EXPERT_PROFILE"], cfg["tokenizer"] + "/vocab.json", cfg["tokenizer"] + "/chat_template.jinja",

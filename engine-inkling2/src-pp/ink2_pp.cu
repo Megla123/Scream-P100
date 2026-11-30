@@ -5,7 +5,7 @@
 // is computed alone (no batching across conversations) with piece sizes that do not depend on the load, so its output is the
 // same whether it runs alone or beside others.
 //   ink2_pp --model M.gguf --serve SOCK [--slots 4] [--ctx 65536]          ink2_v1's socket protocol, a thread a connection
-//   ink2_pp --model M.gguf --tokens zetoni.bin [--gen N] [--logits F]     one prompt (tests)
+//   ink2_pp --model M.gguf --tokens tokens.bin [--gen N] [--logits F]     one prompt (tests)
 #define INK2_NC 1
 #define INK2_PP 1
 #include "ink2_v1.cu"
@@ -592,7 +592,7 @@ static int serve(const std::string& path, int eos) {
         std::perror("bind");
         return 1;
     }
-    std::fprintf(stderr, "ink2_pp: posluša na %s (%zu rez)\n", path.c_str(), g_convs.size());
+    std::fprintf(stderr, "ink2_pp: listening on %s (%zu slots)\n", path.c_str(), g_convs.size());
     while (!g_quit) {
         const int c = accept(g_lsock, nullptr, nullptr);
         if (c < 0) {
@@ -636,7 +636,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
     if (model.empty() || (sock.empty() && tokens.empty())) {
-        std::fprintf(stderr, "usage: ink2_pp --model M.gguf (--serve SOCK | --tokens zetoni.bin [--gen N] [--logits F]) [--slots S] [--ctx C]\n");
+        std::fprintf(stderr, "usage: ink2_pp --model M.gguf (--serve SOCK | --tokens tokens.bin [--gen N] [--logits F]) [--slots S] [--ctx C]\n");
         return 1;
     }
     const double t0 = now_s();
@@ -661,7 +661,7 @@ int main(int argc, char** argv) {
     {
         std::string t;
         for (const auto& g : Engine::pp_segs()) t += " " + std::to_string(g.card) + ":" + std::to_string(g.ps.size());
-        std::fprintf(stderr, "ink2_pp: delitev %s, odseki (kartica:prehodov)%s\n", dl.c_str(), t.c_str());
+        std::fprintf(stderr, "ink2_pp: split %s, segments (card:passes)%s\n", dl.c_str(), t.c_str());
     }
     if (getenv("INK2_PP_GLAVA") && atoi(getenv("INK2_PP_GLAVA")) != 0) {   // pp2: the head by vocabulary halves, the final mix on card 1 (pp3: off by default)
         c0.vlo = 0;
@@ -721,12 +721,12 @@ int main(int argc, char** argv) {
         size_t fr = 0, tot = 0;
         CK(cudaSetDevice(E[c]->cards[0].dev));
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "ink2_pp: kartica %d: VRAM pogona %.2f GiB (pogovor %.0f MiB), prosto %.2f GiB\n", c,
+        std::fprintf(stderr, "ink2_pp: card %d: engine VRAM %.2f GiB (conversation %.0f MiB), free %.2f GiB\n", c,
                      E[c]->cards[0].vram / 1073741824.0, E[c]->conv_bytes / 1048576.0, fr / 1073741824.0);
         if (getenv("INK2_VRAM_LOG"))
-            for (auto& [k, v] : E[c]->vtag[0]) std::fprintf(stderr, "ink2_pp: kartica %d VRAM %-20s %8.1f MiB\n", c, k.c_str(), v / 1048576.0);
+            for (auto& [k, v] : E[c]->vtag[0]) std::fprintf(stderr, "ink2_pp: card %d VRAM %-20s %8.1f MiB\n", c, k.c_str(), v / 1048576.0);
     }
-    std::fprintf(stderr, "ink2_pp: naloženo v %.1f s, %d rez po %d, kos branja %d, v cevi do %d kosov pogovora\n", now_s() - t0, slots, ctx,
+    std::fprintf(stderr, "ink2_pp: loaded in %.1f s, %d slots of %d, reading chunk %d, up to %d chunks of a conversation in the pipe\n", now_s() - t0, slots, ctx,
                  E[0]->pfc, inflight);
     g_t0 = now_s();
     std::thread(worker, 0).detach();
@@ -747,10 +747,10 @@ int main(int argc, char** argv) {
     Conv& cv = *g_convs[0];
     cv.busy = true;
     Res g = run(cv, ids, std::max(1, gen), {}, eos, 0, 0, false, false, nullptr, logits_out);   // as ink2_v1's CLI: no snapshot
-    std::printf("poziv %d zetonov v %.3f s (%.1f tok/s)\n", n, g.read_s, n / std::max(1e-9, g.read_s));
-    std::printf("prvi %d\n", g.out.empty() ? -1 : g.out[0]);
+    std::printf("prompt %d tokens in %.3f s (%.1f tok/s)\n", n, g.read_s, n / std::max(1e-9, g.read_s));
+    std::printf("first %d\n", g.out.empty() ? -1 : g.out[0]);
     if (gen > 0) {
-        std::printf("pisanje %zu zetonov v %.3f s (%.2f tok/s):", g.out.size(), g.write_s, (g.out.size() - 1) / std::max(1e-9, g.write_s));
+        std::printf("writing %zu tokens in %.3f s (%.2f tok/s):", g.out.size(), g.write_s, (g.out.size() - 1) / std::max(1e-9, g.write_s));
         for (int x : g.out) std::printf(" %d", x);
         std::printf("\n");
     }

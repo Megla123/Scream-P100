@@ -174,7 +174,7 @@ static void bench_more(const uint8_t* gu, const uint8_t* dn, size_t gu_e, size_t
         CK(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost));
         double num = 0, den = 0;
         for (size_t i = 0; i < a.size(); ++i) { num += (a[i] - b[i]) * (double) (a[i] - b[i]); den += (double) a[i] * a[i]; }
-        std::printf("rows5 proti rows3 (gate_up): relativna razlika %.2e\n", std::sqrt(num / (den + 1e-30)));
+        std::printf("rows5 against rows3 (gate_up): relative difference %.2e\n", std::sqrt(num / (den + 1e-30)));
     }
     {   // planar copies of the same random weights
         std::vector<uint8_t> hg(gu_e * NE), hd(dn_e * NE), pg(gu_e * NE), pd(dn_e * NE);
@@ -206,7 +206,7 @@ static void bench_more(const uint8_t* gu, const uint8_t* dn, size_t gu_e, size_t
         CK(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost));
         double num = 0, den = 0;
         for (size_t i = 0; i < a.size(); ++i) { num += (a[i] - b[i]) * (double) (a[i] - b[i]); den += (double) a[i] * a[i]; }
-        std::printf("rows6 proti rows3 (gate_up): relativna razlika %.2e\n", std::sqrt(num / (den + 1e-30)));
+        std::printf("rows6 against rows3 (gate_up): relative difference %.2e\n", std::sqrt(num / (den + 1e-30)));
     }
     // the same bits as rows3? (both add a row's blocks in another order: compare loosely)
     std::vector<float> a((size_t) nj * N), b((size_t) nj * N);
@@ -216,7 +216,7 @@ static void bench_more(const uint8_t* gu, const uint8_t* dn, size_t gu_e, size_t
     CK(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost));
     double num = 0, den = 0;
     for (size_t i = 0; i < a.size(); ++i) { num += (a[i] - b[i]) * (double) (a[i] - b[i]); den += (double) a[i] * a[i]; }
-    std::printf("rows4 proti rows3 (down): relativna razlika %.2e\n", std::sqrt(num / (den + 1e-30)));
+    std::printf("rows4 against rows3 (down): relative difference %.2e\n", std::sqrt(num / (den + 1e-30)));
 }
 template <class Time>
 static void bench_gemv(const int8_t* q, const __half* d, int rows, int cols, const float* x, float* y, double gb, Time timeit) {

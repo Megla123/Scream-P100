@@ -37,7 +37,7 @@
  ],
  "env": {
   "FNX_ARENA": "1",
-  "FNX_EXPERT_RAM_GIB": "52.071",
+  "FNX_EXPERT_RAM_GIB": "51.571",
   "FNX_PF_MOE_Q8": "0",
   "FNX_PF_ATTN_DEC": "0",
   "FNX_PF_GDN_CHUNK": "0",
@@ -76,6 +76,8 @@
   "FNX_PF_SP": "1",
   "FNX_SH_IN": "0",
   "FNX_PLE_RAM": "0",
-  "FNX_EXPERT_DYN_GIB": "18.430"
+  "FNX_EXPERT_DYN_GIB": "20.16",
+  "FNX_CLOCK_K": "3",
+  "FNX_QSA_STAGE": "1"
  }
 }

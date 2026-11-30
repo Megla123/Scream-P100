@@ -68,7 +68,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             const int g = in ? base + jobs[j0 + lane].w : 0;
             const int s = in ? ec.slot_of[g] : 0;
             const bool mi = in && s < 0;
-            if (in && s >= 0) ec.ref[s] = 1;
+            if (in && s >= 0) ec.ref[s] = (unsigned char) min((ec.ref[s] & 0x3f) + 1, ec.clock_k);   // gclock_patch.py
             const unsigned miss = __ballot_sync(0xffffffffu, mi);
             if (mi) list[1 + m + __popc(miss & ((1u << lane) - 1u))] = g;
             m += __popc(miss);
@@ -85,7 +85,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             const int g = in ? base + jobs[j0 + lane].w : 0;
             const int s = in ? ec.slot_of[g] : 0;
             const bool mi = in && s < 0;
-            if (in && s >= 0) ec.ref[s] = 1;
+            if (in && s >= 0) ec.ref[s] = (unsigned char) min((ec.ref[s] & 0x3f) + 1, ec.clock_k);   // gclock_patch.py
             const unsigned miss = __ballot_sync(0xffffffffu, mi);
             if (mi) cpu_list[1 + m + __popc(miss & ((1u << lane) - 1u))] = g;
             m += __popc(miss);
@@ -95,7 +95,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
         return;
     }
     for (int j = lane; j < nj; j += 32)
-        if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 2;
+        if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = (unsigned char) (ec.ref[s] | 0x40);   // gclock_patch.py
     __syncwarp();
     int hand = ec.hand[p] - s0, k = 0;   // within the slots not lent
     if (hand < 0 || hand >= n) hand = 0;
@@ -160,7 +160,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             const unsigned free = __ballot_sync(0xffffffffu, r == 0);
             const int take = min(__popc(free), m - k);
             if (take == 0) {
-                if (r == 1) ec.ref[idx] = 0;
+                if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
                 hand = (hand + 32) % n;
                 __syncwarp();
                 continue;
@@ -169,7 +169,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             for (int q = 1; q < take; ++q) fb &= fb - 1u;
             const int last = __ffs(fb) - 1;
             const int rank = __popc(free & ((1u << lane) - 1u));
-            if (lane < last && r == 1) ec.ref[idx] = 0;
+            if (lane < last) if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
             if ((free >> lane & 1u) && rank < take) {
                 const int g = mlist[k + rank];
                 if (const int o = ec.owner[idx]; o >= 0) {
@@ -179,7 +179,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                 }
                 ec.owner[idx] = g;
                 ec.slot_of[g] = idx;
-                ec.ref[idx] = 2;
+                ec.ref[idx] = 0x40;   // gclock_patch.py
                 char* at = ec.pool[p] + (size_t) (idx - ec.s0[p]) * ec.slot_bytes[p];
                 ec.ep_gu[g] = at;
                 ec.ep_dn[g] = at + ec.dn_off[p];
@@ -202,7 +202,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                     const unsigned char r = ec.ref[idx];
                     const unsigned free = __ballot_sync(0xffffffffu, r == 0);
                     const int f = free ? __ffs(free) - 1 : 32;
-                    if (lane < f && r == 1) ec.ref[idx] = 0;
+                    if (lane < f) if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
                     if (free) victim = s0 + (hand + f) % n;
                     hand = (hand + (free ? f + 1 : 32)) % n;
                 }
@@ -214,7 +214,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                     }
                     ec.owner[victim] = g;
                     ec.slot_of[g] = victim;
-                    ec.ref[victim] = 2;
+                    ec.ref[victim] = 0x40;   // gclock_patch.py
                     char* at = ec.pool[p] + (size_t) (victim - ec.s0[p]) * ec.slot_bytes[p];
                     ec.ep_gu[g] = at;
                     ec.ep_dn[g] = at + ec.dn_off[p];
@@ -227,9 +227,12 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
     if (cpu == 2) {   // the CPU's experts have no slot
         for (int j = lane; j < nj; j += 32)
-            if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 1;
+            if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = (unsigned char) min((ec.ref[s] & 0x3f) + 1, ec.clock_k);   // gclock_patch.py
     } else
-        for (int j = lane; j < nj; j += 32) ec.ref[ec.slot_of[base + jobs[j].w]] = 1;
+        for (int j = lane; j < nj; j += 32) {
+            const int s = ec.slot_of[base + jobs[j].w];
+            ec.ref[s] = (unsigned char) min((ec.ref[s] & 0x3f) + 1, ec.clock_k);   // gclock_patch.py: a use counted, the mark off
+        }
     if (lane == 0) {
         ec.hand[p] = s0 + hand;
         list[0] = k;

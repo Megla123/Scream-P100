@@ -49,4 +49,4 @@ for group, gw in ((pf, 1.0), (sled, ws)):
 s = sum(map(sum, w))
 order = sorted(((w[p][e] / s / size[p], p, e) for p in range(NPHYS) for e in range(NE)), reverse=True)
 OUT.write_text("".join(f"{p} {e} {w[p][e] / s:.8f}\n" for _, p, e in order))
-print(OUT, len(order), "vrstic;", len(pf), "datotek branja,", len(sled), "sledi pisanja (utez", ws, ")")
+print(OUT, len(order), "rows;", len(pf), "reading files,", len(sled), "writing traces (weight", ws, ")")

@@ -1,4 +1,4 @@
-// ink2_kern.cuh (2026-11-21): Inkling 2 Mini on both P100s, the kernels of v1 (pisanje, okna do MAXT zetonov). The math is
+// ink2_kern.cuh (2026-11-21): Inkling 2 Mini on both P100s, the kernels of v1 (writing, windows of up to MAXT tokens). The math is
 // llama.cpp's src/models/inkling2.cpp at 690b87d, see VODNIK-inkling2.md "Model". Q8S GEMV (k_gemv8) and F32 GEMV (k_gemv32)
 // come from Hy4 (hy4_kern.cuh); the rest is new. Activations are f32, the KV cache f16 as in llama.cpp.
 #pragma once

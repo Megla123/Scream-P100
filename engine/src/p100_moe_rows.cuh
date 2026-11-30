@@ -545,7 +545,7 @@ __device__ __forceinline__ void pf_plan(const int* __restrict__ guess, int T, in
                 const unsigned char r = ec.ref[idx];
                 const unsigned free = __ballot_sync(0xffffffffu, r == 0);
                 const int f = free ? __ffs(free) - 1 : 32;
-                if (lane < f && r == 1) ec.ref[idx] = 0;
+                if (lane < f) if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
                 if (free) victim = s0 + (hand + f) % n;
                 hand = (hand + (free ? f + 1 : 32)) % n;
             }

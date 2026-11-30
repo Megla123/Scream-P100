@@ -113,6 +113,9 @@ struct ExpertCache {
     int n_pools = 0;
     int pool_of[NL] = {};                // each layer's pool
     int s0[EC_POOLS] = {}, n[EC_POOLS] = {};   // a pool's slots: [s0, s0 + n) of the slot numbers
+    // FNX_CLOCK_K (gclock_patch.py): a slot's ref counts its uses up to this, the hand takes 1 off; 1 = CLOCK. 0x40: the slot
+    // of an expert of the layer being planned. Here it fills the padding before slot_bytes, so CardW keeps its size
+    int clock_k = 1;
     size_t slot_bytes[EC_POOLS] = {}, dn_off[EC_POOLS] = {};
     char* pool[EC_POOLS] = {};
     const char** ep_gu = nullptr;        // [NL * NEXP]: where each expert's gate|up is now

@@ -4,7 +4,7 @@
 // controllers, the norms, the router and the post-convolutions run on both cards on the same input (the same bits). Two sums
 // across the cards a layer pass (the attention's wo and the MoE output) through page-locked mapped RAM (k_xput / k_xget).
 // The whole model stays in VRAM (~8.6 GB a card). Prompts run in windows of MAXT tokens (the writing kernels); see VODNIK-inkling2.md.
-//   ink2_v1 --model M.gguf --tokens zetoni.bin [--gen N] [--dump DIR] [--ctx C]
+//   ink2_v1 --model M.gguf --tokens tokens.bin [--gen N] [--dump DIR] [--ctx C]
 //   ink2_v1 --model M.gguf --serve SOCKET [--ctx C]
 #include "ink2_kern.cuh"
 #include "ink2_fuse.cuh"
@@ -242,7 +242,7 @@ struct Engine {
     bool quit = false;
 
     std::map<std::string, size_t> vtag[NC];   // p18: VRAM by part (INK2_VRAM_LOG=1 prints it after loading)
-    std::string vt[2] = {"ostalo", "ostalo"};
+    std::string vt[2] = {"other", "other"};
     void* alloc(Card& K, size_t bytes) {
         void* p = nullptr;
         CK(cudaSetDevice(K.dev));
@@ -628,7 +628,7 @@ struct Engine {
             }
         }
         for (int lp = 0; lp < NPHYS; ++lp) {
-            vt[K.c] = lp >= NPHYS - 4 ? "strokovnjaki-q8" : (lp >= LS && lp < LE ? "strokovnjaki-zanka" : "strokovnjaki-fp4");
+            vt[K.c] = lp >= NPHYS - 4 ? "experts-q8" : (lp >= LS && lp < LE ? "experts-loop" : "experts-fp4");
             experts(K, K.L[lp], lp, res[lp]);
         }
         // p32: the cache, split over the layers by the weight they leave in RAM, at most a slot a RAM expert
@@ -640,7 +640,7 @@ struct Engine {
         for (double x : mw) mwt += x;
         size_t cache_bytes = 0;
         std::string slots;
-        vt[K.c] = "predpomnilnik";
+        vt[K.c] = "cache";
         uint8_t* scr = scratch > 0 ? (uint8_t*) alloc(K, (size_t) scratch) : nullptr;   // p34
         for (int lp = 0; lp < NPHYS; ++lp) {
             LW& L = K.L[lp];
@@ -675,11 +675,11 @@ struct Engine {
             c.fill = (int*) alloc(K, (size_t) 2 * MAXT * TOPK * 4);
             c.nfill = (int*) alloc(K, 4);
         }
-        vt[K.c] = "ostalo";
-        std::fprintf(stderr, "ink2_1c: predpomnilnik strokovnjakov iz RAM-a %.2f GiB, reze po plasteh:%s\n", cache_bytes / 1073741824.0, slots.c_str());
+        vt[K.c] = "other";
+        std::fprintf(stderr, "ink2_1c: cache for the RAM experts %.2f GiB, slots by layer:%s\n", cache_bytes / 1073741824.0, slots.c_str());
         std::string per;
         for (int lp = 0; lp < NPHYS; ++lp) per += " " + std::to_string(K.L[lp].nres);
-        std::fprintf(stderr, "ink2_1c: strokovnjaki v VRAM %.2f GiB, v RAM-u %.2f GiB (prosto je bilo %.2f GiB, rezerva %lld MiB); po plasteh:%s\n",
+        std::fprintf(stderr, "ink2_1c: experts in VRAM %.2f GiB, in RAM %.2f GiB (%.2f GiB was free, reserve %lld MiB); by layer:%s\n",
                      vram_exp_bytes / 1073741824.0, host_exp_bytes / 1073741824.0, fr / 1073741824.0, margin >> 20, per.c_str());
     }
     template <class F> void each_card(F f) {   // p30: f(c) for every card at once (one card: here)
@@ -696,12 +696,12 @@ struct Engine {
         CK(cudaSetDevice(K.dev));
         CK(cudaStreamCreateWithFlags(&K.st, cudaStreamNonBlocking));
         const int c = K.c, h0 = c * NH_C, kv0 = c * NKV_C;
-        vt[c] = "izhod";
+        vt[c] = "output";
         K.tok_norm = f32(K, "token_embd_norm.weight");
         K.out_norm = f32(K, "output_norm.weight");
         K.out_rq = f32(K, "output_res_query.weight");
         K.out = q8(K, "output.weight", c * NV_C, (c + 1) * NV_C);
-        vt[c] = "plasti";
+        vt[c] = "layers";
         const std::vector<int64_t> swa = g.ia("inkling2_loop.attention.sliding_window_pattern");
         for (int p = 0; p < NPHYS; ++p) {
             LW& L = K.L[p];
@@ -774,7 +774,7 @@ struct Engine {
         for (int s = 0; s < NSLOT; ++s) {
             const int p = s < NPHYS ? s : LS + (s - NPHYS) % NCORE;
             const size_t rows = K.L[p].full ? (size_t) ctx : (size_t) RING;
-            vt[c] = K.L[p].full ? "kv-polno" : "kv-okno";
+            vt[c] = K.L[p].full ? "kv-full" : "kv-window";
             if (kv8 && K.L[p].full) {   // p18: rows below f0 in f16, the rest in int8
                 const size_t f = std::min(rows, (size_t) kv8_f16), nq = rows - f;
                 const bool qk = (kv8_part & 1) && nq, qv = (kv8_part & 2) && nq;
@@ -794,7 +794,7 @@ struct Engine {
                 K.kc[s] = (__half*) alloc(K, rows * KVC * 2);
                 K.vc[s] = (__half*) alloc(K, rows * KVC * 2);
             }
-            vt[c] = "vmesni";
+            vt[c] = "scratch";
             if (s == 0) {   // p5a: all slots' convolution states in one buffer (a draft window's snapshot is one copy)
                 K.stbuf = dev(K, (size_t) NSLOT * SLOTST);
                 K.stbak = dev(K, (size_t) NSLOT * SLOTST);
@@ -941,11 +941,11 @@ struct Engine {
             if (!g_draft_vocab.empty()) {
                 auto pick = [&](int c) {   // own threads: both() needs card 1's worker, which starts after the constructor
                     CK(cudaSetDevice(cards[c].dev));
-                    vt[c] = "risar-slovar";
+                    vt[c] = "drafter-vocab";
                     cards[c].D.dvout = q8_pick(cards[c], "output.weight", dvmap[c]);
                 };
                 each_card(pick);
-                std::fprintf(stderr, "ink2_v1: slovar risarja %zu + %zu zetonov (%s)\n", dvmap[0].size(), NC > 1 ? dvmap[NC - 1].size() : 0, g_draft_vocab.c_str());
+                std::fprintf(stderr, "ink2_v1: drafter vocabulary %zu + %zu tokens (%s)\n", dvmap[0].size(), NC > 1 ? dvmap[NC - 1].size() : 0, g_draft_vocab.c_str());
             }
             CK(cudaHostAlloc((void**) &h_amv_pinned, NC * 4, cudaHostAllocPortable));
             CK(cudaHostAlloc((void**) &h_ams_pinned, NC * 4, cudaHostAllocPortable));
@@ -957,15 +957,15 @@ struct Engine {
         if (ck_on) {   // p21
             const long long mb = getenv("INK2_CKPT_MB") ? atoll(getenv("INK2_CKPT_MB")) : (NC == 1 ? 2048 : 24576);   // p30: one card, less RAM
             ck_max = (int) std::max(0LL, mb * 1048576 / (long long) (NC * ck_bytes()));
-            std::fprintf(stderr, "ink2_v1: kontrolne tocke pogovora v RAM-u: do %d po %.0f MiB (obe kartici); odlozeni pogovori do %zu MiB\n",
+            std::fprintf(stderr, "ink2_v1: conversation checkpoints in RAM: up to %d of %.0f MiB (both cards); parked conversations up to %zu MiB\n",
                          ck_max, NC * ck_bytes() / 1048576.0, park_max >> 20);
         }
         if (getenv("INK2_VRAM_LOG"))
             for (auto& [k, v] : vtag[0]) std::fprintf(stderr, "ink2_v1: VRAM %-20s %8.1f / %8.1f MiB\n", k.c_str(), v / 1048576.0, vtag[NC - 1][k] / 1048576.0);
         if (kv8)
-            std::fprintf(stderr, "ink2_v1: KV polnih plasti int8 od vrstice %d (rot %d, del %d), S %s, Kf/Vf/RB/PV %s\n", std::min(kv8_f16, ctx),
-                         kv8_rot, kv8_part, cards[0].P.S == cards[0].part ? "v K.part" : "svoj", cards[0].P.shared ? "v Xg/EY/GU" : "svoji");
-        std::fprintf(stderr, "ink2_v1: naloženo v %.1f s, VRAM %.2f / %.2f GiB, ctx %d, kos branja %d\n", now_s() - t0,
+            std::fprintf(stderr, "ink2_v1: KV of the full layers int8 from row %d (rot %d, part %d), S %s, Kf/Vf/RB/PV %s\n", std::min(kv8_f16, ctx),
+                         kv8_rot, kv8_part, cards[0].P.S == cards[0].part ? "in K.part" : "its own", cards[0].P.shared ? "in Xg/EY/GU" : "their own");
+        std::fprintf(stderr, "ink2_v1: loaded in %.1f s, VRAM %.2f / %.2f GiB, ctx %d, reading chunk %d\n", now_s() - t0,
                      cards[0].vram / 1073741824.0, cards[NC - 1].vram / 1073741824.0, ctx, pf_min < (1 << 30) ? pfc : 0);
         if (NC > 1) w1 = std::thread([this]() {   // p30: one card needs no worker
             CK(cudaSetDevice(cards[NC - 1].dev));
@@ -1508,7 +1508,7 @@ struct Engine {
     }
     void ds_load(Card& K) {
         CK(cudaSetDevice(K.dev));
-        vt[K.c] = "risar";
+        vt[K.c] = "drafter";
         DSW& D = K.D;
         GgufMin* G = dsg;
         for (int il = 0; il < DSL; ++il) {
@@ -1707,7 +1707,7 @@ struct Engine {
     // ------------------------------------------------------------------------------------------------ p3: the reading path
     void alloc_pf(Card& K) {
         CK(cudaSetDevice(K.dev));
-        vt[K.c] = "branje";
+        vt[K.c] = "reading";
         PFB& P = K.P;
         const size_t C = pfc, CN = C * N;
         P.C = pfc;
@@ -1789,7 +1789,7 @@ struct Engine {
         P.shared = share;
         {   // p3f: query block b, head h = g * 3 + a: entry b * NH_C + h; S of a window block QS x (QS + SWA - 1)
             const int nb = (int) C / QS, nk = QS + SWA - 1, n = nb * NH_C;
-            if ((size_t) n * QS * nk > P.S_n) throw std::runtime_error("p3f: S premajhen");
+            if ((size_t) n * QS * nk > P.S_n) throw std::runtime_error("p3f: S too small");
             std::vector<float*> a(n), b2(n), c(n), d(n), e(n);
             for (int bb = 0; bb < nb; ++bb)
                 for (int h = 0; h < NH_C; ++h) {
@@ -3058,7 +3058,7 @@ static int serve(Engine& e, const std::string& path, int eos) {
         std::perror("bind");
         return 1;
     }
-    std::fprintf(stderr, "ink2_v1: posluša na %s\n", path.c_str());
+    std::fprintf(stderr, "ink2_v1: listening on %s\n", path.c_str());
     for (;;) {
         const int c = accept(s, nullptr, nullptr);
         if (c < 0) continue;
@@ -3172,7 +3172,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab") g_draft_vocab = nx();
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
-    if (model.empty()) { std::fprintf(stderr, "usage: ink2_v1 --model M.gguf (--tokens zetoni.bin [--gen N] [--dump DIR] | --serve SOCK) [--ctx C]\n"); return 1; }
+    if (model.empty()) { std::fprintf(stderr, "usage: ink2_v1 --model M.gguf (--tokens tokens.bin [--gen N] [--dump DIR] | --serve SOCK) [--ctx C]\n"); return 1; }
     Engine e(model, ctx, mtp);
     const int eos = (int) e.g.i("tokenizer.ggml.eos_token_id");
     if (!sock.empty()) return serve(e, sock, eos);
@@ -3192,7 +3192,7 @@ int main(int argc, char** argv) {
     const double t0 = now_s();
     const int nr = e.feed(ids.data(), n, !dump.empty() || logits_all);
     const double t1 = now_s();
-    std::printf("poziv %d zetonov v %.3f s (%.1f tok/s)\n", n, t1 - t0, n / (t1 - t0));
+    std::printf("prompt %d tokens in %.3f s (%.1f tok/s)\n", n, t1 - t0, n / (t1 - t0));
     if (!dump.empty()) {
         for (int s = 0; s < NSLOT; ++s) {
             write_dump(dump + "/l_out-" + std::to_string(s) + ".bin", e.d_lout[s], N);
@@ -3218,7 +3218,7 @@ int main(int argc, char** argv) {
         std::fclose(lf);
     }
     int next = Engine::argmax(e.h_logits + (size_t) (nr - 1) * NV);
-    std::printf("prvi %d\n", next);
+    std::printf("first %d\n", next);
     if (gen > 0) {
         std::vector<int> out{next};
         const double t2 = now_s();
@@ -3228,7 +3228,7 @@ int main(int argc, char** argv) {
             out.push_back(next);
         }
         const double t3 = now_s();
-        std::printf("pisanje %zu zetonov v %.3f s (%.2f tok/s):", out.size(), t3 - t2, (out.size() - 1) / std::max(1e-9, t3 - t2));
+        std::printf("writing %zu tokens in %.3f s (%.2f tok/s):", out.size(), t3 - t2, (out.size() - 1) / std::max(1e-9, t3 - t2));
         for (int x : out) std::printf(" %d", x);
         std::printf("\n");
     }

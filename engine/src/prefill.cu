@@ -965,6 +965,7 @@ void Engine::prefill_alloc() {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
         ckc(cudaSetDevice(b.dev), "set");
+        ring_numa_for(b.dev, cb_[(size_t) ((c + 1) % NCARD)]->dev);   // numa_ring_patch.py: this card's exchange buffers' node
         size_t free0 = 0, tot0 = 0;
         ckc(cudaMemGetInfo(&free0, &tot0), "mem info");
         pf_card_bytes = 0;
@@ -1220,6 +1221,11 @@ void Engine::prefill_alloc() {
         if (env_flag("FNX_PF_TIMING"))
             std::fprintf(stderr, "prefill buffers on card %d: %zu MiB (%zu MiB free before)\n", c, pf_card_bytes >> 20, free0 >> 20);
     }
+    ring_numa_node() = -1;   // numa_ring_patch.py: where each card's prompt-path exchange landed
+    for (int c = 0; c < NCARD && ring_numa_mode() != 0; ++c)
+        std::fprintf(stderr, "fnx: FNX_NUMA_RING %d: card %d (node %d): the prompt path's exchange on node %d (hop slot), %d (all-gather), "
+                     "%d (attention)\n", ring_numa_mode(), c, dev_numa_node(cb_[(size_t) c]->dev), page_numa_node(pf_[(size_t) c]->ring_ce.in[0][0]),
+                     page_numa_node(pf_[(size_t) c]->ring_ce.ag[0]), page_numa_node(pf_[(size_t) c]->arecv[0]));
     for (int c = 0; c < NCARD; ++c)
         for (int k = 0; k < NCARD; ++k) {
             for (int s = 0; s < 2; ++s) {

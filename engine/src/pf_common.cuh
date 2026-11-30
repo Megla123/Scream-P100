@@ -16,6 +16,7 @@
 
 #include "kernels.hpp"
 #include "../core/cuda_resources.hpp"
+#include "numa_ring.hpp"
 #include "pf_ring_plan.hpp"
 
 #ifndef FNX_ZERO_DEV
@@ -81,6 +82,7 @@ template <typename T> T* palloc(scream::CudaResources& resources, size_t n) {
 // buffers and flags), released by ~Engine
 template <typename T> T* hpalloc(scream::CudaResources& resources, size_t n) {
     void* p = nullptr;
+    RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) throw std::runtime_error("prefill: cudaHostAlloc of " + std::to_string(n * sizeof(T) >> 20) + " MiB: " + cudaGetErrorString(e));
     std::memset(p, 0, n * sizeof(T));

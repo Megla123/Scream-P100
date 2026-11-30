@@ -165,7 +165,10 @@ class Streaming(unittest.TestCase):
         response = self.resources.enter_context(self.request().getresponse())
         conn, _ = self.engine()
         self.tool(conn, {"patch": "x" * 350}, extra=True)
-        self.finish(conn)
+        try:
+            self.finish(conn)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Rejection can close the engine socket before the fixture sends EOS.
         events = frames(response)
         self.assertTrue(tool_deltas(events))
         self.assertIn("error", events[-1])
@@ -390,31 +393,38 @@ class Streaming(unittest.TestCase):
         response_format = {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
         for streaming in (True, False):
             with self.subTest(streaming=streaming):
-                client = self.request(stream=streaming, tool_choice="none",
-                                      response_format=response_format, max_tokens=160)
-                if streaming:
-                    response = self.resources.enter_context(client.getresponse())
-                conn, _ = self.engine()
-                self.tool(conn, {"patch": "first"})
-                engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":"bad"}'])
-                self.finish(conn)
-                conn, _ = self.engine()
-                self.tool(conn, {"patch": "retry"})
-                engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":42}'])
-                self.finish(conn)
-                if streaming:
-                    events = frames(response)
-                    self.assertEqual(tool_deltas(events), [])
-                    chunks = [e for e in events if isinstance(e, dict)]
-                    self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
-                    content = "".join((e["choices"][0]["delta"].get("content") or "") for e in chunks)
-                else:
-                    with client.getresponse() as response:
-                        choice = json.load(response)["choices"][0]
-                    self.assertEqual(choice["finish_reason"], "stop")
-                    self.assertNotIn("tool_calls", choice["message"])
-                    content = choice["message"]["content"]
-                self.assertEqual(json.loads(content), {"answer": 42})
+                with patch.object(self.ink, "render", wraps=self.ink.render) as render:
+                    self._assert_schema_tool_retry(streaming, response_format, render)
+
+    def _assert_schema_tool_retry(self, streaming, response_format, render):
+        client = self.request(stream=streaming, tool_choice="none",
+                              response_format=response_format, max_tokens=160)
+        if streaming:
+            response = self.resources.enter_context(client.getresponse())
+        conn, _ = self.engine()
+        self.tool(conn, {"patch": "first"})
+        self.finish(conn)
+        conn, _ = self.engine()
+        retry_message = render.call_args.args[0][-1]
+        self.assertEqual(retry_message["role"], "system")
+        self.assertIn("Tools are unavailable", retry_message["content"])
+        self.assertIn("only the JSON", retry_message["content"])
+        self.tool(conn, {"patch": "retry"})
+        engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":42}'])
+        self.finish(conn)
+        if streaming:
+            events = frames(response)
+            self.assertEqual(tool_deltas(events), [])
+            chunks = [e for e in events if isinstance(e, dict)]
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+            content = "".join((e["choices"][0]["delta"].get("content") or "") for e in chunks)
+        else:
+            with client.getresponse() as response:
+                choice = json.load(response)["choices"][0]
+            self.assertEqual(choice["finish_reason"], "stop")
+            self.assertNotIn("tool_calls", choice["message"])
+            content = choice["message"]["content"]
+        self.assertEqual(json.loads(content), {"answer": 42})
 
     def test_schema_coerces_without_retry_at_token_limit(self):
         schema = {"type": "object", "properties": {"answer": {"type": "integer"}},

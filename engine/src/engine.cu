@@ -207,6 +207,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
         cb_.push_back(b);
+        ring_numa_for(w.dev, m.cards[(c + 1) % NCARD].dev);   // numa_ring_patch.py: this card's exchange buffers' node
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
         // FNX_PRIO=1 (prio_patch.py): the card's own stream at its highest priority, so the router's and the experts' blocks take
@@ -425,6 +426,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #endif
         b->att_ring.err = b->ring.err;
     }
+    ring_numa_node() = -1;   // numa_ring_patch.py: where each card's exchange buffers landed
+    for (int c = 0; c < NCARD && ring_numa_mode() != 0; ++c)
+        std::fprintf(stderr, "fnx: FNX_NUMA_RING %d: card %d (node %d): exchange buffers on node %d (ring in), %d (ring ag), %d (attention)\n",
+                     ring_numa_mode(), c, dev_numa_node(cb_[(size_t) c]->dev), page_numa_node(cb_[(size_t) c]->ring.in),
+                     page_numa_node(cb_[(size_t) c]->ring.ag), page_numa_node(cb_[(size_t) c]->att_ring.in));
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "

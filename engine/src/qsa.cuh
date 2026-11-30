@@ -274,6 +274,76 @@ __global__ void __launch_bounds__(256) k_idx_score_a(const float* __restrict__ q
     }
 }
 
+// FNX_QSA_STAGE (qsa_stage.inc, 29 Nov 2026): a decode window's indexer scores with the visible blocks' keys staged in
+// shared memory. A block takes QS_K = 64 keys at a time (128 f16 each, 256 bytes), read once with whole 16-byte lanes (16 lanes a key)
+// for every row of the window. Its 8 warps are 4 heads x 2 groups of 32 keys: a warp runs one head's dot product for its 32 keys (a lane
+// a key) over the 128 dims in the order k_idx_score and idx_score_tile run it (dims in pairs, fmaf(qx, kx, fmaf(qy, ky, d)), the
+// query read by every lane at once), then the heads meet in shared memory and the first head's warps sum relu(d) * w in head order
+// as those kernels do. So every score is the same bits as theirs; a tile of up to RMAX rows a pass. Rows past RMAX in further passes.
+constexpr int QS_K = 64, QS_LD = QSA_DIM / 8 + 1;   // a staged key: 16 uint4 and one of padding (the lanes' keys 68 words apart)
+template <int RMAX>
+__global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+                                                     float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
+    __shared__ uint4 sk[QS_K * QS_LD];
+    __shared__ float qs[RMAX * QSA_HEADS * QSA_DIM];
+    __shared__ float sd[RMAX * QSA_HEADS * QS_K];
+    const int pos0 = *pos0p;
+    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5, h = wi & 3, key = (wi >> 2) * 32 + lane;
+    const float w = rsqrtf((float) QSA_DIM);
+    for (int t0 = 0; t0 < T; t0 += RMAX) {
+        const int rows = min(RMAX, T - t0), p0 = pos0 + t0;
+        const int nvm = (p0 + rows) / QSA_POOL;   // the tile's last row sees the most blocks
+        if (nvm <= QSA_TOP) continue;
+        __syncthreads();
+        for (int k = tid; k < RMAX * QSA_HEADS * QSA_DIM; k += blockDim.x)
+            qs[k] = k < rows * QSA_HEADS * QSA_DIM ? q[(size_t) t0 * QSA_HEADS * QSA_DIM + k] : 0.f;
+        for (int j0 = blockIdx.x * QS_K; j0 < nvm; j0 += gridDim.x * QS_K) {
+            __syncthreads();
+#pragma unroll
+            for (int m = 0; m < QS_K * (QSA_DIM / 8) / 256; ++m) {   // 4 uint4 a thread
+                const int i = tid + m * 256, kk = i >> 4, c = i & 15;
+                const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(j0 + kk, nvm - 1)));
+                sk[kk * QS_LD + c] = kr[c];
+            }
+            __syncthreads();
+            float d[RMAX];
+#pragma unroll
+            for (int r = 0; r < RMAX; ++r) d[r] = 0.f;
+#pragma unroll 2
+            for (int c = 0; c < QSA_DIM / 8; ++c) {
+                const uint4 u = sk[key * QS_LD + c];
+                const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+                float2 kv[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) kv[k] = __half22float2(h2[k]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int dim = c * 8 + 2 * k;
+#pragma unroll
+                    for (int r = 0; r < RMAX; ++r) {
+                        const float qx = qs[(r * QSA_HEADS + h) * QSA_DIM + dim], qy = qs[(r * QSA_HEADS + h) * QSA_DIM + dim + 1];
+                        d[r] = fmaf(qx, kv[k].x, fmaf(qy, kv[k].y, d[r]));
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RMAX; ++r) sd[(r * QSA_HEADS + h) * QS_K + key] = d[r];
+            __syncthreads();
+            if (h == 0) {
+#pragma unroll
+                for (int r = 0; r < RMAX; ++r) {
+                    const int nv = (p0 + r + 1) / QSA_POOL;   // the row's own blocks, as k_idx_score's
+                    if (r >= rows || nv <= QSA_TOP || j0 + key >= nv) continue;
+                    float s = 0.f;
+#pragma unroll
+                    for (int hh = 0; hh < QSA_HEADS; ++hh) s += fmaxf(sd[(r * QSA_HEADS + hh) * QS_K + key], 0.f) * w;
+                    scores[(size_t) (t0 + r) * max_pools + j0 + key] = s;
+                }
+            }
+        }
+    }
+}
+
 #if FNX_ARCH >= 70
 // the same for a prompt's rows on the tensor cores: a block takes 16 rows (their 4 heads: 64 rows of q, in f16 high and
 // low halves) against 64 blocks' keys (f16 already), f32 accumulation; each key is read once per 16 rows instead of once

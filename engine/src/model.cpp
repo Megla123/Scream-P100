@@ -524,6 +524,9 @@ struct Up {
         const std::vector<unsigned char> ref((size_t) ec.n_slots, 0);
         ec.ref = put<unsigned char>(ref.data(), ref.size());
         ec.hand = put<int>(ec.s0, sizeof ec.s0);   // each pool's hand at its first slot
+        ec.clock_k = (int) std::max<long long>(1, std::min<long long>(63, env_int("FNX_CLOCK_K", 1)));   // gclock_patch.py
+        if (ec.clock_k != 1 && c.dev == 0)
+            std::fprintf(stderr, "fnx: FNX_CLOCK_K %d: a slot counts its uses up to %d, the hand takes one off a pass\n", ec.clock_k, ec.clock_k);
         const int none[2 * (EC_POOLS)] = {};
         ec.lent = put<int>(none, sizeof none);
         const int unfilled[3 * EC_POOLS] = {};
