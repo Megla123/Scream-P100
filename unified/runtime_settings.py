@@ -109,6 +109,7 @@ class RuntimeSettings:
         self._shared = MappingProxyType(validate_shared(config.get("shared_defaults", {}) if saved is None else saved))
         self._recipe = deepcopy(plan.get("active_recipe"))
         self._pending = None
+        self._revision = self._applied_revision = 0
         self._request = ContextVar("scream_request_settings", default=None)
         self._reserve, self._device_reserves = configured_reserves(config.get("vram_reserves", {}))
         self._applied_reserves = {}
@@ -147,21 +148,28 @@ class RuntimeSettings:
         # Preparing a request may fail or be cancelled, so capturing a snapshot does not publish it.
         with self._lock:
             snapshot = self._shared if self._pending is None else self._pending
-        token = self._request.set(snapshot)
+            revision = self._applied_revision if self._pending is None else self._revision
+        token = self._request.set((snapshot, revision))
         try:
             yield
         finally:
             self._request.reset(token)
 
     def complete(self):
-        snapshot = self._request.get()
+        request = self._request.get()
+        if request is None:
+            return
+        snapshot, revision = request
         with self._lock:
-            if snapshot is not None and self._pending is snapshot:
-                self._shared, self._pending = snapshot, None
+            if revision > self._applied_revision:
+                self._shared = snapshot
+                self._applied_revision = revision
+            if self._pending is snapshot:
+                self._pending = None
 
     def shared(self):
         snapshot = self._request.get()
-        return self._shared if snapshot is None else snapshot
+        return self._shared if snapshot is None else snapshot[0]
 
     def shared_status(self):
         with self._lock:
@@ -188,6 +196,7 @@ class RuntimeSettings:
         with self._lock:
             self._persist(shared=settings)
             self._pending = MappingProxyType(settings.copy())
+            self._revision += 1
         return settings
 
     def config(self, *, proposed=False):

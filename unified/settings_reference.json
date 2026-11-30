@@ -1022,8 +1022,8 @@
     },
     "env.fnx_qsa_stage": {
       "kind": "setting",
-      "summary": "Stage Flash-Next QSA index keys in shared memory during prompt prefill.",
-      "values": "Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0.",
+      "summary": "Stage Flash-Next QSA index keys in shared memory for small attention windows.",
+      "values": "Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0. Requires FNX_QSA_TILE and a window of at most four rows.",
       "related": [
         "env.fnx_clock_k"
       ]
@@ -1039,13 +1039,13 @@
     "env.fnx_numa_ring": {
       "kind": "setting",
       "summary": "Choose NUMA placement for the Flash-Next pinned exchange buffers.",
-      "values": "0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0.",
+      "values": "0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0. Explicit thread memory policies and CPU-affinity constraints take precedence.",
       "related": []
     },
     "env.fnx_draft_stop_iso": {
       "kind": "setting",
       "summary": "Load a fitted Flash-Next MTP draft-stop rule.",
-      "values": "Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability.",
+      "values": "Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability in serial generation. Batched generation does not use this rule.",
       "related": [
         "env.fnx_draft_stop_iso_theta",
         "env.fnx_draft_trace"
@@ -1062,7 +1062,7 @@
     "env.fnx_draft_trace": {
       "kind": "setting",
       "summary": "Append Flash-Next MTP round telemetry for fitting a draft-stop rule.",
-      "values": "Writable output file path. Unset disables tracing. Use a separate trace file for each benchmark arm.",
+      "values": "Writable output file path. Unset disables tracing. Only serial generation writes this telemetry. Use a separate trace file for each benchmark arm.",
       "related": [
         "env.fnx_draft_stop_iso"
       ]

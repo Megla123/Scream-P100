@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,10 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from config import resolve
+import scream
 
 
 LAUNCHER = Path(__file__).with_name("scream.py").resolve()
@@ -127,6 +132,48 @@ class ProfileExchangeTest(unittest.TestCase):
         result = self.invoke("--create-recipe", self.root / "unused.json", "--print-settings", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("--create-recipe", result.stderr)
+
+    def test_megla_active_recipe_keeps_resolved_drafter_after_import(self):
+        (self.root / scream.MEGLA_MODEL).touch()
+        dspark = self.root / scream.MEGLA_DRAFT
+        dspark.touch()
+        dflash = self.root / scream.MEGLA_DFLASH
+        cookbook = self.put("launch.json", {"settings": {"backend": "ink2_v1", "data_dir": str(self.root),
+                                                          "server_python": sys.executable}})
+        for expected in (dspark, dflash):
+            with self.subTest(drafter=expected.name):
+                settings, controls = resolve(json.loads(cookbook.read_text()), {}, {})
+                captured = self.root / (expected.name + ".json")
+
+                @contextmanager
+                def process(command, env, **kwargs):
+                    class Exited:
+                        pid = 7
+                        returncode = 0
+
+                        def poll(self):
+                            return self.returncode
+
+                    if "--serve" in command:
+                        socket = Path(command[command.index("--serve") + 1])
+                        captured.write_bytes(socket.with_name("recipe.json").read_bytes())
+                    yield Exited()
+
+                with patch.object(scream, "process", process), patch.object(Path, "is_socket", return_value=True):
+                    scream.serve_megla(settings, "binary", scream.engine_options(settings), {}, controls)
+
+                dflash.touch()
+                restored = self.root / (expected.name + "-cookbook.json")
+                imported = self.invoke("--cookbook", restored, "--import-recipe", captured, "--recipe", "active", check=False)
+                self.assertEqual(imported.returncode, 0, imported.stderr)
+                result = self.invoke("--cookbook", restored, "--recipe", "active", "--print-settings")
+                active = json.loads(result.stdout)["settings"]
+                self.assertEqual(scream.megla_worker_options(active, scream.engine_options(active), self.root)["--mtp"],
+                                 str(expected))
+                if expected == dflash:
+                    self.assertEqual(active["env"]["INK2_D2_QMIN"], "0.7")
+                else:
+                    self.assertIn("--draft-vocab", active["engine_options"])
 
     def test_megla_active_recipe_is_served_only_to_loopback(self):
         recipe = self.root / "recipe.json"

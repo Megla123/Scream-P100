@@ -292,8 +292,11 @@ def serve_megla(settings, binary, options, env, controls):
     extra = settings["server_options"]
     device = vision_device(settings["vision_device"] or env.get("INK2_VISION_DEVICE", "cpu"))
     options = megla_worker_options(settings, options, data)
+    draft_environment = {}
     if options.get("--mtp") and Path(options["--mtp"]).name == MEGLA_DFLASH:
-        env = {"INK2_D2_QMIN": "0.7", "INK2_OA_MTP": "7", **env}
+        draft_environment = {"INK2_D2_QMIN": env.get("INK2_D2_QMIN", "0.7"),
+                             "INK2_OA_MTP": env.get("INK2_OA_MTP", "7")}
+        env = {**env, **draft_environment}
     model = require_file(options["--model"], "Megla model")
     options["--model"] = model
     options["--ctx"] = context
@@ -326,8 +329,14 @@ def serve_megla(settings, binary, options, env, controls):
     with tempfile.TemporaryDirectory(prefix="scream-p100-") as runtime:
         sock = Path(runtime) / "engine.sock"
         active = Path(runtime) / "recipe.json"
-        write_json(active, resolved_recipe({**checked, "model": model, "context": context,
-                                           "vision_device": device}, controls, env))
+        # Pin auto selection, including its no-drafter case, when the Recipe is imported.
+        recipe_options = {**settings["engine_options"], "--mtp": options.get("--mtp")}
+        if options.get("--draft-vocab") is not None:
+            recipe_options["--draft-vocab"] = options["--draft-vocab"]
+        active_settings = {**checked, "model": model, "context": context, "vision_device": device,
+                           "inkling_drafter": "auto", "engine_options": recipe_options,
+                           "env": {**settings["env"], **draft_environment}}
+        write_json(active, resolved_recipe(active_settings, controls, env))
         command = [binary, "--backend", "ink2_v1", *option_args(options), "--serve", str(sock)]
         with process(command, env) as engine:
             deadline = time.monotonic() + 180

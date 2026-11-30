@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import socket
+import struct
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -283,21 +284,27 @@ class Streaming(unittest.TestCase):
         self.assertIn("execution deadline", events[-1]["error"]["message"])
         self.assertEqual(conn.recv(1), b"")
 
-    def test_streaming_client_can_finish_writing_and_still_read_its_response(self):
-        client = self.resources.enter_context(socket.create_connection(("127.0.0.1", self.http.server_port), timeout=3))
-        body = json.dumps({"model": "inkling2-mini", "stream": True}).encode()
-        client.sendall(
-            (f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
-             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
-        )
-        client.shutdown(socket.SHUT_WR)
-        conn, _ = self.engine()
-        engine_record(conn, t=[self.ink.T_TEXT, ord("x")])
-        self.finish(conn)
-        with http.client.HTTPResponse(client) as response:
-            response.begin()
-            self.assertEqual(response.status, 200)
-            self.assertEqual(frames(response)[-1], b"[DONE]")
+    def test_client_can_finish_writing_and_still_read_its_response(self):
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                client = self.resources.enter_context(
+                    socket.create_connection(("127.0.0.1", self.http.server_port), timeout=3))
+                body = json.dumps({"model": "inkling2-mini", "stream": streaming}).encode()
+                client.sendall(
+                    (f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+                )
+                client.shutdown(socket.SHUT_WR)
+                conn, _ = self.engine()
+                engine_record(conn, t=[self.ink.T_TEXT, ord("x")])
+                self.finish(conn)
+                with http.client.HTTPResponse(client) as response:
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    if streaming:
+                        self.assertEqual(frames(response)[-1], b"[DONE]")
+                    else:
+                        self.assertEqual(json.load(response)["choices"][0]["message"]["content"], "x")
 
     def test_abandoned_nonstream_request_leaves_queue(self):
         waiting = threading.Event()
@@ -306,12 +313,12 @@ class Streaming(unittest.TestCase):
         finish_request = self.http.finish_request
         checks = 0
 
-        def notify_when_waiting(handler, streaming):
+        def notify_when_waiting(handler):
             nonlocal checks
             checks += 1
             if checks == 2:
                 waiting.set()
-            return gone(handler, streaming)
+            return gone(handler)
 
         def notify_when_finished(*args):
             try:
@@ -323,6 +330,7 @@ class Streaming(unittest.TestCase):
         with self.ink.LOCK, patch.object(self.ink.H, "_gone", notify_when_waiting):
             client = self.request(stream=False)
             self.assertTrue(waiting.wait(1), "request did not reach the queue")
+            client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             client.close()
             self.assertTrue(finished.wait(1), "disconnected request still queued")
         self.assertEqual(self.ink.STATE["requests"], 0)
@@ -330,6 +338,7 @@ class Streaming(unittest.TestCase):
     def test_abandoned_nonstream_request_releases_active_engine(self):
         client = self.request(stream=False)
         conn, _ = self.engine()
+        client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         client.close()
         self.assertEqual(conn.recv(1), b"")
 

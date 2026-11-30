@@ -1710,12 +1710,12 @@ Set the Flash-Next GCLOCK expert-cache reference count limit.
 
 ### `env.fnx_qsa_stage`
 
-Stage Flash-Next QSA index keys in shared memory during prompt prefill.
+Stage Flash-Next QSA index keys in shared memory for small attention windows.
 
 - **JSON paths** `settings.env.fnx_qsa_stage, profiles.<profile>.settings.env.fnx_qsa_stage`
 - **Command line** `--set 'env.fnx_qsa_stage=JSON'`
 - **Environment** `SP100_ENV__FNX_QSA_STAGE`
-- **Valid values** Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0.
+- **Valid values** Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0. Requires FNX_QSA_TILE and a window of at most four rows.
 - **Legacy names and notes** FNX_QSA_STAGE
 - **Related settings** `env.fnx_clock_k`
 
@@ -1737,7 +1737,7 @@ Choose NUMA placement for the Flash-Next pinned exchange buffers.
 - **JSON paths** `settings.env.fnx_numa_ring, profiles.<profile>.settings.env.fnx_numa_ring`
 - **Command line** `--set 'env.fnx_numa_ring=JSON'`
 - **Environment** `SP100_ENV__FNX_NUMA_RING`
-- **Valid values** 0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0.
+- **Valid values** 0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0. Explicit thread memory policies and CPU-affinity constraints take precedence.
 - **Legacy names and notes** FNX_NUMA_RING
 
 ### `env.fnx_draft_stop_iso`
@@ -1747,7 +1747,7 @@ Load a fitted Flash-Next MTP draft-stop rule.
 - **JSON paths** `settings.env.fnx_draft_stop_iso, profiles.<profile>.settings.env.fnx_draft_stop_iso`
 - **Command line** `--set 'env.fnx_draft_stop_iso=JSON'`
 - **Environment** `SP100_ENV__FNX_DRAFT_STOP_ISO`
-- **Valid values** Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability.
+- **Valid values** Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability in serial generation. Batched generation does not use this rule.
 - **Legacy names and notes** FNX_DRAFT_STOP_ISO
 - **Related settings** `env.fnx_draft_stop_iso_theta, env.fnx_draft_trace`
 
@@ -1769,7 +1769,7 @@ Append Flash-Next MTP round telemetry for fitting a draft-stop rule.
 - **JSON paths** `settings.env.fnx_draft_trace, profiles.<profile>.settings.env.fnx_draft_trace`
 - **Command line** `--set 'env.fnx_draft_trace=JSON'`
 - **Environment** `SP100_ENV__FNX_DRAFT_TRACE`
-- **Valid values** Writable output file path. Unset disables tracing. Use a separate trace file for each benchmark arm.
+- **Valid values** Writable output file path. Unset disables tracing. Only serial generation writes this telemetry. Use a separate trace file for each benchmark arm.
 - **Legacy names and notes** FNX_DRAFT_TRACE
 - **Related settings** `env.fnx_draft_stop_iso`
 

@@ -50,6 +50,26 @@ class RuntimeSettingsTest(unittest.TestCase):
         self.assertEqual(cleared.active_recipe()["settings"]["strata_settings"]["shared_defaults"], {})
         self.assertNotIn("strata_settings", recipe["settings"])
 
+    def test_active_recipe_publishes_completed_snapshot_while_newer_update_waits(self):
+        recipe = {"settings": {}}
+        state = {"shared": {"temperature": 0.2}}
+        settings = RuntimeSettings({}, {"path": None, "state": state, "active_recipe": recipe}, dict)
+
+        def applied_temperature():
+            return settings.active_recipe()["settings"]["strata_settings"]["shared_defaults"]["temperature"]
+
+        settings.queue_shared({"temperature": 0.6})
+        with settings.request():
+            settings.queue_shared({"temperature": 0.9})
+            settings.complete()
+            self.assertEqual(applied_temperature(), 0.6)
+            self.assertTrue(settings.shared_status()["pending"])
+            with settings.request():
+                settings.complete()
+            settings.complete()  # An older in-flight request may also finish later.
+        self.assertEqual(applied_temperature(), 0.9)
+        self.assertFalse(settings.shared_status()["pending"])
+
     def test_state_only_replays_deferred_allowlisted_fields(self):
         self.assertEqual(startup_layer({"sampling.temperature": 0.4, "vram_reserve_mib": None, "lazy_load": True}),
                          {"sampling": {"temperature": 0.4}, "engine_options": {"--vram-reserve-mib": None},
