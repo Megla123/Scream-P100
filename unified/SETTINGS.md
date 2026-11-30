@@ -1697,6 +1697,16 @@ Update the Flash-Next split worker's routing preference while it runs.
 - **Legacy names and notes** FNX_ROUTE_PRIOR_FILE
 - **Related settings** `env.fnx_route_prior`
 
+### `env.ink2_engine_seconds`
+
+Limit the time a Megla HTTP request can use its inference slot.
+
+- **JSON paths** `settings.env.ink2_engine_seconds, profiles.<profile>.settings.env.ink2_engine_seconds`
+- **Command line** `--set 'env.ink2_engine_seconds=JSON'`
+- **Environment** `SP100_ENV__INK2_ENGINE_SECONDS`
+- **Valid values** Finite positive seconds. Defaults to 7200. Applies to streaming, buffered responses, and schema retries as one execution budget. Queue time has a separate limit.
+- **Legacy names and notes** INK2_ENGINE_SECONDS
+
 ### `env.fnx_clock_k`
 
 Set the Flash-Next GCLOCK expert-cache reference count limit.

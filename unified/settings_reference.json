@@ -1012,6 +1012,12 @@
       "values": "Path to a text file containing one number from 0 through 4. Live values are clamped to this range. A valid update of 0 disables the preference.",
       "related": ["env.fnx_route_prior"]
     },
+    "env.ink2_engine_seconds": {
+      "kind": "setting",
+      "summary": "Limit the time a Megla HTTP request can use its inference slot.",
+      "values": "Finite positive seconds. Defaults to 7200. Applies to streaming, buffered responses, and schema retries as one execution budget. Queue time has a separate limit.",
+      "related": []
+    },
     "env.fnx_clock_k": {
       "kind": "setting",
       "summary": "Set the Flash-Next GCLOCK expert-cache reference count limit.",

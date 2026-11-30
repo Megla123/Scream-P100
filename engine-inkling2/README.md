@@ -31,9 +31,11 @@ Streaming responses send SSE comments after 15 seconds without output, including
 Set `INK2_STREAM_TOOL_ARGUMENTS=1` on the server to enable incremental arguments for declared functions in the standard
 Inkling tool format. The default sends whole tool calls. Streaming and non-streaming clients can close their write side
 and keep reading the response. A connection reset can cancel queued or active work. An orderly write-side close can also
-come from a client still reading, so cancellation in that case depends on detecting a failed response write or reaching
-the request deadline. Rebuild `ink2_v1` or `ink2_1c` to enable native cancellation checks before queued socket requests start
-and between prefill chunks. The experimental `ink2_tpb` and `ink2_pp` builds run without these native checks.
+come from a client still reading. The server detects an ordinary disconnect when a response write fails. For a buffered
+reply, queued work can wait for the slot for up to one hour. Active execution has a separate deadline of 7,200 seconds by
+default, even when the engine continues sending progress. Set the server environment variable `INK2_ENGINE_SECONDS` to
+change the execution deadline. Rebuild `ink2_v1` or `ink2_1c` to enable native cancellation checks before queued socket
+requests start and between prefill chunks. The experimental `ink2_tpb` and `ink2_pp` builds run without these native checks.
 Run `python3 engine-inkling2/tools/stream_check.py` to verify the HTTP protocol and disconnect handling with a simulated engine.
 
 | Path | What |

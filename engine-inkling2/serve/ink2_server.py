@@ -150,7 +150,12 @@ LOG_EVERY = float(os.environ.get("INK2_LOG_EVERY", "60"))
 KEEPALIVE_SECONDS = 15
 POLL_SECONDS = 1
 QUEUE_SECONDS = 3600
-ENGINE_SECONDS = 7200
+try:
+    ENGINE_SECONDS = float(os.environ.get("INK2_ENGINE_SECONDS", "7200"))
+except ValueError:
+    ap.error("INK2_ENGINE_SECONDS must be a finite positive number")
+if not math.isfinite(ENGINE_SECONDS) or ENGINE_SECONDS <= 0:
+    ap.error("INK2_ENGINE_SECONDS must be a finite positive number")
 STREAM_TOOL_ARGUMENTS = os.environ.get("INK2_STREAM_TOOL_ARGUMENTS") == "1"
 
 
@@ -1739,7 +1744,7 @@ class H(BaseHTTPRequestHandler):
             engine_deadline = time.monotonic() + ENGINE_SECONDS
 
             def engine_service():
-                if stream and time.monotonic() >= engine_deadline:
+                if time.monotonic() >= engine_deadline:
                     raise TimeoutError("inference exceeded the execution deadline")
                 service()
 
@@ -1937,7 +1942,8 @@ class H(BaseHTTPRequestHandler):
                 except ClientDisconnected:
                     pass
                 return
-            return self._send(500, {"error": {"message": str(ex)}})
+            status = 504 if isinstance(ex, TimeoutError) else 500
+            return self._send(status, {"error": {"message": str(ex)}})
         finally:
             if acquired:
                 STATE.update(busy=False)

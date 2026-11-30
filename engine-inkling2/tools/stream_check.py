@@ -306,6 +306,35 @@ class Streaming(unittest.TestCase):
                     else:
                         self.assertEqual(json.load(response)["choices"][0]["message"]["content"], "x")
 
+    def test_nonstream_execution_deadline_applies_even_with_engine_progress(self):
+        self.ink.ENGINE_SECONDS = 0.24
+        for read_response in (True, False):
+            with self.subTest(read_response=read_response):
+                client = self.request(stream=False)
+                conn, _ = self.engine()
+                if not read_response:
+                    client.close()  # Normal TCP FIN, without abortive linger.
+                stop = threading.Event()
+
+                def send_progress():
+                    try:
+                        while not stop.wait(0.02):
+                            engine_record(conn, t=[self.ink.T_TEXT, ord("x")])
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+                progress = threading.Thread(target=send_progress, daemon=True)
+                progress.start()
+                try:
+                    if read_response:
+                        with client.getresponse() as response:
+                            self.assertEqual(response.status, 504)
+                            self.assertIn("execution deadline", json.load(response)["error"]["message"])
+                    self.assertEqual(conn.recv(1), b"")
+                finally:
+                    stop.set()
+                    progress.join(1)
+
     def test_abandoned_nonstream_request_leaves_queue(self):
         waiting = threading.Event()
         finished = threading.Event()
