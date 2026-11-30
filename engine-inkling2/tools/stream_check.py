@@ -330,7 +330,12 @@ class Streaming(unittest.TestCase):
                         with client.getresponse() as response:
                             self.assertEqual(response.status, 504)
                             self.assertIn("execution deadline", json.load(response)["error"]["message"])
-                    self.assertEqual(conn.recv(1), b"")
+                    try:
+                        received = conn.recv(1)
+                    except ConnectionResetError:
+                        # A progress record can still be unread when the server closes the engine socket.
+                        received = b""
+                    self.assertEqual(received, b"")
                 finally:
                     stop.set()
                     progress.join(1)
