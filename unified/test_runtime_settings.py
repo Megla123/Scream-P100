@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,11 @@ import unittest
 from runtime_settings import configured_reserves, read_state, RuntimeSettings, STARTUP_FIELDS, startup_layer, state_path
 
 
-STAGED = Path(__file__).resolve().parents[1] / "build-unified/unified/strata-terminal"
+BUILD_WORKER = Path(os.environ.get(
+    "SCREAM_TEST_WORKER", Path(__file__).resolve().parents[1] / "build-unified/scream-p100"))
+ADAPTER_RECORD = BUILD_WORKER.with_name("strata-terminal.path")
+STAGED = (ADAPTER_RECORD.parent / ADAPTER_RECORD.read_text(encoding="utf-8").strip()
+          if ADAPTER_RECORD.is_file() else BUILD_WORKER.parent / "unified/strata-terminal")
 
 
 class RuntimeSettingsTest(unittest.TestCase):
