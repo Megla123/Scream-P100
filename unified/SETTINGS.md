@@ -1697,6 +1697,82 @@ Update the Flash-Next split worker's routing preference while it runs.
 - **Legacy names and notes** FNX_ROUTE_PRIOR_FILE
 - **Related settings** `env.fnx_route_prior`
 
+### `env.fnx_clock_k`
+
+Set the Flash-Next GCLOCK expert-cache reference count limit.
+
+- **JSON paths** `settings.env.fnx_clock_k, profiles.<profile>.settings.env.fnx_clock_k`
+- **Command line** `--set 'env.fnx_clock_k=JSON'`
+- **Environment** `SP100_ENV__FNX_CLOCK_K`
+- **Valid values** Integer text from 1 to 63. Defaults to 1. Upstream UD-Q4_K_XL profiles use 3.
+- **Legacy names and notes** FNX_CLOCK_K
+- **Related settings** `env.fnx_expert_dyn_gib`
+
+### `env.fnx_qsa_stage`
+
+Stage Flash-Next QSA index keys in shared memory during prompt prefill.
+
+- **JSON paths** `settings.env.fnx_qsa_stage, profiles.<profile>.settings.env.fnx_qsa_stage`
+- **Command line** `--set 'env.fnx_qsa_stage=JSON'`
+- **Environment** `SP100_ENV__FNX_QSA_STAGE`
+- **Valid values** Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0.
+- **Legacy names and notes** FNX_QSA_STAGE
+- **Related settings** `env.fnx_clock_k`
+
+### `env.fnx_expert_dyn_gib`
+
+Set the Flash-Next VRAM expert-cache space eligible for dynamic replacement.
+
+- **JSON paths** `settings.env.fnx_expert_dyn_gib, profiles.<profile>.settings.env.fnx_expert_dyn_gib`
+- **Command line** `--set 'env.fnx_expert_dyn_gib=JSON'`
+- **Environment** `SP100_ENV__FNX_EXPERT_DYN_GIB`
+- **Valid values** Decimal GiB in text. Requires the RAM expert cache. Size this with FNX_EXPERT_RAM_GIB and available VRAM.
+- **Legacy names and notes** FNX_EXPERT_DYN_GIB
+- **Related settings** `env.fnx_clock_k`
+
+### `env.fnx_numa_ring`
+
+Choose NUMA placement for the Flash-Next pinned exchange buffers.
+
+- **JSON paths** `settings.env.fnx_numa_ring, profiles.<profile>.settings.env.fnx_numa_ring`
+- **Command line** `--set 'env.fnx_numa_ring=JSON'`
+- **Environment** `SP100_ENV__FNX_NUMA_RING`
+- **Valid values** 0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0.
+- **Legacy names and notes** FNX_NUMA_RING
+
+### `env.fnx_draft_stop_iso`
+
+Load a fitted Flash-Next MTP draft-stop rule.
+
+- **JSON paths** `settings.env.fnx_draft_stop_iso, profiles.<profile>.settings.env.fnx_draft_stop_iso`
+- **Command line** `--set 'env.fnx_draft_stop_iso=JSON'`
+- **Environment** `SP100_ENV__FNX_DRAFT_STOP_ISO`
+- **Valid values** Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability.
+- **Legacy names and notes** FNX_DRAFT_STOP_ISO
+- **Related settings** `env.fnx_draft_stop_iso_theta, env.fnx_draft_trace`
+
+### `env.fnx_draft_stop_iso_theta`
+
+Override the threshold in all loaded Flash-Next MTP draft-stop rules.
+
+- **JSON paths** `settings.env.fnx_draft_stop_iso_theta, profiles.<profile>.settings.env.fnx_draft_stop_iso_theta`
+- **Command line** `--set 'env.fnx_draft_stop_iso_theta=JSON'`
+- **Environment** `SP100_ENV__FNX_DRAFT_STOP_ISO_THETA`
+- **Valid values** Decimal probability text. Takes effect only with a valid loaded rule table.
+- **Legacy names and notes** FNX_DRAFT_STOP_ISO_THETA
+- **Related settings** `env.fnx_draft_stop_iso`
+
+### `env.fnx_draft_trace`
+
+Append Flash-Next MTP round telemetry for fitting a draft-stop rule.
+
+- **JSON paths** `settings.env.fnx_draft_trace, profiles.<profile>.settings.env.fnx_draft_trace`
+- **Command line** `--set 'env.fnx_draft_trace=JSON'`
+- **Environment** `SP100_ENV__FNX_DRAFT_TRACE`
+- **Valid values** Writable output file path. Unset disables tracing. Use a separate trace file for each benchmark arm.
+- **Legacy names and notes** FNX_DRAFT_TRACE
+- **Related settings** `env.fnx_draft_stop_iso`
+
 ### `env.fnx_noc_file`
 
 Update lane selection, expert DMA splitting and routing memo settings while the Flash-Next split worker runs.

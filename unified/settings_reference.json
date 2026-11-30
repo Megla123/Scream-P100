@@ -1012,6 +1012,61 @@
       "values": "Path to a text file containing one number from 0 through 4. Live values are clamped to this range. A valid update of 0 disables the preference.",
       "related": ["env.fnx_route_prior"]
     },
+    "env.fnx_clock_k": {
+      "kind": "setting",
+      "summary": "Set the Flash-Next GCLOCK expert-cache reference count limit.",
+      "values": "Integer text from 1 to 63. Defaults to 1. Upstream UD-Q4_K_XL profiles use 3.",
+      "related": [
+        "env.fnx_expert_dyn_gib"
+      ]
+    },
+    "env.fnx_qsa_stage": {
+      "kind": "setting",
+      "summary": "Stage Flash-Next QSA index keys in shared memory during prompt prefill.",
+      "values": "Use 0 for the original scorer or 1 for the staged scorer. Defaults to 0.",
+      "related": [
+        "env.fnx_clock_k"
+      ]
+    },
+    "env.fnx_expert_dyn_gib": {
+      "kind": "setting",
+      "summary": "Set the Flash-Next VRAM expert-cache space eligible for dynamic replacement.",
+      "values": "Decimal GiB in text. Requires the RAM expert cache. Size this with FNX_EXPERT_RAM_GIB and available VRAM.",
+      "related": [
+        "env.fnx_clock_k"
+      ]
+    },
+    "env.fnx_numa_ring": {
+      "kind": "setting",
+      "summary": "Choose NUMA placement for the Flash-Next pinned exchange buffers.",
+      "values": "0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0.",
+      "related": []
+    },
+    "env.fnx_draft_stop_iso": {
+      "kind": "setting",
+      "summary": "Load a fitted Flash-Next MTP draft-stop rule.",
+      "values": "Path to a fitted rule table. Unset disables the rule. A matching entry overrides the adaptive length planner and minimum draft probability.",
+      "related": [
+        "env.fnx_draft_stop_iso_theta",
+        "env.fnx_draft_trace"
+      ]
+    },
+    "env.fnx_draft_stop_iso_theta": {
+      "kind": "setting",
+      "summary": "Override the threshold in all loaded Flash-Next MTP draft-stop rules.",
+      "values": "Decimal probability text. Takes effect only with a valid loaded rule table.",
+      "related": [
+        "env.fnx_draft_stop_iso"
+      ]
+    },
+    "env.fnx_draft_trace": {
+      "kind": "setting",
+      "summary": "Append Flash-Next MTP round telemetry for fitting a draft-stop rule.",
+      "values": "Writable output file path. Unset disables tracing. Use a separate trace file for each benchmark arm.",
+      "related": [
+        "env.fnx_draft_stop_iso"
+      ]
+    },
     "env.fnx_noc_file": {
       "kind": "setting",
       "summary": "Update lane selection, expert DMA splitting and routing memo settings while the Flash-Next split worker runs.",
