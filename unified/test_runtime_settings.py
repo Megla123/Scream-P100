@@ -276,6 +276,31 @@ def http_fixture():
             assert invalid["error"]["code"] == "structured_output_failed"
             assert call("/settings")["pending"] is True
             assert call("/v1/recipe") == initial_recipe
+            from unittest.mock import MagicMock
+
+            write_json = server.RequestHandlerClass._json
+
+            def broken_write(handler, code, *args, **kwargs):
+                if code == 200 and handler.path in inference_requests:
+                    raise BrokenPipeError("fixture client disconnected")
+                return write_json(handler, code, *args, **kwargs)
+
+            inference_requests = {
+                "/v1/chat/completions": {"messages": [{"role": "user", "content": "ok"}]},
+                "/v1/messages": {"messages": [{"role": "user", "content": "ok"}], "max_tokens": 16},
+                "/v1/responses": {"input": "ok"},
+            }
+            with patch.object(server, "handle_error", MagicMock()), patch.object(
+                    server.RequestHandlerClass, "_json", broken_write):
+                for endpoint, body in inference_requests.items():
+                    try:
+                        call(endpoint, {"model": "m", **body})
+                    except http.client.RemoteDisconnected:
+                        pass
+                    else:
+                        raise AssertionError(f"{endpoint} did not propagate the write failure")
+                    assert call("/settings")["pending"] is True
+                    assert call("/v1/recipe") == initial_recipe
             engine.observed.clear()
             config.write_text('{"sampling":{"temperature":0.1}}', encoding="utf-8")
             configured = call("/config", {"set": {"sampling.temperature": 0.7}})
