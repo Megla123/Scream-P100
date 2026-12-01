@@ -1648,6 +1648,7 @@ __global__ void k_route_jobs(const float* logits, const float* bias, float wscal
     route_jobs<false>(logits, bias, wscale, topi, topw, jobs, {}, nullptr, nullptr, nullptr);
 }
 
+#if INK2_NC == 1
 // The one-row router has one block. Its lead thread owns both the ranked
 // expert list and the cache assignment, so the fill still uses a separate launch.
 __global__ void k_route_jobs_cached(const float* logits, const float* bias, float wscale, int* topi,
@@ -1655,6 +1656,8 @@ __global__ void k_route_jobs_cached(const float* logits, const float* bias, floa
                                     const uint8_t** gu, const uint8_t** dn) {
     route_jobs<true>(logits, bias, wscale, topi, topw, jobs, cache, stamp, gu, dn);
 }
+
+#endif
 
 // p4f: the writing path's attention (T = 1) by KV head: a block = one of the card's KV heads and KC2 keys, for its 3 query heads at once
 // (K and V rows read once); 8 lanes a key (16 dims each, two 16-byte loads), 4 keys a warp at a time, the 3 dots reduced over the 8

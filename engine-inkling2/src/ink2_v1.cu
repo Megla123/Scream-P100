@@ -1776,9 +1776,11 @@ struct Engine {
         else if (stare) gemv32(K, L.gate_inp, NE, N, K.FN, N, K.lg, NE, T);
         else k_gemv32_rows<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);
         if (f2r) {
+#if INK2_NC == 1
         } else if (cache_in_router) {
             k_route_jobs_cached<<<1, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw, K.jobs,
                                                    L.ec, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
+#endif
         } else if (fz) {
             k_route_jobs<<<T, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw, K.jobs);
         } else {
