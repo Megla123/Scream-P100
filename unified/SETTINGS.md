@@ -1539,7 +1539,7 @@ Select sampling for a Megla request recovering from a tool loop.
 - **JSON paths** `settings.env.ink2_loop_resample, profiles.<profile>.settings.env.ink2_loop_resample`
 - **Command line** `--set 'env.ink2_loop_resample=JSON'`
 - **Environment** `SP100_ENV__INK2_LOOP_RESAMPLE`
-- **Valid values** 0 retains the request's sampler settings, 1 (default) uses temperature 1 and a fixed seed with the configured note, and 2 can sample before adding the note. The shared sampler uses its supported top-k limit.
+- **Valid values** 0 retains the request's sampler settings, 1 (default) uses temperature 1, the configured loop min-p, and a fixed seed with the configured note, and 2 can sample before adding the note. The shared sampler uses its supported top-k limit.
 - **Legacy names and notes** INK2_LOOP_RESAMPLE
 - **Related settings** `env.ink2_loop_call`
 
@@ -1553,6 +1553,17 @@ Set the fixed Megla tool-loop recovery seed.
 - **Valid values** Nonnegative integer up to 9223372036854775807. Default 20261130. Used when loop resampling is enabled.
 - **Legacy names and notes** INK2_LOOP_SEED
 - **Related settings** `env.ink2_loop_call`
+
+### `env.ink2_loop_minp`
+
+Set min-p for Megla tool-loop recovery sampling.
+
+- **JSON paths** `settings.env.ink2_loop_minp, profiles.<profile>.settings.env.ink2_loop_minp`
+- **Command line** `--set 'env.ink2_loop_minp=JSON'`
+- **Environment** `SP100_ENV__INK2_LOOP_MINP`
+- **Valid values** Integer in thousandths. Default 50, equivalent to min-p 0.05. Zero disables the cutoff. Used when loop resampling is enabled.
+- **Legacy names and notes** INK2_LOOP_MINP
+- **Related settings** `env.ink2_loop_resample`
 
 ### `env.ink2_loop_collapse`
 
@@ -1638,7 +1649,7 @@ Run a Megla response without tools when a loop persists.
 - **JSON paths** `settings.env.ink2_loop_last, profiles.<profile>.settings.env.ink2_loop_last`
 - **Command line** `--set 'env.ink2_loop_last=JSON'`
 - **Environment** `SP100_ENV__INK2_LOOP_LAST`
-- **Valid values** Nonnegative integer repetition threshold for repeated calls. Default 6. Zero disables this fallback. Multi-step cycles use a three-round threshold when enabled.
+- **Valid values** Nonnegative integer repetition threshold for repeated calls. Default 0, which disables this fallback. Multi-step cycles use a three-round threshold when enabled.
 - **Legacy names and notes** INK2_LOOP_LAST
 - **Related settings** `env.ink2_loop_call`
 
