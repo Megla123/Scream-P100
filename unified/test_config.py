@@ -841,6 +841,8 @@ class ProfilesTest(unittest.TestCase):
 class LaunchTest(unittest.TestCase):
     @unittest.skipUnless(BUILT_WORKER.is_file(), "build the unified native executable first")
     def test_staged_runtime_can_be_moved(self):
+        if not (BUILT_WORKER.parent / "cmake_install.cmake").is_file():
+            self.skipTest("relocation from a fresh CMake install requires the build-tree executable")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             first, moved = root / "first prefix", root / "moved prefix"
@@ -939,11 +941,14 @@ class LaunchTest(unittest.TestCase):
             self.assertIn(f"gguf: cannot open {model}", disabled.stdout + disabled.stderr)
             self.assertIn("--mtp is required when --spec is above 0", enabled.stderr)
 
-    def test_staged_inkling_planner_keeps_explicit_native_selection(self):
+    def staged_terminal(self):
         recorded = BUILT_WORKER.parent / "strata-terminal.path"
         if not recorded.is_file():
             self.skipTest("the staged Strata adapter has not been built")
-        terminal = Path(recorded.read_text().strip())
+        return (recorded.parent / recorded.read_text().strip()).resolve()
+
+    def test_staged_inkling_planner_keeps_explicit_native_selection(self):
+        terminal = self.staged_terminal()
         check = """
 from unittest.mock import patch
 from serve import inkling_kind
@@ -965,10 +970,7 @@ with patch.object(inkling_kind, 'probe', return_value={'drafter':'dspark', 'spec
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_staged_inkling_probe_uses_the_worker_directory(self):
-        recorded = BUILT_WORKER.parent / "strata-terminal.path"
-        if not recorded.is_file():
-            self.skipTest("the staged Strata adapter has not been built")
-        terminal = Path(recorded.read_text().strip())
+        terminal = self.staged_terminal()
         check = """
 from pathlib import Path
 import sys
@@ -998,10 +1000,7 @@ assert '--vision' in inkling_kind.engine_args(cfg, str(worker), announce=False)
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_staged_strata_projector_is_resident_even_with_lazy_text(self):
-        recorded = BUILT_WORKER.parent / "strata-terminal.path"
-        if not recorded.is_file():
-            self.skipTest("the staged Strata adapter has not been built")
-        terminal = Path(recorded.read_text().strip())
+        terminal = self.staged_terminal()
         check = """
 from pathlib import Path
 import json
@@ -1055,10 +1054,7 @@ with TemporaryDirectory(prefix="strata-projector-check-") as directory:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_staged_split_planner_keeps_native_draft_and_batch_flags(self):
-        recorded = BUILT_WORKER.parent / "strata-terminal.path"
-        if not recorded.is_file():
-            self.skipTest("the staged Strata adapter has not been built")
-        terminal = Path(recorded.read_text().strip())
+        terminal = self.staged_terminal()
         check = """
 from unittest.mock import patch
 from serve import server
@@ -1082,16 +1078,14 @@ with patch.object(server.drafting, 'apply', side_effect=AssertionError('layer dr
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_strata_native_reuses_imported_worker_arguments_and_directory(self):
-        recorded = BUILT_WORKER.parent / "strata-terminal.path"
-        if not recorded.is_file():
-            self.skipTest("the staged Strata argument resolver has not been built")
+        terminal = self.staged_terminal()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             worker = root / "worker"
             worker.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
                               "print(json.dumps([sys.argv[1:], os.getcwd(), os.environ['STRATA_TEST_WORKER']]))\n")
             worker.chmod(0o755)
-            (root / recorded.name).write_text(recorded.read_text())
+            (root / "strata-terminal.path").write_text(f"{terminal}\n")
             run = root / "strata.json"
             args = ["--native", "relative.strata", "--slots", "4", "--kv-dtype", "fp8", "--ctx", "1024", "--temp", "0.1"]
             run.write_text(json.dumps({"cwd": str(root), "args": [*args, "--threads", "2"],
@@ -1111,15 +1105,13 @@ with patch.object(server.drafting, 'apply', side_effect=AssertionError('layer dr
             self.assertEqual(defaults, "1.0 64 0.0 1.0 0.0 0.0 64 0".split())
 
     def test_native_flash_layer_saved_seed_can_be_overridden_or_removed(self):
-        recorded = BUILT_WORKER.parent / "strata-terminal.path"
-        if not recorded.is_file():
-            self.skipTest("the staged Strata argument resolver has not been built")
+        terminal = self.staged_terminal()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             worker = root / "worker"
             worker.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
             worker.chmod(0o755)
-            (root / recorded.name).write_text(recorded.read_text())
+            (root / "strata-terminal.path").write_text(f"{terminal}\n")
             run = root / "strata.json"
             run.write_text(json.dumps({"args": ["--seed", "71", "--greedy"]}))
             command = [sys.executable, LAUNCHER, "--profile", "qwen-flash-next-3.8-strata", "--mode", "native",
