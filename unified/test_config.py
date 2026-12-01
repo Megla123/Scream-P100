@@ -176,8 +176,10 @@ class CompatibilityProfilesTest(unittest.TestCase):
         defaults, _ = resolve(cookbook, {}, {})
         self.assertEqual(defaults["env"]["INK2_LOOP_MINP"], "50")
         self.assertEqual(defaults["env"]["INK2_LOOP_LAST"], "0")
-        legacy, _ = resolve(cookbook, {}, {"INK2_LOOP_MINP": "123"})
-        self.assertEqual(legacy["env"]["INK2_LOOP_MINP"], "123")
+        legacy, _ = resolve(cookbook, {}, {"INK2_LOOP_MINP": "123", "INK2_LOOP_BAN": "0",
+                                           "INK2_LOOP_RESAMPLE": "2", "IRRELEVANT_PROCESS_SETTING": "ignored"})
+        self.assertEqual(legacy["env"], {"INK2_LOOP_MINP": "123", "INK2_LOOP_LAST": "0",
+                                         "INK2_LOOP_BAN": "0", "INK2_LOOP_RESAMPLE": "2"})
         settings, _ = resolve(cookbook, {"env": {"ink2_loop_minp": "25"}},
                               {"SP100_ENV__INK2_LOOP_MINP": "75"})
         self.assertEqual(settings["env"]["INK2_LOOP_MINP"], "25")

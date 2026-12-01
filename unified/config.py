@@ -73,6 +73,12 @@ NATIVE_ENV_FLAGS = {
 }
 MEGLA_LOOP_ENV = {"INK2_LOOP_MINP": "50", "INK2_LOOP_LAST": "0"}
 BACKEND_STARTUP_ENV = {
+    "ink2_v1": {
+        *MEGLA_LOOP_ENV,
+        "INK2_LOOP_BAN", "INK2_LOOP_CALL", "INK2_LOOP_CALL_NOTE", "INK2_LOOP_COLLAPSE",
+        "INK2_LOOP_CYCLE_MAX", "INK2_LOOP_RESAMPLE", "INK2_LOOP_SEED", "INK2_LOOP_SIG",
+        "INK2_LOOP_USER", "INK2_LOOP_USER_MSG", "INK2_THINK_ONCE",
+    },
     "strata-split": {"FNX_SSD_EXPERTS", "FNX_SSD_RAM_GIB", "FNX_SSD_AHEAD", "FNX_SSD_THREADS", "FNX_SSD_COPIERS"},
 }
 SAMPLING_ORDER = (
@@ -256,7 +262,7 @@ def validate_settings(values):
     drafter = values["inkling_drafter"]
     if backend == "ink2_v1":
         for name, limit in (("INK2_LOOP_MINP", 999), ("INK2_LOOP_LAST", None)):
-            value = values["env"][name]
+            value = values["env"].get(name)
             if value is None:
                 continue
             try:
@@ -656,7 +662,7 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
               for key in DEFAULTS if key not in MAP_SETTINGS}
     one_card = include_device_defaults and values["backend"] == "ink2_v1" and values["inkling_cards"] == 1
     internal = DEFAULTS
-    if values["backend"] == "ink2_v1":
+    if include_device_defaults and values["backend"] == "ink2_v1":
         internal = {**DEFAULTS, "env": {**MEGLA_LOOP_ENV, **(MEGLA_ONE_CARD_ENV if one_card else {})}}
     if one_card and controls["legacy_names"]:
         # The one-card wrapper uses its defaults for empty ambient values.
