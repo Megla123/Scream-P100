@@ -134,7 +134,8 @@ def clean_url(match):
 def recipe_metadata(value, *, environment=False):
     if isinstance(value, dict):
         return {key: recipe_metadata(item, environment=key.casefold() == "env") for key, item in value.items()
-                if not credential_name(key, environment=environment)}
+                if not credential_name(key, environment=environment)
+                and not (key.casefold() == "headers" and isinstance(item, dict))}
     if isinstance(value, list):
         result = []
         pending = False

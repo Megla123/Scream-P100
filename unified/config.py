@@ -71,6 +71,9 @@ NATIVE_ENV_FLAGS = {
         "STRATA_INK_SPEC_PLAIN": ("--draft-plain",),
     },
 }
+BACKEND_STARTUP_ENV = {
+    "strata-split": {"FNX_SSD_EXPERTS", "FNX_SSD_RAM_GIB", "FNX_SSD_AHEAD", "FNX_SSD_THREADS", "FNX_SSD_COPIERS"},
+}
 SAMPLING_ORDER = (
     "temperature", "top_p", "top_k", "min_p", "repetition_penalty", "frequency_penalty",
     "presence_penalty", "penalty_last_n", "seed",
@@ -669,6 +672,7 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
     declared_env = {option_key("env", name) for layer in (*config_layers, cli)
                     for name in mapping(layer.get("env", {}), "env")}
     declared_env.update(internal["env"])
+    declared_env.update(BACKEND_STARTUP_ENV.get(values["backend"], ()) if isinstance(values["backend"], str) else ())
     native_aliases = worker_launcher_aliases(values["backend"])
     inherited = {key: ambient[key] for key in (declared_env | bindings.keys()) & ambient.keys()
                  if key not in native_aliases and key not in LAUNCHER_ENV}

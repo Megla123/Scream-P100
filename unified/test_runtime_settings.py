@@ -234,6 +234,17 @@ def http_fixture():
                 }.items():
                     call(f"/v1/{endpoint}", {"model": "m", **request}, status=429)
                     assert call("/settings")["pending"] is True
+            with svc.runtime_settings.request(), patch.object(svc.parser_cls, "finish",
+                                                             side_effect=ValueError("parser finalization failed")):
+                try:
+                    list(svc.run(tok.encode("test"), False, [], 16, {}, Event()))
+                except ValueError as exc:
+                    assert str(exc) == "parser finalization failed"
+                else:
+                    raise AssertionError("expected parser finalization to fail")
+            assert call("/settings")["pending"] is True
+            assert call("/v1/recipe") == initial_recipe
+            engine.observed.clear()
             config.write_text('{"sampling":{"temperature":0.1}}', encoding="utf-8")
             configured = call("/config", {"set": {"sampling.temperature": 0.7}})
             assert configured["changed"] == ["sampling.temperature"]
@@ -319,6 +330,9 @@ def applied_worker_fixture():
                                   "args": ["--native", "fallback.gguf", "--max-context", "2048", "--spec", "0",
                                            "--api-key", "fixture-secret", "--block", "7"],
                                   "drafting": "auto",
+                                  "mcp_servers": {"example": {"url": "https://example.test/mcp", "headers": {
+                                      "Cookie": "fixture-secret", "X-Session-Token": "fixture-secret",
+                                  }}},
                                   "env": {"FEATURE": "on", "STRATA_TELEMETRY_KEY": "fixture-secret"}}}
         with patch.object(adapter, "apply_saved_tuning",
                           side_effect=lambda original: {**original, "args": [*original["args"], "--batch", "2"],
@@ -359,6 +373,9 @@ def applied_worker_fixture():
                     snapshot = active()
                     assert "fixture-secret" not in json.dumps(snapshot)
                     assert "UNRELATED_PROCESS_VALUE" not in json.dumps(snapshot)
+                    assert snapshot["settings"]["strata_settings"]["mcp_servers"] == {
+                        "example": {"url": "https://example.test/mcp"},
+                    }
                     path = Path(temp) / f"fallback-{int(lazy)}.json"
                     import_profile(path, snapshot, "replay", None)
                     restored, _ = resolve(read_document(path), {"profile": "replay"}, {})

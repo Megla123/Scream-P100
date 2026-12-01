@@ -104,6 +104,19 @@ class ProfileExchangeTest(unittest.TestCase):
                 self.assertEqual(resolved["settings"], settings)
                 self.assertEqual(resolved["ingredients"], data["ingredients"])
 
+    def test_create_recipe_preserves_recognized_legacy_ssd_settings(self):
+        recipe = self.root / "ssd-recipe.json"
+        self.invoke("--backend", "strata-split", "--legacy-names", "--create-recipe", recipe,
+                    FNX_SSD_EXPERTS="1", FNX_SSD_RAM_GIB="9.5", FNX_UNRELATED="private")
+        env = json.loads(recipe.read_text())["settings"]["env"]
+        self.assertEqual(env["FNX_SSD_EXPERTS"], "1")
+        self.assertEqual(env["FNX_SSD_RAM_GIB"], "9.5")
+        self.assertNotIn("FNX_UNRELATED", env)
+        cookbook = self.root / "ssd-cookbook.json"
+        self.invoke("--cookbook", cookbook, "--import-recipe", recipe, "--recipe", "active")
+        resolved = self.invoke("--cookbook", cookbook, "--recipe", "active", "--print-settings")
+        self.assertEqual(json.loads(resolved.stdout)["settings"]["env"], env)
+
     def test_create_recipe_excludes_credentials_and_unrelated_environment(self):
         cookbook = self.put("credential-settings.json", {"profile": "site", "profiles": {"site": {
             "ingredients": {
@@ -113,7 +126,10 @@ class ProfileExchangeTest(unittest.TestCase):
                 "services": {"notifications": {"run": ["curl -H 'Authorization: Bearer fixture-h' https://example.test"]}},
             },
             "settings": {"backend": "strata", "server_options": {"api_key": "fixture-c", "no_api_key": False},
-                         "strata_settings": {"telemetry_read_key": "fixture-d", "model_name": "local"},
+                         "strata_settings": {"telemetry_read_key": "fixture-d", "model_name": "local",
+                             "mcp_servers": {"example": {"url": "https://example.test/mcp", "headers": {
+                                 "Cookie": "fixture-j", "X-Session-Token": "fixture-k",
+                             }}}},
                          "env": {"STRATA_API_KEY": "fixture-e", "FEATURE": "on"}},
         }}})
         recipe = self.root / "credential-snapshot.json"
@@ -125,7 +141,9 @@ class ProfileExchangeTest(unittest.TestCase):
         data = json.loads(serialized)
         self.assertEqual(data["settings"]["env"], {"FEATURE": "on"})
         self.assertEqual(data["settings"]["server_options"], {"--no-api-key": False})
-        self.assertEqual(data["settings"]["strata_settings"], {"model_name": "local"})
+        self.assertEqual(data["settings"]["strata_settings"], {
+            "model_name": "local", "mcp_servers": {"example": {"url": "https://example.test/mcp"}},
+        })
         self.assertEqual(data["ingredients"]["model"]["source"]["url"], "https://example.test/weights?revision=main")
 
         result = self.invoke("--create-recipe", recipe, check=False)

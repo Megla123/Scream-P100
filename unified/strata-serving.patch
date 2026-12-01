@@ -863,15 +863,6 @@ diff --git a/serve/server.py b/serve/server.py
                                      detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                      if forced_text:     # a forced call (tool_choice): its opening again, read as
                                          for ev in cut(parser.feed(forced_text)):     # if the model had written it
-@@ -6577,6 +6732,8 @@
-                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
-                               "strata-<model>.json; 0 turns this off). If a new request with a short prompt does the "
-                               "same, restart the server and report it (#606)", flush=True)
-+                    if self.runtime_settings and not cancel.is_set():
-+                        self.runtime_settings.complete()
-                 except GpuBusy:
-                     # #3040 (PR #5044's approach): a batch engine can use up its BGEN retries before it has admitted this
-                     # request.  The monitor keeps an error row, but it is not a completed generation: no prompt tokens
 @@ -6699,7 +6856,7 @@
              if emb:
                  Path(emb).unlink(missing_ok=True)
@@ -881,6 +872,14 @@ diff --git a/serve/server.py b/serve/server.py
                  answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
                  yield "event", ev
          for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
+@@ -6784,5 +6939,7 @@
+                 # never ran for it, and a cut by max tokens would only meet the same cap again.
+                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
++        if self.runtime_settings and done["finish"] in ("stop", "length") and not cancel.is_set():
++            self.runtime_settings.complete()
+         yield "done", done
+ 
+ 
 @@ -7751,14 +7908,31 @@
              if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                  if self._authorized():

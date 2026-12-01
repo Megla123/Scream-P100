@@ -275,7 +275,7 @@ The Active Recipe reports the launch settings and Strata's applied shared reques
 
 For Strata, the Active Recipe includes the worker that started, its effective arguments, and the settings applied by startup tuning. If the split worker falls back to the layer worker, the Active Recipe reports that layer worker after it starts. The captured settings can be imported without the original Strata run configuration file.
 
-Resolved Recipe file and API outputs omit credential fields and unrelated process environment. They can contain local model and auxiliary file paths. Keep the referenced files available and supply any required credentials separately when importing. An existing file is preserved if `--create-recipe` is given its path.
+Resolved Recipe file and API outputs omit credential fields, custom HTTP header mappings, and unrelated process environment. Custom headers can carry credentials under arbitrary names. They can contain local model and auxiliary file paths. Keep the referenced files available and supply any required credentials separately when importing. An existing file is preserved if `--create-recipe` is given its path.
 
 ## Setting precedence
 
