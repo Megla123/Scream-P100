@@ -966,7 +966,7 @@ with patch.object(inkling_kind, 'probe', return_value={'drafter':'dspark', 'spec
     assert '--gpus' not in args and args.count('--draft-beam') == 1, args
     assert args[args.index('--draft-beam')+1] == '2', args
 """
-        result = subprocess.run([sys.executable, "-c", check], cwd=terminal, capture_output=True, text=True, timeout=10)
+        result = subprocess.run([sys.executable, "-E", "-c", check], cwd=terminal, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_staged_inkling_probe_uses_the_worker_directory(self):
@@ -995,7 +995,7 @@ assert '--vision' in inkling_kind.engine_args(cfg, str(worker), announce=False)
             worker.write_text("#!/bin/sh\n[ -f \"$2\" ] && [ -f \"$4\" ] || exit 1\n"
                               "printf 'arch=inkling2_loop images=1\\n'\n", encoding="utf-8")
             worker.chmod(0o700)
-            result = subprocess.run([sys.executable, "-c", check, root], cwd=terminal,
+            result = subprocess.run([sys.executable, "-E", "-c", check, root], cwd=terminal,
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1050,7 +1050,7 @@ with TemporaryDirectory(prefix="strata-projector-check-") as directory:
     assert service.unload() == "not loaded"
     assert not vision.alive()
 """
-        result = subprocess.run([sys.executable, "-c", check], cwd=terminal, capture_output=True, text=True, timeout=10)
+        result = subprocess.run([sys.executable, "-E", "-c", check], cwd=terminal, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_staged_split_planner_keeps_native_draft_and_batch_flags(self):
@@ -1074,7 +1074,7 @@ with patch.object(server.drafting, 'apply', side_effect=AssertionError('layer dr
     args = server.engine_args(off, cfg['exe'], announce=False)
     assert args == ['--native', 'model.gguf', '--spec', '0', '--vision', '--batch', '6'], args
 """
-        result = subprocess.run([sys.executable, "-c", check], cwd=terminal, capture_output=True, text=True, timeout=10)
+        result = subprocess.run([sys.executable, "-E", "-c", check], cwd=terminal, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_strata_native_reuses_imported_worker_arguments_and_directory(self):
