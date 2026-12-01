@@ -126,9 +126,11 @@ def http_fixture():
     from config import read_document, resolve
     from profile_exchange import import_profile
     from serve import runconfig
-    from serve.frontend import ChatTemplate
+    from serve.frontend import ChatTemplate, Event as OutputEvent, ToolCall
     from serve.server import ByteTokenizer, MockEngine, QueueWaitExpired, Service, serve, startup_tuning
+    from serve.server import McpCancelled, run_with_mcp
     from serve.server_parts.http_api import clean_shared_defaults
+    from types import SimpleNamespace
     from unittest.mock import patch
 
     assert STARTUP_FIELDS == frozenset(runconfig.SPEC)
@@ -242,6 +244,36 @@ def http_fixture():
                     assert str(exc) == "parser finalization failed"
                 else:
                     raise AssertionError("expected parser finalization to fail")
+            assert call("/settings")["pending"] is True
+            assert call("/v1/recipe") == initial_recipe
+            real_run = svc._run
+
+            def with_tool(*args, **kwargs):
+                for kind, event in real_run(*args, **kwargs):
+                    if kind == "done":
+                        yield "event", OutputEvent("tool_call", call=ToolCall("external", {}))
+                    yield kind, event
+
+            def cancel_tool(*_args):
+                raise McpCancelled()
+
+            hub = SimpleNamespace(settings={"max_rounds": 1}, routes=dict, call=cancel_tool)
+            with svc.runtime_settings.request(), patch.object(svc, "_run", side_effect=with_tool):
+                events = list(run_with_mcp(svc, hub, [], [], {}, tok.encode("test"), False,
+                                           16, 16, {}, Event(), {"external"}))
+            assert events[-1][0] == "done" and events[-1][1]["finish"] == "cancel"
+            assert call("/settings")["pending"] is True
+            assert call("/v1/recipe") == initial_recipe
+            invalid = call("/v1/chat/completions", {
+                "model": "m", "messages": [{"role": "user", "content": "Return JSON"}],
+                "response_format": {"type": "json_object"},
+            }, status=502)
+            assert invalid["error"]["code"] == "structured_output_failed"
+            invalid = call("/v1/responses", {
+                "model": "m", "input": "Return JSON",
+                "text": {"format": {"type": "json_object"}},
+            }, status=502)
+            assert invalid["error"]["code"] == "structured_output_failed"
             assert call("/settings")["pending"] is True
             assert call("/v1/recipe") == initial_recipe
             engine.observed.clear()

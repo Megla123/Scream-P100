@@ -265,20 +265,20 @@ diff --git a/serve/server.py b/serve/server.py
          if len(f) >= 11:                                  # decode hit rate fields
              self.last.update(hits=int(f[9]), lookups=int(f[10]))
          if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-@@ -1398,6 +1413,13 @@
+@@ -1397,6 +1412,13 @@
+         if getattr(self, "split_engine", False) or getattr(self, "hy4_engine", False) or getattr(self, "inkling_engine", False) or prompt_len <= orig_len:
              return ""
          return f" pen_from={orig_len - 1}"
-
++
 +    def inkling_lookup_key(self, sampling: dict) -> str:
 +        limit = getattr(self, "info", {}).get("lookup")
 +        lookup = sampling.get("lookup")
 +        if getattr(self, "inkling_engine", False) and type(limit) is int and limit > 0 and type(lookup) is int:
 +            return f" lookup={max(0, min(lookup, limit))}"
 +        return ""
-+
+ 
      @staticmethod
      def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False) -> str:
-         keys = ""
 @@ -1717,6 +1739,8 @@
                          self.last["prompt_ms"] = (self.last.get("prompt_ms") or 0.0) + float(value)
                      except ValueError:
@@ -298,7 +298,7 @@ diff --git a/serve/server.py b/serve/server.py
          # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
 @@ -2121,11 +2146,14 @@
          prompt, left = list(ids), int(max_new)
-
+ 
          def leg_keys() -> str:
 -            """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
 -            once </think> is in `out` the hold is over and no key goes."""
@@ -338,7 +338,7 @@ diff --git a/serve/server.py b/serve/server.py
                  raise ValueError("prefill_only is a text prompt and max_new 0")
 @@ -3126,6 +3157,8 @@
          return Path(tempfile.mkdtemp(prefix="strata-vision-"))
-
+ 
      def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
 +        self.inkling_embeddings = cfg.get("inkling_embeddings") is True
 +        self.embedding_width = 0
@@ -390,12 +390,12 @@ diff --git a/serve/server.py b/serve/server.py
          # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
 -        words = line.split()
          self.reader = words[2] if len(words) > 2 else None
-
+ 
      #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
 @@ -3373,7 +3412,7 @@
                  if said <= self.STRAY_KEEP:
                      print(f"[strata] the image encoder printed on its output, not an answer: {stray[:200]}", flush=True)
-
+ 
 -    def _readline(self, timeout: float, what: str) -> str:
 +    def _readline(self, timeout: float, what: str, cancel=None) -> str:
          """One line from the encoder, waiting at most `timeout` s (#1317).  On a timeout the encoder is killed, so the
@@ -403,7 +403,7 @@ diff --git a/serve/server.py b/serve/server.py
          proc = self.proc
 @@ -3386,14 +3425,26 @@
                  got.put("")
-
+ 
          threading.Thread(target=read, daemon=True).start()
 -        try:
 -            return got.get(timeout=timeout)
@@ -432,7 +432,7 @@ diff --git a/serve/server.py b/serve/server.py
 +                except OSError:
 +                    pass
 +                raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
-
+ 
      def alive(self) -> bool:
          return self.proc is not None and not self.stopped and self.proc.poll() is None
 @@ -3539,10 +3590,11 @@
@@ -443,7 +443,7 @@ diff --git a/serve/server.py b/serve/server.py
 +            opts = {"cancel": cancel} if getattr(self, "inkling_embeddings", False) else {}
 +            out.append(self.encode(src, keep=[p for p, _ in out], **opts))
          return out
-
+ 
 -    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
 +    def encode(self, source: str | bytes, keep=(), cancel=None) -> tuple[Path, int]:
          """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
@@ -497,8 +497,8 @@ diff --git a/serve/server.py b/serve/server.py
                  held = {str(p) for p in keep} | {str(out)}
 @@ -3628,6 +3695,11 @@
          shutil.rmtree(self.dir, ignore_errors=True)
-
-
+ 
+ 
 +def scream_split_worker(cfg: dict, exe: str | None = None) -> bool:
 +    # The launch alias identifies the Scream split worker and its separate options.
 +    return cfg.get("scream_backend") == "strata-split" and Path(exe or cfg.get("exe") or "").name == "strata-split-2"
@@ -571,8 +571,8 @@ diff --git a/serve/server.py b/serve/server.py
 +    args = conversation_cache_min_tokens_args(args, capability_file)
 +    args = conversation_cache_budget_args(args, capability_file, announce)
 +    return draft_costs_args(cfg, learned_profile_args(cfg, args), capability_file)
-
-
+ 
+ 
  CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
 @@ -4108,6 +4192,10 @@
      """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
@@ -646,7 +646,7 @@ diff --git a/serve/server.py b/serve/server.py
 +        for device, value in self._device_reserves().items():
 +            self.engine.vram(value + extra, device=device)
 +        return out
-
+ 
      def _engine_has_vram_command(self) -> bool:
          """Does the running engine know the VRAM command?  The Strata engine says so in its INFO line (vram_elastic=0 or 1, every engine
 @@ -4827,7 +4941,7 @@
@@ -706,9 +706,9 @@ diff --git a/serve/server.py b/serve/server.py
 +                else:
 +                    if self.runtime_settings:
 +                        self.runtime_settings.mark_reserve_applied(value, device)
-
+ 
      vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
-
+ 
 @@ -5132,12 +5262,12 @@
              self.engine._ctl_held = True                 # engine.vram() below must not wait for the lines this call holds
          try:
@@ -748,7 +748,7 @@ diff --git a/serve/server.py b/serve/server.py
 @@ -5257,9 +5389,20 @@
                      print(f"[strata] idle unload: {e}", flush=True)
          threading.Thread(target=loop, daemon=True).start()
-
+ 
 +    @property
 +    def shared(self):
 +        return self.runtime_settings.shared() if self.runtime_settings else self._shared
@@ -814,7 +814,39 @@ diff --git a/serve/server.py b/serve/server.py
                  write_temporary(combined, [p for p, _ in encoded])
          auto_prefix = False
          inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
-@@ -6056,9 +6204,12 @@
+@@ -5986,7 +6134,7 @@
+         return now
+ 
+     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
++            declared_only=False, deferred=False, *, publish_settings=True) -> Iterator[tuple[str, object]]:
+         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
+         ka = self.keep_awake
+         if ka is not None:
+@@ -6002,15 +6150,20 @@
+                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
+                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
+                 counted = True
+-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
++            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
++                                 publish_settings=publish_settings)
+         finally:
+             if counted:
+                 gate.release(getattr(cancel, "_strata_key", None))
+             if ka is not None:
+                 ka.release()
+ 
++    def complete_generation(self, done, cancel):
++        if self.runtime_settings and done["finish"] in ("stop", "length") and not cancel.is_set():
++            self.runtime_settings.complete()
++
+     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
++             declared_only=False, deferred=False, *, publish_settings=True) -> Iterator[tuple[str, object]]:
+         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
+         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
+@@ -6056,9 +6209,12 @@
                      print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                            f"the answer (budget {budget})", flush=True)
                  budget = max(1, max_new - reserve)
@@ -830,7 +862,7 @@ diff --git a/serve/server.py b/serve/server.py
          inkling_special_ids = None
          if self.inkling and hasattr(parser, "feed_token"):
              types = getattr(self.tok, "token_types", None)
-@@ -6069,6 +6220,7 @@
+@@ -6069,6 +6225,7 @@
                      if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                  }
          detok, n, finish = Detokenizer(self.tok), 0, "length"
@@ -838,7 +870,7 @@ diff --git a/serve/server.py b/serve/server.py
          run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
          thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
          stop_list = stop_strings(sampling)
-@@ -6404,6 +6556,12 @@
+@@ -6404,6 +6561,12 @@
                                    "reads its prompt from the start", flush=True)
                              finish = "length"
                              break
@@ -851,7 +883,7 @@ diff --git a/serve/server.py b/serve/server.py
                          if recover_prompt is not None and not cancel.is_set() and n < max_new:
                              recovery_count += 1
                              # Only the two settings that keep the same words coming are raised (temperature to at
-@@ -6509,10 +6667,7 @@
+@@ -6509,10 +6672,7 @@
                                            flush=True)
                                      max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                      prompt = prompt + seg + extra
@@ -863,7 +895,7 @@ diff --git a/serve/server.py b/serve/server.py
                                      detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                      if forced_text:     # a forced call (tool_choice): its opening again, read as
                                          for ev in cut(parser.feed(forced_text)):     # if the model had written it
-@@ -6699,7 +6856,7 @@
+@@ -6699,7 +6859,7 @@
              if emb:
                  Path(emb).unlink(missing_ok=True)
          if not parser_done:
@@ -872,15 +904,43 @@ diff --git a/serve/server.py b/serve/server.py
                  answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
                  yield "event", ev
          for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
-@@ -6784,5 +6939,7 @@
+@@ -6783,6 +6943,8 @@
+                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                  # never ran for it, and a cut by max tokens would only meet the same cap again.
                  done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
-+        if self.runtime_settings and done["finish"] in ("stop", "length") and not cancel.is_set():
-+            self.runtime_settings.complete()
++        if publish_settings:
++            self.complete_generation(done, cancel)
          yield "done", done
  
  
-@@ -7751,14 +7908,31 @@
+@@ -6803,7 +6965,7 @@
+ 
+ # ------------------------------------------------------------------------------------------------ MCP tool loop
+ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+-                 mcp_names):
++                 mcp_names, *, publish_settings=True):
+     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
+     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
+     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
+@@ -6819,7 +6981,7 @@
+     messages = list(messages)
+     while True:
+         text, reasoning, calls, own_calls = [], [], [], 0
+-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True):
++        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True, publish_settings=False):
+             if kind == "done":
+                 done = x
+                 continue
+@@ -6901,6 +7063,8 @@
+         except ClientGone:                                      # #1999: the client left while a picture was prepared
+             done = {**done, "finish": "cancel"}
+             break
++    if publish_settings:
++        svc.complete_generation(done, cancel)
+     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
+ 
+ 
+@@ -7751,14 +7915,31 @@
              if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                  if self._authorized():
                      try:
@@ -914,7 +974,7 @@ diff --git a/serve/server.py b/serve/server.py
                  return
              if path == "/config":                            # #564: the Settings view's keys of the run config
                  if self._authorized():
-@@ -7897,6 +8071,12 @@
+@@ -7897,6 +8078,12 @@
              path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
              if path.startswith("/v1/") and self._foreign_page():
                  return
@@ -927,7 +987,7 @@ diff --git a/serve/server.py b/serve/server.py
              if path == "/settings":
                  self._settings()
                  return
-@@ -8002,6 +8182,10 @@
+@@ -8002,6 +8189,10 @@
                          self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                      return
                  if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
@@ -938,7 +998,7 @@ diff --git a/serve/server.py b/serve/server.py
                      check_model = getattr(svc, "check_model", None)
                      if callable(check_model):
                          model_err = check_model(req)
-@@ -8215,11 +8399,19 @@
+@@ -8215,11 +8406,19 @@
                  self._json(404, {"error": {"message": "this server was started without a run config"}})
                  return
              try:
@@ -957,10 +1017,10 @@ diff --git a/serve/server.py b/serve/server.py
 +                view["keys"] = [item for item in view["keys"] if item["key"] in svc.runtime_settings.startup_fields]
 +                view["note"] = "Edits are queued for the next configured launch. Environment and CLI precedence still apply."
 +            return view
-
+ 
          def _config_post(self):
              """#564: change a few documented keys of the run config - JSON from Strata's own page only, as
-@@ -8232,21 +8424,27 @@
+@@ -8232,21 +8431,27 @@
                  return
              try:
                  req = json.loads(body or b"{}")
@@ -995,23 +1055,83 @@ diff --git a/serve/server.py b/serve/server.py
          def _foreign_origin(self) -> bool:
              """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
              or an origin the config trusts (trusted_origins: the web app behind a reverse proxy or tunnel); no Origin
-@@ -8284,6 +8482,12 @@
+@@ -8283,6 +8488,12 @@
+                 shared = svc.set_shared(req["defaults"])
              except ValueError as e:
                  self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
-                 return
++                return
 +            except OSError as e:
 +                self._json(500, {"error": {"type": "server_error", "message": f"settings could not be saved: {e}"}})
 +                return
 +            if svc.runtime_settings:
 +                self._json(200, {"shared": bool(shared), "defaults": shared, "pending": True})
-+                return
+                 return
              print("[strata] other apps now use the Chat settings: " + ", ".join(f"{k}={v}" for k, v in shared.items())
                    if shared else "[strata] other apps use their own settings again", flush=True)
-             self._json(200, {"shared": bool(shared), "defaults": shared})
-@@ -8955,32 +9159,81 @@
+@@ -8399,14 +8610,29 @@
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+-                               {t["name"] for t in extra}) if use_mcp else None
+-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
++            run = (run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
++                                {t["name"] for t in extra}, publish_settings=False) if use_mcp else
++                   svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
++                           publish_settings=False))
++            done = None
++
++            def generation():
++                nonlocal done
++                with contextlib.closing(run):
++                    for kind, value in run:
++                        if kind == "done":
++                            done = value
++                        yield kind, value
++
++            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=generation(), force=force)
+             if validator is not None:
+                 chunks = structured_chunks(chunks, validator)
+             chunks = self._capture(chunks, "openai")
+             if not req.get("stream"):
+-                return self._json(200, openai_collect(chunks))
++                result = openai_collect(chunks)
++                if done is not None:
++                    svc.complete_generation(done, cancel)
++                return self._json(200, result)
+             self._sse()
+             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
+             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
+@@ -8429,6 +8655,8 @@
+                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                     self.wfile.flush()
+                 self.wfile.write(b"data: [DONE]\n\n")
++                if done is not None:
++                    svc.complete_generation(done, cancel)
+             except OSError:
+                 self._note(outcome="disconnected")
+                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
+@@ -8512,7 +8740,7 @@
+                 yield from asm.start()
+                 done = None
+                 quiet = time.monotonic()                     # #7132: the last time a byte went out
+-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
++                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force, publish_settings=False):
+                     if kind == "ping":
+                         quiet = time.monotonic()
+                         yield None
+@@ -8528,6 +8756,7 @@
+                         done = x
+                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
+                     yield from asm.finish(done, check)
++                    svc.complete_generation(done, cancel)
+                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
+                     # no final event exists: collect() must not read the last delta as the answer, a stream must not
+                     # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
+@@ -8955,32 +9184,81 @@
      return httpd
-
-
+ 
+ 
 +def startup_tuning(cfg):
 +    """Apply backend preset defaults while building the configured startup snapshot."""
 +    plan = cfg.get("scream_runtime_settings")
@@ -1108,7 +1228,7 @@ diff --git a/serve/server.py b/serve/server.py
      cfg2.update(fb)
      cfg2 = with_component_engine(cfg2)
      if engine_component.is_reference(cfg2["exe"]):
-@@ -8990,9 +9243,16 @@
+@@ -8990,9 +9268,16 @@
      env2 = child_env(cfg2, offline=offline)
      configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
      effort2 = effort_end_args(cfg2, exe2, tok)
@@ -1125,9 +1245,9 @@ diff --git a/serve/server.py b/serve/server.py
 +    if cfg2.get("scream_backend"):
 +        engine.scream_recipe_worker = (cfg2, engine.spawn[1])
      return engine
-
-
-@@ -9454,8 +9714,9 @@
+ 
+ 
+@@ -9454,8 +9739,9 @@
      if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
          print(retired.server_line(_ds), flush=True)
          return 2
@@ -1139,7 +1259,7 @@ diff --git a/serve/server.py b/serve/server.py
      attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
      launch_attestation = None
      if a.owner_fd is not None:
-@@ -9569,7 +9830,9 @@
+@@ -9569,7 +9855,9 @@
      if a.engine == "strata":
          if not cfg:
              ap.error("--engine strata needs --config")
@@ -1150,7 +1270,7 @@ diff --git a/serve/server.py b/serve/server.py
          vision = None
          # The engine's own environment. It carries the offline policy too: an engine that fetched a
          # missing shard or a plugin would break the promise the flag makes.
-@@ -9584,8 +9847,9 @@
+@@ -9584,8 +9872,9 @@
              print(line, flush=True)
          if cfg.get("vision"):
              elastic = cfg["vision"].get("elastic") is True
@@ -1161,7 +1281,7 @@ diff --git a/serve/server.py b/serve/server.py
                    "vision encoder unloaded; it starts with the model ...", flush=True)
              # relative paths are the config's cwd's, as for the engine below
              vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
-@@ -9603,7 +9867,7 @@
+@@ -9603,7 +9892,7 @@
                        'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                        "encoder's GPU, or the first picture may not get it", flush=True)
              vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
@@ -1170,7 +1290,7 @@ diff --git a/serve/server.py b/serve/server.py
          print("model unloaded; the first request loads it ..." if lazy else
                "loading the model (the first start takes a minute or two) ...", flush=True)
          warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080
-@@ -9897,7 +10161,14 @@
+@@ -9897,7 +10186,14 @@
      svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
      if a.config:
          svc.config_path = a.config                      # #564: the web page's Settings view
