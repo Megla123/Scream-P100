@@ -275,7 +275,7 @@ class Streaming(unittest.TestCase):
         self.ink.tokenize = lambda _: [1, 2]
         response = self.resources.enter_context(self.request(messages=history).getresponse())
         conn, first = self.engine()
-        self.assertEqual((first["temp_milli"], first["minp_milli"], first["seed"]), (1000, 0, self.ink.LOOP_SEED))
+        self.assertEqual((first["temp_milli"], first["minp_milli"], first["seed"]), (1000, self.ink.LOOP_MINP, self.ink.LOOP_SEED))
         self.tool(conn, {"patch": "same"})   # written in full: taken back to the token after <|message_model|>
         again, request = self.engine()
         self.assertEqual(request["ban"], [self.ink.T_TOOL])
@@ -304,6 +304,7 @@ class Streaming(unittest.TestCase):
         self.assertEqual(tool_deltas(frames(response)), [])
 
     def test_last_resort_cannot_emit_xml_tool_calls(self):
+        self.ink.LOOP_LAST = 6
         history = repeated_tool_history(self.ink.LOOP_LAST)
         self.ink.tokenize = lambda _: [1, 2]
         self.ink.name_first = lambda _: {ord("e")}
@@ -334,6 +335,7 @@ class Streaming(unittest.TestCase):
         fields = dict(zip(self.ink.SAMPLING_BASE, request["sampling"].split()))
         self.assertEqual(float(fields["temperature"]), 1.0)
         self.assertEqual(int(fields["top_k"]), 64)
+        self.assertEqual(float(fields["min_p"]), self.ink.LOOP_MINP / 1000)
         self.assertEqual(int(fields["seed"]), self.ink.LOOP_SEED)
         engine_record(conn, t=[self.ink.T_TEXT, *b"ok", self.ink.T_END])
         self.finish(conn)

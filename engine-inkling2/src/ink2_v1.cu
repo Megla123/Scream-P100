@@ -3949,7 +3949,8 @@ static unsigned long long fnv_row(unsigned long long h, const float* row) {
 static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::vector<int>& stop, int eos, int lookup = 0, int mtp = 0,
                     const std::function<bool(const int*, int)>* on_out = nullptr, const std::vector<int>* hints = nullptr,
                     const std::function<bool()>* cancelled = nullptr, SampleOpts sampling = {}, bool repetition_guard = false,
-                    bool hash_logits = false, DraftVerification draft_verification = DraftVerification::target) {
+                    bool hash_logits = false, DraftVerification draft_verification = DraftVerification::target,
+                    const std::vector<long long>& first_token_bans = {}) {
     Gen g;
     scream::RequestState request;
     request.admit(max);
@@ -4044,6 +4045,8 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         g.lh = h;
     }
     const double t1 = now_s();
+    for (long long token : first_token_bans)
+        if (token >= 0 && token < NVU) e.h_logits[token] = -INFINITY;
     TokenPicker picker(sampling, n);
     int next = picker.rng ? picker.pick(e.h_logits, e.processed, e.processed.size()) :
                e.row_raw ? e.sample_row(e.h_logits, e.n_past) : Engine::argmax(e.h_logits);   // p76: the reading path's raw row
@@ -4252,7 +4255,7 @@ static void run_socket_request(Engine& e, SocketFd& connection, const std::strin
         const SampleOpts sampling = fields.empty() ? default_sampling : parse_sampling_fields(fields, 64);
         Gen g = generate(e, tok, max, stop, json_int(req, "noeos", 0) ? -1 : eos, (int) json_int(req, "lookup", 0),
                          (int) json_int(req, "mtp", 0), streaming ? &out_line : nullptr, &hints, &cancelled, sampling,
-                         repetition_guard, hash_logits, draft_verification);
+                         repetition_guard, hash_logits, draft_verification, json_ints<long long>(req, "ban"));
         rep = "{\"tokens\": [";
         for (size_t i = 0; i < g.out.size(); ++i) rep += (i ? ", " : "") + std::to_string(g.out[i]);
         char hd[640];

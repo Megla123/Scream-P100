@@ -33,12 +33,12 @@ differ only in numbers (turn_loop2). A looping tool call is cut and the model wr
 (INK2_LOOP_CALL); a reply that ends in a loop with nothing to show says so to the user. While a prompt is read, /slots says how
 far (llama-server's n_prompt_tokens_cache / _processed and n_prompt_tokens_total, the read so far estimated).
 Loops at tool calls, each with its own switch (loop_of(), collapse(), reply()): the loop's step is sampled at the model's own
-settings (T 1.0, top-p 1, top-k 0, min-p 0) with a fixed seed instead of greedily (INK2_LOOP_RESAMPLE); repeated steps in the
+settings (T 1.0, top-p 1, top-k 0, min-p 0.05 by default) with a fixed seed instead of greedily (INK2_LOOP_RESAMPLE); repeated steps in the
 prompt are collapsed into one line each run (INK2_LOOP_COLLAPSE); a loop is also seen as the same call with the same result
 (numbers, hex, times and uuids masked) counted over the turn with other calls between, and as cycles of up to 5 steps
 (INK2_LOOP_SIG, INK2_LOOP_CYCLE_MAX); one reasoning budget a step and no new reasoning after a forced close (INK2_THINK_ONCE); the
 looping call cannot be written again (INK2_LOOP_BAN: back to its first token, banned there through the engine's "ban"); a user
-message after the system one when the loop goes on (INK2_LOOP_USER); a step without tools after 6 copies (INK2_LOOP_LAST); calls
+message after the system one when the loop goes on (INK2_LOOP_USER); an optional step without tools after repeated copies (INK2_LOOP_LAST); calls
 in other forms read too (INK2_LENIENT); tool errors as <|content_tool_error|> with INK2_TOOL_ERROR=1 (off by default). A tool
 result's name is the nearest call's with its id. An engine without "ban" is seen at once and the looping call is dropped."""
 import argparse
@@ -1338,13 +1338,16 @@ class ClientDisconnected(Exception):
 # the prompt make the next copy likelier (DITTO; DeLoop, Feedback That Backfires: one line instead of the copies, never nothing)
 LOOP_RESAMPLE = int(os.environ.get("INK2_LOOP_RESAMPLE", "1"))   # 0 greedy; 1 the loop's step sampled, with the note; 2 sampled
 LOOP_SEED = int(os.environ.get("INK2_LOOP_SEED", "20261130"))     # without the note first, the note when the looping call comes
+LOOP_MINP = int(os.environ.get("INK2_LOOP_MINP", "50"))   # min-p of the loop's step in thousandths (1 Dec): with nothing cut the
+#   model wrote stray tokens into calls (another script in the middle of a word, made-up JSON keys); 0.05 cuts that tail
 LOOP_COLLAPSE = int(os.environ.get("INK2_LOOP_COLLAPSE", "1"))   # repeated steps in the prompt: the first as it was, then a line
 LOOP_SIG = int(os.environ.get("INK2_LOOP_SIG", "4"))   # the same (tool, args, result) masked so many times in a turn (0: off)
 LOOP_CYCLE_MAX = int(os.environ.get("INK2_LOOP_CYCLE_MAX", "5"))   # cycles of 2 .. so many steps (p67: 2-3, exact)
 THINK_ONCE = int(os.environ.get("INK2_THINK_ONCE", "1"))   # one reasoning budget a step; after a forced close no new reasoning
 LOOP_BAN = int(os.environ.get("INK2_LOOP_BAN", "1"))   # the looping call cannot be written again (else dropped, as p62)
 LOOP_USER = int(os.environ.get("INK2_LOOP_USER", "1"))   # a loop that goes on after the note gets a user message too
-LOOP_LAST = int(os.environ.get("INK2_LOOP_LAST", "6"))   # this many copies (or 3 rounds of a cycle): a step without tools (0: off)
+LOOP_LAST = int(os.environ.get("INK2_LOOP_LAST", "0"))   # this many copies (or 3 rounds of a cycle): a step without tools (0: off;
+#   off since 1 Dec: on a loop of 10 copies it banned the edit the model was about to write, and the step ended in text)
 LOOP_LAST_ROUNDS = 3
 TOOL_ERROR = int(os.environ.get("INK2_TOOL_ERROR", "0"))   # 1: tool errors as <|content_tool_error|> (off until measured on the model)
 LENIENT = int(os.environ.get("INK2_LENIENT", "1"))   # calls written in other forms are read as calls too
@@ -2127,9 +2130,11 @@ class H(BaseHTTPRequestHandler):
         if loop and LOOP_RESAMPLE:
             if STRATA_SAMPLER:
                 # Preserve the shared sampler's supported top-k limit and remove request-specific penalties.
-                req["sampling"] = sampling_fields({**SAMPLING_BASE, "temperature": 1.0, "seed": LOOP_SEED})
+                req["sampling"] = sampling_fields({
+                    **SAMPLING_BASE, "temperature": 1.0, "min_p": LOOP_MINP / 1000, "seed": LOOP_SEED,
+                })
             else:
-                req.update(temp_milli=1000, minp_milli=0, seed=LOOP_SEED)
+                req.update(temp_milli=1000, minp_milli=LOOP_MINP, seed=LOOP_SEED)
             extra.append("sampled" + (" without the note first" if LOOP_RESAMPLE == 2 else ""))
         if loop:   # a call taken back or dropped must not have streamed its arguments
             stream_names.difference_update(name for name, _ in loop[1])

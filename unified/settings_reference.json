@@ -925,7 +925,7 @@
     "env.ink2_loop_resample": {
       "kind": "setting",
       "summary": "Select sampling for a Megla request recovering from a tool loop.",
-      "values": "0 retains the request's sampler settings, 1 (default) uses temperature 1 and a fixed seed with the configured note, and 2 can sample before adding the note. The shared sampler uses its supported top-k limit.",
+      "values": "0 retains the request's sampler settings, 1 (default) uses temperature 1, the configured loop min-p, and a fixed seed with the configured note, and 2 can sample before adding the note. The shared sampler uses its supported top-k limit.",
       "related": ["env.ink2_loop_call"]
     },
     "env.ink2_loop_seed": {
@@ -933,6 +933,12 @@
       "summary": "Set the fixed Megla tool-loop recovery seed.",
       "values": "Nonnegative integer up to 9223372036854775807. Default 20261130. Used when loop resampling is enabled.",
       "related": ["env.ink2_loop_call"]
+    },
+    "env.ink2_loop_minp": {
+      "kind": "setting",
+      "summary": "Set min-p for Megla tool-loop recovery sampling.",
+      "values": "Integer in thousandths. Default 50, equivalent to min-p 0.05. Zero disables the cutoff. Used when loop resampling is enabled.",
+      "related": ["env.ink2_loop_resample"]
     },
     "env.ink2_loop_collapse": {
       "kind": "setting",
@@ -979,7 +985,7 @@
     "env.ink2_loop_last": {
       "kind": "setting",
       "summary": "Run a Megla response without tools when a loop persists.",
-      "values": "Nonnegative integer repetition threshold for repeated calls. Default 6. Zero disables this fallback. Multi-step cycles use a three-round threshold when enabled.",
+      "values": "Nonnegative integer repetition threshold for repeated calls. Default 0, which disables this fallback. Multi-step cycles use a three-round threshold when enabled.",
       "related": ["env.ink2_loop_call"]
     },
     "env.ink2_tool_error": {
