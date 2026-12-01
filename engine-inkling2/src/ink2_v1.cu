@@ -4050,6 +4050,9 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
     TokenPicker picker(sampling, n);
     int next = picker.rng ? picker.pick(e.h_logits, e.processed, e.processed.size()) :
                e.row_raw ? e.sample_row(e.h_logits, e.n_past) : Engine::argmax(e.h_logits);   // p76: the reading path's raw row
+    if (!first_token_bans.empty() &&
+        std::find(first_token_bans.begin(), first_token_bans.end(), next) != first_token_bans.end())
+        throw std::runtime_error("first-token ban leaves no selectable token");
     e.want_logits = !e.dev_amax || hash_logits || picker.rng.has_value();   // p47
     auto ends = [&](int t) { return t == eos || std::find(stop.begin(), stop.end(), t) != stop.end(); };
     auto& output = request.output;

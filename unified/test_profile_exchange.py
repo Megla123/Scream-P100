@@ -350,4 +350,4 @@ with TestServer(("127.0.0.1", 0), handler) as service:
         output = self.invoke("--cookbook", cookbook, "--profile", "inkling-2-mini-one-card", "--export-profile", "-")
         settings = json.loads(output.stdout)["settings"]
         self.assertEqual(settings["inkling_cards"], 1)
-        self.assertEqual(settings["env"], {"INK2_1C_CACHE_MB": 768})
+        self.assertEqual(settings["env"], {"INK2_1C_CACHE_MB": 768, "INK2_LOOP_MINP": "50", "INK2_LOOP_LAST": "0"})

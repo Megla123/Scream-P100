@@ -71,6 +71,7 @@ NATIVE_ENV_FLAGS = {
         "STRATA_INK_SPEC_PLAIN": ("--draft-plain",),
     },
 }
+MEGLA_LOOP_ENV = {"INK2_LOOP_MINP": "50", "INK2_LOOP_LAST": "0"}
 BACKEND_STARTUP_ENV = {
     "strata-split": {"FNX_SSD_EXPERTS", "FNX_SSD_RAM_GIB", "FNX_SSD_AHEAD", "FNX_SSD_THREADS", "FNX_SSD_COPIERS"},
 }
@@ -253,6 +254,18 @@ def validate_settings(values):
         raise ValueError("mode must be serve or native")
     sampler, backend = values["sampler"], values["backend"]
     drafter = values["inkling_drafter"]
+    if backend == "ink2_v1":
+        for name, limit in (("INK2_LOOP_MINP", 999), ("INK2_LOOP_LAST", None)):
+            value = values["env"][name]
+            if value is None:
+                continue
+            try:
+                number = int(scalar_text(value))
+            except ValueError:
+                number = -1
+            if number < 0 or (limit is not None and number > limit):
+                valid = "an integer from 0 to 999" if limit is not None else "a nonnegative integer"
+                raise ValueError(f"env.{name.lower()} must be {valid}")
     if drafter not in ("auto", "dspark", "dflash2", "off"):
         raise ValueError("inkling_drafter must be auto, dspark, dflash2 or off")
     if drafter != "auto" and backend not in (None, "ink2_v1"):
@@ -642,7 +655,9 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
     values = {key: scalar_setting(key, config_layers, controls, cli, named)
               for key in DEFAULTS if key not in MAP_SETTINGS}
     one_card = include_device_defaults and values["backend"] == "ink2_v1" and values["inkling_cards"] == 1
-    internal = {**DEFAULTS, "env": MEGLA_ONE_CARD_ENV} if one_card else DEFAULTS
+    internal = DEFAULTS
+    if values["backend"] == "ink2_v1":
+        internal = {**DEFAULTS, "env": {**MEGLA_LOOP_ENV, **(MEGLA_ONE_CARD_ENV if one_card else {})}}
     if one_card and controls["legacy_names"]:
         # The one-card wrapper uses its defaults for empty ambient values.
         environ = {key: value for key, value in environ.items() if key not in MEGLA_ONE_CARD_ENV or value != ""}

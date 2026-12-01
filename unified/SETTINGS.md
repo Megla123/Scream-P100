@@ -1561,7 +1561,7 @@ Set min-p for Megla tool-loop recovery sampling.
 - **JSON paths** `settings.env.ink2_loop_minp, profiles.<profile>.settings.env.ink2_loop_minp`
 - **Command line** `--set 'env.ink2_loop_minp=JSON'`
 - **Environment** `SP100_ENV__INK2_LOOP_MINP`
-- **Valid values** Integer in thousandths. Default 50, equivalent to min-p 0.05. Zero disables the cutoff. Used when loop resampling is enabled.
+- **Valid values** Integer from 0 to 999 in thousandths. Default 50, equivalent to min-p 0.05. Zero disables the cutoff. Used when loop resampling is enabled.
 - **Legacy names and notes** INK2_LOOP_MINP
 - **Related settings** `env.ink2_loop_resample`
 

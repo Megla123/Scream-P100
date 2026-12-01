@@ -171,6 +171,19 @@ class CompatibilityProfilesTest(unittest.TestCase):
             settings, _ = resolve(cookbook, {"engine_options": {"mtp": str(draft)}}, {})
             self.assertEqual(megla_worker_options(settings, engine_options(settings), data)["--mtp"], str(draft))
 
+    def test_megla_loop_settings_resolve_and_validate(self):
+        cookbook = {"profile": "inkling-2-mini", "legacy_names": True}
+        defaults, _ = resolve(cookbook, {}, {})
+        self.assertEqual(defaults["env"]["INK2_LOOP_MINP"], "50")
+        self.assertEqual(defaults["env"]["INK2_LOOP_LAST"], "0")
+        legacy, _ = resolve(cookbook, {}, {"INK2_LOOP_MINP": "123"})
+        self.assertEqual(legacy["env"]["INK2_LOOP_MINP"], "123")
+        settings, _ = resolve(cookbook, {"env": {"ink2_loop_minp": "25"}},
+                              {"SP100_ENV__INK2_LOOP_MINP": "75"})
+        self.assertEqual(settings["env"]["INK2_LOOP_MINP"], "25")
+        with self.assertRaisesRegex(ValueError, "ink2_loop_minp.*0 to 999"):
+            resolve(cookbook, {}, {"SP100_ENV__INK2_LOOP_MINP": "1000"})
+
     def test_megla_empty_legacy_environment_uses_configured_defaults(self):
         empty_layout = dict.fromkeys(("INK2_1C_PLAN", "INK2_1C_CACHE_MB", "INK2_1C_MARGIN_MB",
                                      "INK2_1C_SHARE", "INK2_1C_SCRATCH_MB"), "")

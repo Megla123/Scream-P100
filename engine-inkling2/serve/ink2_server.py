@@ -1348,6 +1348,10 @@ LOOP_BAN = int(os.environ.get("INK2_LOOP_BAN", "1"))   # the looping call cannot
 LOOP_USER = int(os.environ.get("INK2_LOOP_USER", "1"))   # a loop that goes on after the note gets a user message too
 LOOP_LAST = int(os.environ.get("INK2_LOOP_LAST", "0"))   # this many copies (or 3 rounds of a cycle): a step without tools (0: off;
 #   off since 1 Dec: on a loop of 10 copies it banned the edit the model was about to write, and the step ended in text)
+if not 0 <= LOOP_MINP <= 999:
+    raise ValueError("INK2_LOOP_MINP must be an integer from 0 to 999")
+if LOOP_LAST < 0:
+    raise ValueError("INK2_LOOP_LAST must be a nonnegative integer")
 LOOP_LAST_ROUNDS = 3
 TOOL_ERROR = int(os.environ.get("INK2_TOOL_ERROR", "0"))   # 1: tool errors as <|content_tool_error|> (off until measured on the model)
 LENIENT = int(os.environ.get("INK2_LENIENT", "1"))   # calls written in other forms are read as calls too

@@ -937,7 +937,7 @@
     "env.ink2_loop_minp": {
       "kind": "setting",
       "summary": "Set min-p for Megla tool-loop recovery sampling.",
-      "values": "Integer in thousandths. Default 50, equivalent to min-p 0.05. Zero disables the cutoff. Used when loop resampling is enabled.",
+      "values": "Integer from 0 to 999 in thousandths. Default 50, equivalent to min-p 0.05. Zero disables the cutoff. Used when loop resampling is enabled.",
       "related": ["env.ink2_loop_resample"]
     },
     "env.ink2_loop_collapse": {
