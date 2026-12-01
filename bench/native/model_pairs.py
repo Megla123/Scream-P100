@@ -171,7 +171,16 @@ def comparison(runs):
                 if not all(value is not None and math.isfinite(value) and value > 0 for pair in samples for value in pair):
                     continue
                 timings[key] = paired_timing(key, samples)
-        results[name] = {"correctness": status, "timings": timings if status == "exact" else {},
+        matching_rounds = []
+        for number, (original, candidate) in enumerate(zip(old_rows, new_rows, strict=True), 1):
+            before, after = original[name], candidate[name]
+            if (all(before.get(key) and before[key] == after.get(key) for key in ("output_sha256", "finish"))
+                    and all(parity.valid_count(before.get(key)) and parity.valid_count(after.get(key))
+                            and before[key] == after[key]
+                            for key in count_fields)):
+                matching_rounds.append(number)
+        results[name] = {"correctness": status, "matching_rounds": matching_rounds,
+                         "timings": timings if status == "exact" else {},
                          "work_counts": counts if same_work else None,
                          "response_signature": output, "output_matches": same_output}
         if missing:

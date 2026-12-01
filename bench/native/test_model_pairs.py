@@ -39,6 +39,21 @@ class ModelPairsTest(unittest.TestCase):
         changed_work = comparison([(self.report(1, 100), candidate)])["case"]
         self.assertNotIn("diagnostic_timings", changed_work)
 
+    def test_matching_rounds_distinguish_pair_parity_from_baseline_variation(self):
+        common = self.report(1, 100)
+        variable = self.report(1, 100, "variable")
+        variable["cases"][0]["prompt_tokens"] = 12
+        incomplete = self.report(1, 100, "variable")
+        del incomplete["cases"][0]["prompt_tokens"]
+        case = comparison([(common, common), (variable, variable)])["case"]
+        self.assertEqual(case["matching_rounds"], [1, 2])
+        self.assertEqual(case["correctness"], "variable_baseline")
+        self.assertEqual(case["timings"], {})
+        case = comparison([(common, common), (variable, variable), (variable, incomplete)])["case"]
+        self.assertEqual(case["matching_rounds"], [1, 2])
+        self.assertEqual(case["correctness"], "missing_work_counts")
+        self.assertEqual(case["timings"], {})
+
     def test_unmatched_or_missing_work_withholds_timing(self):
         original = self.report(1, 100)
         original["cases"][0].update(drafts_offered=5, drafts_accepted=2)
