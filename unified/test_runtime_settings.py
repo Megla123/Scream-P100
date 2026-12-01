@@ -301,6 +301,81 @@ def http_fixture():
                         raise AssertionError(f"{endpoint} did not propagate the write failure")
                     assert call("/settings")["pending"] is True
                     assert call("/v1/recipe") == initial_recipe
+            original_run, original_dumps = svc.run, json.dumps
+            for endpoint, body in inference_requests.items():
+                active, closed = Event(), Event()
+                tracebacks = []
+
+                def observed_run(*args, **kwargs):
+                    run = original_run(*args, **kwargs)
+                    try:
+                        active.set()
+                        yield "event", OutputEvent("reasoning" if endpoint == "/v1/responses" else "content", text="fixture")
+                        yield from run
+                    finally:
+                        run.close()
+                        closed.set()
+
+                def reject_sse(value, *args, **kwargs):
+                    if active.is_set() and kwargs.get("ensure_ascii") is False and not tracebacks:
+                        raise TypeError("fixture SSE serialization failed")
+                    return original_dumps(value, *args, **kwargs)
+
+                def retain_traceback(handler):
+                    tracebacks.append(sys.exc_info()[2])
+                    return "fixture serialization error"
+
+                with patch.object(svc, "run", observed_run), patch.object(json, "dumps", reject_sse), patch.object(
+                        server.RequestHandlerClass, "_stream_crashed", retain_traceback):
+                    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                    try:
+                        conn.request("POST", endpoint, json.dumps({"model": "m", "stream": True, **body}),
+                                     {"Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        assert response.status == 200
+                        response.read()
+                        assert closed.wait(3), (endpoint, active.is_set())
+                        assert tracebacks and tracebacks[0] is not None, endpoint
+                    finally:
+                        conn.close()
+                assert call("/settings")["pending"] is True
+                assert call("/v1/recipe") == initial_recipe
+            original_sse = server.RequestHandlerClass._sse
+            original_disconnect = svc.note_client_disconnect
+            for endpoint, body in inference_requests.items():
+                active, closed, disconnected = Event(), Event(), Event()
+
+                def fail_stream_flush(handler):
+                    original_sse(handler)
+                    flush = handler.wfile.flush
+
+                    def fail_once(active=active, disconnected=disconnected):
+                        if active.is_set() and not disconnected.is_set():
+                            raise BrokenPipeError("fixture SSE flush failed")
+                        return flush()
+
+                    handler.wfile.flush = fail_once
+
+                def note_disconnect(cancel):
+                    original_disconnect(cancel)
+                    disconnected.set()
+
+                with patch.object(svc, "run", observed_run), patch.object(
+                        svc, "note_client_disconnect", note_disconnect), patch.object(
+                        server.RequestHandlerClass, "_sse", fail_stream_flush):
+                    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                    try:
+                        conn.request("POST", endpoint, json.dumps({"model": "m", "stream": True, **body}),
+                                     {"Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        assert response.status == 200
+                        response.read()
+                        assert disconnected.wait(3), endpoint
+                        assert closed.wait(3), (endpoint, active.is_set())
+                    finally:
+                        conn.close()
+                assert call("/settings")["pending"] is True
+                assert call("/v1/recipe") == initial_recipe
             engine.observed.clear()
             config.write_text('{"sampling":{"temperature":0.1}}', encoding="utf-8")
             configured = call("/config", {"set": {"sampling.temperature": 0.7}})
@@ -354,6 +429,57 @@ def http_fixture():
             assert resolved["sampling"] == recipe["settings"]["sampling"]
             assert resolved["strata_settings"]["shared_defaults"] == {"temperature": 0.4}
             assert resolved["strata_settings"]["vram_reserves"] == {"default": 100, "devices": {"1": 1000}}
+
+            terminal_markers = {
+                "/v1/chat/completions": b"data: [DONE]",
+                "/v1/messages": b"event: message_stop",
+                "/v1/responses": b"event: response.completed",
+            }
+            for index, (endpoint, body) in enumerate(inference_requests.items(), start=1):
+                temperature = index / 10
+                assert call("/settings", {"defaults": {"temperature": temperature}})["pending"]
+                terminal_flushes = []
+
+                def observe_terminal_flush(handler, marker=terminal_markers[endpoint], seen=terminal_flushes):
+                    original_sse(handler)
+                    write, flush = handler.wfile.write, handler.wfile.flush
+                    terminal_written = False
+
+                    def observe_write(data):
+                        nonlocal terminal_written
+                        result = write(data)
+                        terminal_written |= marker in data
+                        return result
+
+                    def observe_flush():
+                        nonlocal terminal_written
+                        if terminal_written:
+                            seen.append(svc.runtime_settings.shared_status()["pending"])
+                            terminal_written = False
+                            if fail_terminal_flush:
+                                raise BrokenPipeError("fixture terminal SSE flush failed")
+                        return flush()
+
+                    handler.wfile.write = observe_write
+                    handler.wfile.flush = observe_flush
+
+                with patch.object(server.RequestHandlerClass, "_sse", observe_terminal_flush):
+                    for fail_terminal_flush in (True, False):
+                        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                        try:
+                            conn.request("POST", endpoint, json.dumps({"model": "m", "stream": True, **body}),
+                                         {"Content-Type": "application/json"})
+                            response = conn.getresponse()
+                            assert response.status == 200
+                            assert terminal_markers[endpoint] in response.read(), endpoint
+                        finally:
+                            conn.close()
+                        assert call("/settings")["pending"] is fail_terminal_flush, endpoint
+                assert terminal_flushes == [True, True], (endpoint, terminal_flushes)
+                assert not call("/settings")["pending"], endpoint
+                assert call("/v1/recipe")["settings"]["strata_settings"]["shared_defaults"] == {
+                    "temperature": temperature,
+                }
         finally:
             release.set()
             thread.join(8)
