@@ -172,6 +172,12 @@ python3 bench/native/model_pairs.py plan.json /tmp/model-control --control --rou
 python3 bench/native/model_pairs.py plan.json /tmp/model-comparison --rounds 7
 ```
 
+To reuse an earlier standalone control, match `baseline_workload_contract_sha256`,
+`requests_sha256`, and the recorded GPU identities, order, and driver. The baseline
+fingerprint excludes candidate configuration so it can be compared across control
+and paired reports. The full `workload_contract_sha256` continues to identify
+each comparison. Match the actual output and work counts before comparing timings.
+
 Each round saves the per-request report, per-group throughput if applicable, VRAM observations and the correctness comparison. The summary includes request and group timings with identical responses, token counts and cache counts. It keeps the startup time for each launch and summarizes startup when the responses match.
 
 ## ShortConv and gated delta rule

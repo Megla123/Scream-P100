@@ -291,6 +291,7 @@ def main(argv=None):
     report = {
         "command": shlex.join([sys.executable, *sys.argv]), "plan_sha256": sha256(args.plan),
         "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
+        "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
         "requests_sha256": sha256(requests), "source_pins": parity.read_json(HERE / "source-pins.json"),
         "control": args.control, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
         "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
