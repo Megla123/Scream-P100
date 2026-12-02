@@ -106,8 +106,8 @@ CREDENTIAL_NAMES = re.compile(
 CREDENTIAL_ASSIGNMENT = re.compile(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)(?==)")
 CREDENTIAL_OPTION = re.compile(r"(?:^|\s)(--[a-zA-Z0-9-]+)(?=[=\s]|$)")
 CREDENTIAL_HEADER = re.compile(r"\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-session-token)\s*:", re.IGNORECASE)
-CURL_CREDENTIAL_OPTIONS = frozenset({"--user", "--proxy-user", "--cookie", "--oauth2-bearer"})
-CURL_CREDENTIAL_SHORT = re.compile(r"^-[A-Za-z0-9]*[uUb]")
+CURL_CREDENTIAL_OPTIONS = frozenset({"--user", "--proxy-user", "--cookie", "--oauth2-bearer", "--header", "--proxy-header"})
+CURL_CREDENTIAL_SHORT = re.compile(r"^-[A-Za-z0-9]*[uUbH]")
 URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"']+")
 
 
@@ -143,9 +143,8 @@ def curl_credentials(command):
         words.whitespace_split = True
         curl = False
         for word in words:
-            if word and all(char in ";&|()" for char in word):
-                curl = False
-            elif curl:
+            if curl:
+                # shlex strips quoting. A separator-shaped token may be curl data.
                 if word.partition("=")[0] in CURL_CREDENTIAL_OPTIONS or CURL_CREDENTIAL_SHORT.match(word):
                     return True
             elif word.rsplit("/", 1)[-1] == "curl":

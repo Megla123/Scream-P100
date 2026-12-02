@@ -148,6 +148,8 @@ class ProfileExchangeTest(unittest.TestCase):
                     "curl -fsSu 'user:fixture-p' https://example.test",
                     "'curl' -u 'user:fixture-q' https://example.test",
                     "curl " + chr(92) + "\n --user 'user:fixture-r' https://example.test",
+                    "curl -d '&' -u user:fixture-s https://example.test",
+                    "curl -H 'X-Client-Secret: fixture-t' https://example.test",
                     "curl -fsS https://example.test/health",
                 ]}},
             },
@@ -172,7 +174,7 @@ class ProfileExchangeTest(unittest.TestCase):
         })
         self.assertEqual(data["ingredients"]["model"]["source"]["url"], "https://example.test/weights?revision=main")
         self.assertEqual(data["ingredients"]["services"]["notifications"]["run"], [
-            *["<redacted>"] * 8, "curl -fsS https://example.test/health",
+            *["<redacted>"] * 10, "curl -fsS https://example.test/health",
         ])
 
         result = self.invoke("--create-recipe", recipe, check=False)
