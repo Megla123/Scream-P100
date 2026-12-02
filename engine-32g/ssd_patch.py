@@ -531,6 +531,10 @@ rep("prefill.cu",
     "    if (ssd_on() && !pf_[0]->stage[0]) throw std::runtime_error(\"FNX_SSD_EXPERTS: the prompt path has no stages\");\n"
     "    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || ssd_on());\n")
 rep("prefill.cu",
+    "    const bool used_only = staging && nk == 1 && rows < pf_[0]->used_rows && !pf_[0]->rccl;\n",
+    "    // Selected copies expect host pointers; SSD experts must use the staging ring.\n"
+    "    const bool used_only = !ssd_on() && staging && nk == 1 && rows < pf_[0]->used_rows && !pf_[0]->rccl;\n")
+rep("prefill.cu",
     "                const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));\n",
     "                const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));\n"
     "                if (ssd_on()) {   // ssd_patch.py: every expert staged, none read in place (the last layer runs none while reading)\n"

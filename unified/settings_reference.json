@@ -868,6 +868,28 @@
       "summary": "Control CPU expert work during prefill in the Strata layer-split worker.",
       "values": "Text 0 disables the CPU share. Use 1 to enable it on a supported layout. With the setting omitted, the worker enables it on a two-card layer split. The worker reads it at startup. Changing the execution path can change numerical results."
     },
+    "env.fnx_pf_stage_used": {
+      "kind": "setting",
+      "summary": "Stage only the experts selected for short Flash-Next prefill passes.",
+      "values": "Integer from 0 to 2147483647. Zero disables selected-expert staging. A positive value is the exclusive row limit for a one-chunk prefill pass using the supported expert cache. Latent experts and SSD-backed staging disable this path."
+    },
+    "env.ink2_read_experts": {
+      "kind": "setting",
+      "summary": "Limit expert picks by loop pass during two-card Megla prefill.",
+      "values": "One to three comma-separated counts from 1 through 8. Omitted counts use all eight experts. Lower counts change model results. Decode always uses all expert picks.",
+      "related": ["env.ink2_read_exact", "num_passes"]
+    },
+    "env.ink2_read_exact": {
+      "kind": "setting",
+      "summary": "Use the full expert count for newly computed rows near the end of the Megla prompt.",
+      "values": "Nonnegative integer through 2147483647. Default 2048. Zero permits the configured expert limits throughout prefill. Cached rows retain their previous expert choices.",
+      "related": ["env.ink2_read_experts"]
+    },
+    "env.ink2_watch": {
+      "kind": "setting",
+      "summary": "Capture recent Megla request and generation text for the local GET /watch endpoint.",
+      "values": "Text 1 enables capture and text 0 disables it. Default 0. Keep this endpoint private and block it at any reverse proxy. The endpoint accepts direct loopback requests and replies with Cache-Control: no-store."
+    },
     "env.ink2_oa_mtp": {
       "kind": "setting",
       "summary": "Set Megla HTTP's default number of draft proposals.",

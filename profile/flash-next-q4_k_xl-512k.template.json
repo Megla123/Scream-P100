@@ -81,6 +81,7 @@
   "FNX_EXPERT_DYN_GIB": "20.16",
   "FNX_CLOCK_K": "3",
   "FNX_QSA_STAGE": "1",
-  "FNX_DRAFT_STOP_ISO": "{{RELEASE}}/engine/data/stop_iso_flash_next_ud_q4_k_xl.txt"
+  "FNX_DRAFT_STOP_ISO": "{{RELEASE}}/engine/data/stop_iso_flash_next_ud_q4_k_xl.txt",
+  "FNX_PF_STAGE_USED": "768"
  }
 }

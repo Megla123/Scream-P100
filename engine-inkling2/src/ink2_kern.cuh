@@ -693,6 +693,7 @@ __global__ void __launch_bounds__(256) k_exp_rows(const uint8_t* __restrict__ W,
     __shared__ float tab[16];   // the E2M1 table in shared memory: lanes reading different entries of __constant__ memory serialize
     const int jy = perm ? perm[blockIdx.y] : blockIdx.y;   // p11: blocks by expert, outputs by job
     const EJob jb = jobs[jy];
+    if (jb.e < 0) return;   // p84: a pick a lighter reading pass left out
     const float* xr = x + (size_t) (xbyjob ? jy : jb.t) * ldx;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) xs[i] = xr[i];
     if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
@@ -752,8 +753,31 @@ __global__ void k_moe_sum(const float* y, const float* topw, float* moe, int T) 
     if (i >= T * N) return;
     const int t = i / N, c = i % N;
     float v = 0;
-    for (int k = 0; k < TOPK; ++k) v += y[((size_t) t * TOPK + k) * N + c] * topw[t * TOPK + k];
+    for (int k = 0; k < TOPK; ++k) {   // p84: weight 0 = a pick a lighter reading pass left out (its row is not written)
+        const float w = topw[t * TOPK + k];
+        if (w != 0.0f) v += y[((size_t) t * TOPK + k) * N + c] * w;
+    }
     moe[i] = v;
+}
+// p84: a lighter pass of the loop while a prompt is read (INK2_READ_EXPERTS): of a row's TOPK picks (the router's order,
+// p + bias) the first ke, their weights summed to wscale again (as the router's p / sum); the others: expert -1, weight 0 (the
+// job's e -1), which the expert kernels, k_mt_jobs, the cache, the reading's counts and the sums skip
+__global__ void k_read_trim(int* topi, float* topw, EJob* jobs, int T, int ke, float wscale) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+    int* ti = topi + t * TOPK;
+    float* tw = topw + t * TOPK;
+    float sk = 0;
+    for (int k = 0; k < ke; ++k) sk += tw[k];
+    for (int k = 0; k < TOPK; ++k) {
+        if (k < ke) {
+            tw[k] = tw[k] / sk * wscale;
+        } else {
+            tw[k] = 0.0f;
+            ti[k] = -1;
+            if (jobs) jobs[t * TOPK + k].e = -1;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ small
@@ -847,6 +871,7 @@ __global__ void __launch_bounds__(256) k_fp4_rows2(const uint8_t* __restrict__ W
     extern __shared__ float xs[];
     __shared__ float tab[16];
     const EJob jb = jobs[blockIdx.y];
+    if (jb.e < 0) return;   // p84: a pick a lighter reading pass left out
     const float* xr = x + (size_t) (xbyjob ? blockIdx.y : jb.t) * ldx;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) xs[i] = xr[i];
     if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
@@ -1174,6 +1199,7 @@ __global__ void __launch_bounds__(128) k_fp4_rows3(const uint8_t* __restrict__ W
     __shared__ float part[WPB][288];
     __shared__ float tab[16];
     const EJob jb = jobs[blockIdx.y];
+    if (jb.e < 0) return;   // p84: a pick a lighter reading pass left out
     const float* xr = x + (size_t) (xbyjob ? blockIdx.y : jb.t) * ldx;
     for (int i = threadIdx.x; i < COLS; i += blockDim.x) xs[(i >> 6) * 65 + (i & 63)] = xr[i];
     if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
@@ -1275,6 +1301,7 @@ __device__ __forceinline__ void cache_assign_rows(ECache c, const int* topi, int
     int ns = 0;
     for (int i = 0; i < nj; ++i) {
         const int e = topi[i];
+        if (e < 0) continue;   // p84: a pick a lighter reading pass left out
         if (!c.host[e]) continue;
         const int s = c.slot_of[e];
         if (s >= 0) {
@@ -1379,6 +1406,7 @@ __global__ void __launch_bounds__(32 * WPB) k_fp4_rows6(const uint8_t* __restric
     __shared__ float tab[16], sct[256];
     const int jy = perm ? perm[blockIdx.y] : blockIdx.y;   // p11: blocks by expert, outputs by job
     const EJob jb = jobs[jy];
+    if (jb.e < 0) return;   // p84: a pick a lighter reading pass left out
     const float* xr = x + (size_t) (xbyjob ? jy : jb.t) * ldx;
     for (int i = threadIdx.x; i < COLS; i += blockDim.x) xs[(i >> 6) * 65 + (i & 63)] = xr[i];
     if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
@@ -1438,6 +1466,7 @@ __global__ void __launch_bounds__(TPB) k_fp4_rows7(const uint8_t* __restrict__ W
     __shared__ float tab[16], sct[256];
     const int jy = perm ? perm[blockIdx.y] : blockIdx.y;   // p11: blocks by expert, outputs by job
     const EJob jb = jobs[jy];
+    if (jb.e < 0) return;   // p84: a pick a lighter reading pass left out
     const float* xr = x + (size_t) (xbyjob ? jy : jb.t) * ldx;
     for (int i = threadIdx.x; i < COLS; i += TPB) xs[(i >> 6) * 65 + (i & 63)] = xr[i];
     if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
@@ -1498,7 +1527,8 @@ __global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float*
             float v;
             if (ey) {
                 v = 0.0f;
-                for (int kk = 0; kk < TOPK; ++kk) v += ey[(size_t) kk * N + i] * topw[kk];
+                for (int kk = 0; kk < TOPK; ++kk)   // p84: skip weight 0
+                    if (topw[kk] != 0.0f) v += ey[(size_t) kk * N + i] * topw[kk];
             } else {
                 v = y[i];
             }
@@ -2203,7 +2233,8 @@ __global__ void __launch_bounds__(128) k_mt_jobs(const int* topi, int npairs, MJ
     cnt[tid] = 0;
     cur[tid] = 0;
     __syncthreads();
-    for (int i = tid; i < npairs; i += 128) atomicAdd(&cnt[topi[i]], 1);
+    for (int i = tid; i < npairs; i += 128)
+        if (topi[i] >= 0) atomicAdd(&cnt[topi[i]], 1);   // p84: a pick a lighter reading pass left out
     __syncthreads();
     if (tid == 0) {
         int s = 0;
@@ -2211,7 +2242,8 @@ __global__ void __launch_bounds__(128) k_mt_jobs(const int* topi, int npairs, MJ
     }
     __syncthreads();
     if (tid == 0)   // in pair order within an expert (one thread: deterministic)
-        for (int j = 0; j < npairs; ++j) list[off[topi[j]] + cur[topi[j]]++] = j;
+        for (int j = 0; j < npairs; ++j)
+            if (topi[j] >= 0) list[off[topi[j]] + cur[topi[j]]++] = j;   // p84: a pick a lighter reading pass left out
     __syncthreads();
     if (tid == 0) {
         int nj = 0;
@@ -2444,7 +2476,8 @@ __global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const flo
             float v;
             if (ey) {
                 v = 0.0f;
-                for (int kk = 0; kk < TOPK; ++kk) v += ey[(size_t) kk * N + i] * topw[kk];
+                for (int kk = 0; kk < TOPK; ++kk)   // p84: skip weight 0
+                    if (topw[kk] != 0.0f) v += ey[(size_t) kk * N + i] * topw[kk];
             } else {
                 v = y[i];
             }
@@ -2494,7 +2527,8 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
         if (!ey) return y[e];
         const int t = e / N, i = e % N;
         float v = 0.0f;
-        for (int kk = 0; kk < TOPK; ++kk) v += ey[((size_t) t * TOPK + kk) * N + i] * topw[t * TOPK + kk];
+        for (int kk = 0; kk < TOPK; ++kk)   // p84: skip weight 0
+            if (topw[t * TOPK + kk] != 0.0f) v += ey[((size_t) t * TOPK + kk) * N + i] * topw[t * TOPK + kk];
         return v;
     };
     if (NC > 1) {   // p30: one card (NC = 1) has nothing to exchange

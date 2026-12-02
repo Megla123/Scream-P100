@@ -518,6 +518,16 @@ struct Engine::Pf {
     };
     std::vector<Copy> copies[NL];
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
+    // FNX_PF_STAGE_USED (fk1_patch.py): used_rows its bound (0: off); cnt_h (pinned) a layer's picks per expert as the router counted
+    // them; ucopy[l] each staged expert's two copies (its place in the stage as without it); used the pass's expert bytes copied in so
+    int used_rows = 0;
+    int* cnt_h = nullptr;
+    struct UCopy {
+        int e;
+        Copy gu, dn;
+    };
+    std::vector<UCopy> ucopy[NL];
+    size_t used = 0;
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
 };
@@ -1199,6 +1209,19 @@ void Engine::prefill_alloc() {
             if (stage_rows < 0 || stage_rows > INT32_MAX)
                 throw std::runtime_error("FNX_PF_STAGE_ROWS: want tokens >= 0, got " + std::to_string(stage_rows));
             p->stage_rows = (int) stage_rows;
+            // FNX_PF_STAGE_USED=rows (fk1_patch.py, default 0: off): a one-chunk pass of fewer rows copies in, after each layer's router,
+            // only the experts its rows picked
+            const long long used_rows = env_int("FNX_PF_STAGE_USED", 0);
+            if (used_rows < 0 || used_rows > INT32_MAX)
+                throw std::runtime_error("FNX_PF_STAGE_USED: want rows >= 0, got " + std::to_string(used_rows));
+            p->used_rows = std::getenv("FNX_LATENT") ? 0 : (int) used_rows;   // Edge0's latent layers take their passes as before
+            if (used_rows && !p->used_rows && c == 0) std::fprintf(stderr, "fnx: FNX_PF_STAGE_USED: off, not with the latent experts\n");
+            if (p->used_rows) {
+                ckc(cudaMallocHost(&p->cnt_h, NEXP * sizeof(int)), "pinned picks");
+                resources_.pinned_buffer(p->cnt_h);
+                if (c == 0)
+                    std::fprintf(stderr, "fnx: FNX_PF_STAGE_USED %d: one-chunk reads of fewer rows copy in only the experts they pick\n", p->used_rows);
+            }
             p->ep_gu = (const char**) palloc<char*>(resources_, (size_t) NL * NEXP);
             p->ep_dn = (const char**) palloc<char*>(resources_, (size_t) NL * NEXP);
             ckc(cudaMallocHost(&p->ep_hgu, (size_t) NL * NEXP * sizeof(char*)), "pinned tables");
@@ -1536,6 +1559,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         for (Pf* p : pf_) p->R = p->Rk[j], p->bo_f = p->bofk[j], p->inj_f = p->injfk[j], p->ctl = p->ctlk[j], p->bo_a = p->boak[j],
                           p->inj_a = p->injak[j];
     };
+    // FNX_PF_STAGE_USED (fk1_patch.py): a one-chunk pass of fewer rows copies in only the experts each layer's rows picked
+    const bool used_only = staging && nk == 1 && rows < pf_[0]->used_rows && !pf_[0]->rccl;
     // with an ExpertCache: the pass's expert tables, each layer's experts not in a slot at stage[l & 1] (as many as
     // fit, in expert order; the rest in place), the others in their slots
     if (staging)
@@ -1543,7 +1568,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             const ExpertCache& ec = w.ec;
             ckc(cudaMemcpyAsync(p.slot_h, ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
             ckc(cudaStreamSynchronize(b.st), "slots");
-            p.staged = p.in_place = 0;
+            p.staged = p.in_place = p.used = 0;
             for (int l = 0; l < NL; ++l) {
                 const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
                 int n_ram = 0;
@@ -1553,6 +1578,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 char* dn_at = gu_at + (size_t) fit * gs;
                 std::vector<Pf::Copy>& cp = p.copies[l];
                 cp.clear();
+                p.ucopy[l].clear();
                 auto add = [&](const char* src, char* dst, size_t n) {
                     if (!cp.empty() && cp.back().src + cp.back().n == src && cp.back().dst + cp.back().n == dst) cp.back().n += n;
                     else cp.push_back({src, dst, n});
@@ -1573,6 +1599,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         p.ep_hgu[i] = gu_at + (size_t) k * gs, p.ep_hdn[i] = dn_at + (size_t) k * ds;
                         add(w.ec_host_gu[i], gu_at + (size_t) k * gs, gs);
                         add(w.ec_host_dn[i], dn_at + (size_t) k * ds, ds);
+                        if (used_only)
+                            p.ucopy[l].push_back({e, {w.ec_host_gu[i], gu_at + (size_t) k * gs, gs}, {w.ec_host_dn[i], dn_at + (size_t) k * ds, ds}});
                         ++k;
                         p.staged += gs + ds;
                     } else {
@@ -1592,6 +1620,24 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
     };
+    // FNX_PF_STAGE_USED (fk1_patch.py): on card p, once its stream s has layer l's picks per expert (p.cnt_h), the experts picked into
+    // their places in stage[l & 1] on cs (after the layer two before is done with it), as stage_in but only those; copies next to each
+    // other in RAM and in the stage go as one. s waits for them
+    auto stage_used = [&](Pf& p, cudaStream_t s, int l) {
+        ckc(cudaStreamSynchronize(s), "picks");
+        std::vector<Pf::Copy> gu, dn;
+        auto add = [](std::vector<Pf::Copy>& cp, const Pf::Copy& c) {
+            if (!cp.empty() && cp.back().src + cp.back().n == c.src && cp.back().dst + cp.back().n == c.dst) cp.back().n += c.n;
+            else cp.push_back(c);
+        };
+        for (const Pf::UCopy& u : p.ucopy[l])
+            if (p.cnt_h[u.e] > 0) add(gu, u.gu), add(dn, u.dn), p.used += u.gu.n + u.dn.n;
+        ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
+        for (const std::vector<Pf::Copy>* cp : {&gu, &dn})
+            for (const Pf::Copy& c : *cp) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
+        ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
+        ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+    };
     for (int j = 0; j < nk; ++j) {
         use(j);
         each([&](int, CardBuf& b, const CardW&, Pf& p) {
@@ -1601,7 +1647,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             k_pf_streams<<<grid_for((size_t) C * D), 256, 0, b.st>>>(p.xf, p.R, C);
         });
     }
-    if (staging) stage_in(0);
+    if (staging && !used_only) stage_in(0);
     const auto t_up = std::chrono::steady_clock::now();
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
@@ -1640,7 +1686,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     }
     if (sp_pass) {
         for (int l = 0; l < NL; ++l) {
-            if (staging && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
+            if (staging && !used_only && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
             const bool spl = l >= PLE_LAYER;   // this layer's hc reads on the card's own rows, its sums a reduce-scatter
             ring_rs = spl;
             // ---- attention half: a chunk's hc read on its own rows, its mixed gathered (issued a chunk ahead of the half)
@@ -1895,7 +1941,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         each([&](int, CardBuf&, const CardW&, Pf& p) { p.mixed = p.mixk[0]; });
     } else
     for (int l = 0; l < NL; ++l) {
-        if (staging && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
+        if (staging && !used_only && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
         for (int j = 0; j < nk; ++j) {
             use(j);
             // ---- attention half: the last layer's FFN sum (pending in bo_f) first
@@ -2002,8 +2048,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 });
                 continue;
             }
-            // ---- FFN half
-            const int lph_n = g_lat_split && m_.cards[0].L[l].lat_d.q ? 3 : 1;   // edge0_patch6.py: FNX_LAT_SPLIT's passes
+            // ---- FFN half (FNX_PF_STAGE_USED, fk1_patch.py: in two passes over the cards, pass 0 up to the job lists and the layer's picks
+            // per expert to the host, pass 1 the picked experts copied in (stage_used) and the rest)
+            const int lph_n = g_lat_split && m_.cards[0].L[l].lat_d.q ? 3 : used_only ? 2 : 1;   // edge0_patch6.py: FNX_LAT_SPLIT's passes
             for (int lph = 0; lph < lph_n; ++lph) each([&](int, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
@@ -2011,7 +2058,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 DW gu_e = L.gu_e, down_e = L.down_e;
                 if (staging) {
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
-                    if (j == 0 && lph == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                    if (j == 0 && lph == 0 && !used_only) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
                 if (lph == 0) {   // edge0_patch6.py: the router and the jobs in the first pass
                     pf_prof_mark(b, PF_HC);
@@ -2028,6 +2075,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                     k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                    if (used_only) {   // fk1_patch.py: the layer's picks per expert to the host, the experts in pass 1
+                        ckc(cudaMemcpyAsync(p.cnt_h, p.cnt, NEXP * sizeof(int), cudaMemcpyDeviceToHost, s), "picks");
+                        return;
+                    }
+                    pf_prof_mark(b, PF_GU);
+                } else if (used_only) {
+                    stage_used(p, s, l);
                     pf_prof_mark(b, PF_GU);
                 }
                 if (L.lat_d.q) {   // edge0_patch.py: Edge0's latent MoE (D, the experts on rows t * LAT_G + label, z, U)
@@ -2165,7 +2219,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_main).count());
         if (staging)
             for (int c = 0; c < NCARD; ++c)
-                std::fprintf(stderr, "; card %d experts %zu MiB copied in, %zu MiB read in place", c, pf_[c]->staged >> 20, pf_[c]->in_place >> 20);
+                std::fprintf(stderr, "; card %d experts %zu MiB copied in, %zu MiB read in place", c,
+                             (used_only ? pf_[c]->used : pf_[c]->staged) >> 20, pf_[c]->in_place >> 20);
+        if (used_only) std::fprintf(stderr, "; FNX_PF_STAGE_USED: only the picked ones (all %zu MiB a card)", pf_[0]->staged >> 20);
         std::fprintf(stderr, "\n");
     }
 }

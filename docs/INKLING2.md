@@ -33,7 +33,10 @@ Inco AI's and z-lab's block drafter writes 8.3 % faster than DSpark on our 56 pr
 English (93.0 → 106.7); `run.sh` uses it by default, `INK2_DRAFTER=dspark` keeps DSpark; it runs on one card and in
 `INK2_MULTI=tpb` too. **A budget for the reasoning** (27 Nov, p75, [below](#a-budget-for-the-reasoning-p75-27-nov)): a
 reasoning that runs past its effort's budget is closed at a sentence end and the model answers; under it the output is the
-same bit for bit.
+same bit for bit. **Lighter reading, an opt-in** (2 Dec, p84,
+[below](#lighter-reading-an-opt-in-long-prompts-read-9-15--faster-p84-2-dec)): `INK2_READ_EXPERTS=3,3,8` reads long prompts
+9-15 % faster with fewer experts in the loop's first two passes; it is lossy and off by default, and without it the output
+is the same bit for bit.
 
 Thinking Machines' **Inkling 2 Mini** (26.4B MoE: 24 layers, layers 6-17 run three times for 48 passes, 128 experts of which 8
 per token, a 1,024-token window on most layers, one full-attention layer in six, NVFP4 experts) on the same two P100s as
@@ -125,6 +128,13 @@ cache), `llamacpp:prompt_seconds_total`, `llamacpp:prompt_tokens_cached_total` (
 `llamacpp:n_drafted_accepted_total`, and the gauge `llamacpp:requests_processing`.
 `GET /slots` gives `id_task`, the request's number (24 Nov), so a client that watches the slot tells back-to-back requests
 apart (without it, our node counted 5-8 short requests in a row as one request of 12-18 s).
+`GET /watch` (2 Dec) is for a monitor on the same machine: the last 4 requests, each with the messages it got after the last
+answer (a system message by its length only) and everything the engine wrote for it, token by token, as it comes
+(`?id=N&od=C` goes on with request N from character C). It answers only 127.0.0.1 / ::1 and no request that carries a proxy's
+`Forwarded`, `X-Forwarded-For` or `X-Real-IP` header; anyone else gets the 404. Replies and the tokens sent to the engine are
+the same with it (16 cases on a fake engine, with and without streaming).
+Capture is disabled by default. Set `env.ink2_watch` to `1` in the Cookbook or set `INK2_WATCH=1` for the standalone server.
+Enable capture only when the listener is private and any reverse proxy blocks `/watch`, since a proxy that omits forwarding headers looks like a local client.
 Checked from a clean clone of this branch on our machine (22 Nov, CUDA 12.4, `HOST_CXX=g++-13`): `build.sh` in 3.5 min
 (llama.cpp downloaded and built anew), `setup.sh`, then for each option `run.sh`, `tools/picture_check.py` and `tools/bench.py`;
 in the morning with the pictures and the 512k option, at noon again with p19's faster reading (the same clone, `build.sh`
@@ -161,6 +171,65 @@ coding agent's write / bash tools worked on our machine. **Pictures**: `image_ur
 local path; checked with one picture a message). Limits: **greedy by default** (sampling with `INK2_SAMPLING=1`, [below](#sampling-a-choice-greedy-by-default-p76-27-nov)), one request at a time (the [test builds for several chats](#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov) take more). A follow-up turn of a
 conversation reads only the new part, and so does a prompt that parts from the conversation earlier or comes back after
 another one ([checkpoints and parked conversations](#conversations-keep-their-place-p21-p23)).
+
+## Lighter reading: an opt-in, long prompts read 9-15 % faster (p84, 2 Dec)
+
+`INK2_READ_EXPERTS=3,3,8` makes the engine read a prompt with fewer experts in the first two passes of the loop. It is **off by
+default and lossy**: after a long prompt the answer can be worded differently. Without the switch the build gives the same
+bits as before, and with it every prompt of up to 2,048 tokens still does.
+
+What it changes:
+- Inkling 2 Mini runs layers 6-17 three times, and in each pass every token goes to 8 of the layer's 128 experts.
+- With `INK2_READ_EXPERTS=k1,k2,k3`, a prompt's token takes only the router's first `k1` experts in pass 1, `k2` in pass 2 and
+  `k3` in pass 3. The kept weights are scaled back to the same sum. An expert that is left out is never read, and that is
+  where the time is saved.
+Cached rows retain the expert choices from their original read. Prompt edits and continuations can therefore depend on cache history with lighter reading enabled.
+
+- These stay full: the prelude (layers 0-5), the tail (layers 18-23), newly computed rows among the prompt's last 2,048 tokens (`INK2_READ_EXACT`)
+  and **every written token**. Writing speed does not change.
+
+Reading on both cards at 512k with DFlash 2, 125 W a card, both builds of this commit in the same window:
+
+| prompt | switch off, tok/s | `3,3,8`, tok/s | |
+|---|---|---|---|
+| 4k tokens | 839.8 | **916.4** | +9.1 % |
+| 30k tokens | 747.0 | **856.2** | +14.6 % |
+| 120k tokens | 479.7 | **529.7** | +10.4 % |
+
+**With the switch off nothing changes:** our 56 prompts give the same tokens as the build before (56 of 56, 94.3 tok/s), and
+the logits after a 4k, a 30k and a 120k prompt are the same bit for bit.
+
+What we checked with `3,3,8`:
+- **Short prompts:** the 56 prompts (all under 2,048 tokens) give the same tokens as with the switch off, at the same speed.
+- **Copying:** a paragraph with numbers and a Python function, placed at 10 % of a 30k-token prompt, came back word for word.
+  The first token's distribution there is 0.004 nats (KL) from the exact one.
+- **Needles:** a code word at 10 %, 50 % and 90 % of a 32k and of a 128k prompt was found 6 times of 6.
+- **A one-sentence summary** after 4k / 30k / 120k tokens: the first token is 0.69 / 0.33 / 0.22 nats from the exact one, and
+  the sentence is worded differently (the three we read were still right).
+- **Tasks without reasoning:** 107 of our own tasks score 93, the same as with the switch off, group by group (45 functions
+  with hidden tests 42, 40 calculations 32, ten questions about a 16k-token text 9). The 97 tasks with short prompts give the
+  same answers to the character.
+- **The ten 16k questions again:** they ask for a short reasoning before the final line. Without the hidden reasoning (effort
+  none) that reasoning came out in terse English instead of the question's language in 8 of 10; as many were right (9).
+  At the default effort (low), where the model reasons before it answers, all ten answers were right and in the question's
+  language, as with the switch off (10 of 10).
+
+Where the edge is: `2,2,8` reads 10-17 % faster, but the copy's first token moves 0.20 nats away (about 50 times more), so
+we stopped at `3,3,8`. `4,4,8` gains 7-11 %.
+
+Limits:
+- A conversation's K/V stay as they were read. After a partly cached conversation the answer can differ from the answer after
+  the same conversation read from the start, because another part of it was read in full.
+- The two-card build only (`build/ink2_v1`). The one-card build ignores the switch (never measured there), and the
+  `INK2_MULTI` builds do not have it.
+- Measured on one machine with our own tests. If you need the same answer every time, or the exact model, leave it off.
+
+```bash
+INK2_READ_EXPERTS=3,3,8 bash engine-inkling2/run.sh /data/inkling2 512k
+```
+
+When it is on, the engine prints `lighter reading (INK2_READ_EXPERTS, lossy): experts a loop pass 3,3,8, the prompt's last
+2048 tokens in full`.
 
 ## DFlash 2: a second drafter, 8 % faster writing (p74, 27 Nov)
 
@@ -1536,6 +1605,9 @@ answer at `max_tokens`; 0 = off), see [JSON by schema](#json-by-schema-and-an-an
 `INK2_THINK_ONCE` (1), `INK2_LOOP_BAN` (1; 0 = the call dropped as before), `INK2_LOOP_USER` (1) and `INK2_LOOP_USER_MSG`,
 `INK2_LOOP_LAST` (0 = off since 1 Dec; e.g. 6), `INK2_LENIENT` (1) and `INK2_TOOL_ERROR` (0), see
 [Loops](#loops-in-the-reasoning-the-answer-or-a-tool-call).
+From 2 Dec (p84) two more engine switches: `INK2_READ_EXPERTS` (unset = off; `k1,k2,k3`, e.g. `3,3,8`: the experts a prompt's
+token takes in loop pass 1, 2 and 3 while the prompt is read, lossy) and `INK2_READ_EXACT` (2048: the prompt's last tokens that
+are read in full when newly computed), see [Lighter reading](#lighter-reading-an-opt-in-long-prompts-read-9-15--faster-p84-2-dec).
 Engine flags: `--model`, `--mtp`, `--draft-vocab`, `--ctx`,
 `--serve SOCK`, or `--tokens FILE [--gen N] [--logits F] [--logits-all F] [--dump DIR]` for tests (`--logits-all`: every row of the last window).
 

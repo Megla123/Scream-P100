@@ -29,6 +29,9 @@
 # temperature, min_p (INK2_MIN_P, 0.05, when it names none) and seed through (both cards and one card; the INK2_MULTI builds
 # stay greedy). The drafts stay exact with it. INK2_THINK_BUDGET (1024,4096,8192,16384,32768 tokens by effort; 0 = off) is the
 # reasoning's budget.
+# Lighter reading (docs/INKLING2.md "Lighter reading", lossy, off by default): INK2_READ_EXPERTS=3,3,8 reads a prompt with 3
+# instead of 8 experts a token in the loop's first two passes (long prompts 9-15 % faster); the prompt's last 2048 tokens
+# (INK2_READ_EXACT) and every written token stay full. Both cards only: the one-card and INK2_MULTI builds ignore it.
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); B=$H/build
 D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}

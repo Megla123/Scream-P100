@@ -217,8 +217,9 @@ def main():
         # cards dynamic (FNX_EXPERT_DYN_GIB=20.16 beside FNX_EXPERT_RAM_GIB=51.571) were measured with the exact 96 GB profile
         # only (λ 0, all experts, no CPU path, the picture encoder off the cards). Every other mode keeps the settings it was
         # measured with; with λ above 0 which experts sit on the cards also changes the picks. The same holds for Keoian's
-        # FNX_DRAFT_STOP_ISO (#13), on by default since 30 Nov in the exact 96 GB profile only
-        for k in ("FNX_CLOCK_K", "FNX_QSA_STAGE", "FNX_DRAFT_STOP_ISO"):
+        # FNX_DRAFT_STOP_ISO (#13), on by default since 30 Nov in the exact 96 GB profile only, and for FNX_PF_STAGE_USED
+        # (docs/GUIDE.md, "Short reads copy only the experts they pick"), on there since 2 Dec
+        for k in ("FNX_CLOCK_K", "FNX_QSA_STAGE", "FNX_DRAFT_STOP_ISO", "FNX_PF_STAGE_USED"):
             cfg["env"].pop(k, None)
         cfg["env"]["FNX_EXPERT_RAM_GIB"] = "52.071"
         if "FNX_EXPERT_DYN_GIB" in cfg["env"]:

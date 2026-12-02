@@ -314,6 +314,34 @@ struct Engine {
     int* h_pos = nullptr;
     float* h_tau = nullptr;
     bool graf = getenv("INK2_GRAF") != nullptr;   // p4c: the writing path's forward as a CUDA graph (measured 21. 11.: no gain, off)
+    // p84: lighter passes of the loop while a prompt is read (opt-in, lossy): picks a row in pass 1, 2, 3 (INK2_READ_EXPERTS,
+    // "k1,k2,k3"), the prompt's last rd_exact positions in full (INK2_READ_EXACT); all TOPK = the same bits as without (no launch).
+    // Written tokens always take every pick. The one-card build ignores it (never measured there)
+    static std::array<int, NPASS> rd_ks(const char* v) {   // "k1,k2,k3": missing values TOPK
+        std::array<int, NPASS> k;
+        k.fill(TOPK);
+        for (int i = 0; v && *v && i < NPASS; ++i) {
+            k[i] = std::max(1, std::min(TOPK, atoi(v)));
+            v = std::strchr(v, ',');
+            if (v) ++v;
+        }
+        return k;
+    }
+    std::array<int, NPASS> rd_k = rd_ks(NC == 1 ? nullptr : getenv("INK2_READ_EXPERTS"));
+    int rd_exact = getenv("INK2_READ_EXACT") ? std::max(0, atoi(getenv("INK2_READ_EXACT"))) : 2048;
+    bool rd_read = false;                 // generate() sets it while it reads the prompt
+    long long rd_tail_from = 1LL << 62;   // the prompt's first position that is read in full
+    bool rd_any() const {
+        for (int i = 0; i < NPASS; ++i)
+            if (rd_k[i] < TOPK) return true;
+        return false;
+    }
+    bool rd_cut(int slot, int& ke) const {   // the slot's layer is in the loop and its pass keeps ke < TOPK picks when reading
+        const int ps = slot < NPHYS ? (slot >= LS && slot < LE ? 1 : 0) : 2 + (slot - NPHYS) / NCORE;
+        if (!ps) return false;
+        ke = rd_k[ps - 1];
+        return ke < TOPK;
+    }
     int pfc = RING >= 4096 ? 2048 : RING - SWA;   // p3: INK2_PF_CHUNK, tokens a reading chunk (p31: RING - SWA with a smaller ring)
     int pf_min = 31;                          // p3: INK2_PF_MIN, shortest piece that goes the reading path (INK2_PF_OFF: never); p23: 41, was MAXT + 1; p27: 31
     std::atomic<unsigned> pf_rec[NC];         // p3: the exchange each card has recorded
@@ -1278,6 +1306,12 @@ struct Engine {
         if (kv8)
             std::fprintf(stderr, "ink2_v1: KV of the full layers int8 from row %d (rot %d, part %d), S %s, Kf/Vf/RB/PV %s\n", std::min(kv8_f16, ctx),
                          kv8_rot, kv8_part, cards[0].P.S == cards[0].part ? "in K.part" : "its own", cards[0].P.shared ? "in Xg/EY/GU" : "their own");
+        if (rd_any()) {   // p84
+            std::string ks;
+            for (int i = 0; i < NPASS; ++i) ks += (i ? "," : "") + std::to_string(rd_k[i]);
+            std::fprintf(stderr, "ink2_v1: lighter reading (INK2_READ_EXPERTS, lossy): experts a loop pass %s, new rows in the prompt's last %d positions in full\n",
+                         ks.c_str(), rd_exact);
+        }
         std::fprintf(stderr, "ink2_v1: loaded in %.1f s, VRAM %.2f / %.2f GiB, ctx %d, reading chunk %d\n", now_s() - t0,
                      cards[0].vram / 1073741824.0, cards[NC - 1].vram / 1073741824.0, ctx, pf_min < (1 << 30) ? pfc : 0);
         if (NC > 1) w1 = std::thread([this]() {   // p30: one card needs no worker
@@ -1786,6 +1820,11 @@ struct Engine {
         } else {
             k_route<<<T, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw);
             k_jobs<<<1, MAXT * TOPK, 0, K.st>>>(K.topi, K.jobs, T);
+        }
+        {   // p84: a lighter pass for a prompt's piece that lies before its tail read in full (never a written token)
+            int ke;
+            if (rd_read && (long long) n_past + T <= rd_tail_from && rd_cut(slot, ke))
+                k_read_trim<<<(T + 63) / 64, 64, 0, K.st>>>(K.topi, K.topw, K.jobs, T, ke, wscale);
         }
         const int nj = T * TOPK;
         if (L.ec.nfill) {   // p32: picked RAM experts into the layer's cache (the tables then point there; p34: or the scratch)
@@ -2917,10 +2956,11 @@ struct Engine {
         CK(cudaStreamSynchronize(K.st));
         P.h_offs[0] = 0;
         for (int e = 0; e < NE; ++e) P.h_offs[e + 1] = P.h_offs[e] + P.h_cnt[e];
+        const int nk = P.h_offs[NE];   // p84: the kept picks' rows (n without lighter reading)
         CK(cudaMemcpyAsync(P.offs, P.h_offs.data(), (NE + 1) * 4, cudaMemcpyHostToDevice, K.st));
         CK(cudaMemsetAsync(P.cursor, 0, NE * 4, K.st));
         k_exp_fill<<<(n + 255) / 256, 256, 0, K.st>>>(P.topi, n, P.offs, P.cursor, P.slotrow, P.rowtok, P.rowexp);
-        k_gather_rows<<<(unsigned) (((size_t) n * (N / 4) + 255) / 256), 256, 0, K.st>>>(P.FN, P.rowtok, n, P.Xg);
+        k_gather_rows<<<(unsigned) (((size_t) nk * (N / 4) + 255) / 256), 256, 0, K.st>>>(P.FN, P.rowtok, nk, P.Xg);
         const size_t gu_rows = 2 * FF_C, gu_e = gu_rows * N, dn_e = (size_t) N * FF_C;
         if (L.nres < NE && P.stg[0] && !pf_deq && gemm5 && !ilv && !gemm2 && (L.fp4 || q8g)) {   // p31
             experts_pf_staged(K, L, C);
@@ -2931,7 +2971,7 @@ struct Engine {
             const int nt = fp4_tiles(P.h_offs.data(), P.h_tiles.data());
             CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
             fp4_gemm_pf(K, nt, L.gu, gu_rows * (N / 64) * 36, (int) gu_rows, N, P.Xg, N, P.GU, (int) gu_rows, L.gu_t);   // p50
-            k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, L.gu_s, situ_b, situ_lb);
+            k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, L.gu_s, situ_b, situ_lb);
             fp4_gemm_pf(K, nt, L.dn, (size_t) N * (FF_C / 64) * 36, N, FF_C, P.HH, FF_C, P.EY, N, L.dn_t);   // p50
             if (comb) moe_comb(K, L, 0, C);
             return;
@@ -2941,7 +2981,7 @@ struct Engine {
             CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
             k_q8_gemm5<<<dim3(gu_rows / F4M, nt), 256, 0, K.st>>>((const int8_t*) L.gu, L.gu_d, gu_e, gu_rows * (N / 32), N, P.tiles, P.Xg, N,
                                                                    P.GU, (int) gu_rows, tile_s, L.gu_t);
-            k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, nullptr, situ_b, situ_lb);
+            k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, nullptr, situ_b, situ_lb);
             k_q8_gemm5<<<dim3(N / F4M, nt), 256, 0, K.st>>>((const int8_t*) L.dn, L.dn_d, dn_e, (size_t) N * (FF_C / 32), FF_C, P.tiles, P.HH,
                                                              FF_C, P.EY, N, tile_s, L.dn_t);
             if (comb) moe_comb(K, L, 0, C);
@@ -2950,7 +2990,7 @@ struct Engine {
         if (L.fp4 && !pf_deq) {   // p3c: the NVFP4 tiles straight from the weights (p4d: planar unless INK2_FP4_ILV)
             auto gemm = ilv ? k_fp4_gemm<false> : (gemm2 ? k_fp4_gemm2<true> : k_fp4_gemm<true>);   // p3e: INK2_GEMM2 = 128 x 128 tiles
             gemm<<<dim3(gu_rows / F4M, NE), 256, 0, K.st>>>(L.gu, gu_rows * (N / 64) * 36, (int) gu_rows, N, P.offs, P.Xg, N, P.GU, (int) gu_rows);
-            k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, L.gu_s, situ_b, situ_lb);
+            k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, L.gu_s, situ_b, situ_lb);
             gemm<<<dim3(N / F4M, NE), 256, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, FF_C, P.offs, P.HH, FF_C, P.EY, N);
             if (comb) moe_comb(K, L, 0, C);
             return;
@@ -2983,7 +3023,7 @@ struct Engine {
                 }
             }
             if (pass == 0)
-                k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, L.fp4 ? L.gu_s : nullptr, situ_b, situ_lb);
+                k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, L.fp4 ? L.gu_s : nullptr, situ_b, situ_lb);
         }
         if (comb) moe_comb(K, L, 0, C);
     }
@@ -2992,7 +3032,7 @@ struct Engine {
     // down halves; group g in buffer g & 1, copied on sd while the group before it is multiplied (evS: filled, evU: free again)
     void experts_pf_staged(Card& K, const LW& L, int C) {
         PFB& P = K.P;
-        const int n = C * TOPK;
+        const int n = P.h_offs[NE];   // p84: the kept picks' rows (C * TOPK without lighter reading; experts_pf counted them)
         const size_t gu_rows = 2 * FF_C, gu_e = gu_rows * N, dn_e = (size_t) N * FF_C;
         const size_t gb = L.fp4 ? gu_rows * (N / 64) * 36 : gu_e + gu_rows * (N / 32) * 2;
         const size_t db = L.fp4 ? (size_t) N * (FF_C / 64) * 36 : dn_e + (size_t) N * (FF_C / 32) * 2;
@@ -3189,6 +3229,11 @@ struct Engine {
         rmsC(f, L.ffn_norm, P.FN);
         sgemm(K, L.gate_inp, NE, N, P.FN, N, P.lg, NE, C);
         k_route<<<C, NE, 0, K.st>>>(P.lg, L.probs_b, wscale, P.topi, P.topw);
+        {   // p84: a lighter pass when reading a prompt, a chunk whose rows all lie before its tail read in full
+            int ke;
+            if (rd_read && (long long) p0 + C <= rd_tail_from && rd_cut(slot, ke))
+                k_read_trim<<<(C + 63) / 64, 64, 0, K.st>>>(P.topi, P.topw, nullptr, C, ke, wscale);
+        }
         if (part == 1) {   // zip
             experts_pf(K, L, C, false);
             zx_start(K, P.MO, C, [&](int r0, int r1) { moe_comb(K, L, r0, r1); });
@@ -3338,7 +3383,9 @@ struct Engine {
     void forward_card(int c, int T, int nparts, bool all_rows) {
         Card& K = cards[c];
         CK(cudaSetDevice(K.dev));
-        if (T == 1 && !all_rows && !dumping && graf) {   // p4c: replay (or first capture) this parts bucket's graph
+        // A graph keyed by the number of parts cannot also capture the per-request trim decision.
+        if (T == 1 && !all_rows && !dumping && graf &&
+            !(rd_read && (long long) n_past + T <= rd_tail_from && rd_any())) {   // p4c: replay (or first capture) this parts bucket's graph
             auto it = K.graphs.find(nparts);
             if (it == K.graphs.end()) {
                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
@@ -4007,6 +4054,12 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         }
     }
     g.cached = (int) same;
+    struct ReadPasses {   // p84: the prompt by INK2_READ_EXPERTS, its last rd_exact positions in full; off again however the reading ends
+        Engine& e;
+        ~ReadPasses() { e.rd_read = false; }
+    } read_passes{e};
+    e.rd_read = true;
+    e.rd_tail_from = (long long) tok.size() - e.rd_exact;
     if (e.ck_on) {
         // p21: checkpoints on the way: at the hints (where the prompt's messages start: the last one always, others when ck_gap
         // tokens past the stop before), every ck_every tokens of a long stretch, and before the last token (p8's place)
@@ -4038,6 +4091,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
     }
     if (cancelled && (*cancelled)()) throw PrefillCancelled{};
     g.read_s = now_s() - t0;
+    e.rd_read = false;   // p84: writing from here
     {   // p21: FNV-1a of the logits after the prompt (tests compare a read after going back with a read from the start)
         unsigned long long h = 1469598103934665603ULL;
         const unsigned* w = (const unsigned*) e.h_logits;

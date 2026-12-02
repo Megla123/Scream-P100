@@ -354,6 +354,25 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
 
 ## 📰 News
 
+- **2 Dec 2026 (later):** 🦑 ⚠️ **Inkling 2 Mini can read long prompts 9-15 % faster: an opt-in, lossy.**
+  `INK2_READ_EXPERTS=3,3,8` reads a prompt with 3 instead of 8 experts a token in the first two of the loop's three passes.
+  The third pass, the prompt's last 2,048 tokens and every written token stay full.
+  - On our two P100 at 125 W a card (512k): a 4k prompt is read at 916 tok/s instead of 840, a 30k prompt at 856 instead of
+    747, a 120k prompt at 530 instead of 480. Writing is the same.
+  - **Off by default.** Without the switch the build gives the same tokens as before (56 of 56 prompts) and the same logits
+    after 4k, 30k and 120k prompts. With it, every prompt of up to 2,048 tokens still gives the same tokens.
+  - With it, a paragraph and a function came back word for word from a 30k prompt, six of six needles were found up to 128k,
+    and 107 of our tasks scored the same (93). After a long prompt the wording can differ.
+    [Details](docs/INKLING2.md#lighter-reading-an-opt-in-long-prompts-read-9-15--faster-p84-2-dec).
+
+- **2 Dec 2026:** ⚡ **Short reads in the exact UD-Q4_K_XL are up to 20 % faster, the same bits.** A read of fewer than
+  768 new tokens, such as a chat's next turn or a tool's result, now copies in only the experts its tokens pick, after
+  each layer's router (`FNX_PF_STAGE_USED=768` in the two UD-Q4_K_XL templates).
+  - On our two P100 at 125 W a card (512k): 404 new tokens are read in 2.41 s instead of 2.91 (+20.5 %), and 512 in
+    2.46 s instead of 2.79 (+13.2 %). From 768 tokens on, copying all of a layer's experts ahead is faster, so that stays.
+  - Writing is the same (+0.5 %). The first-token logits are the same in 42 of 42 requests (KL 0), and so are the greedy
+    answers. [Details](docs/GUIDE.md#short-reads-copy-only-the-experts-they-pick-2-dec).
+
 - **30 Nov 2026:** ⚡ **The exact UD-Q4_K_XL writes up to 11 % faster, the same bits.** The expert cache on the cards now
   counts how often each expert is used (`FNX_CLOCK_K=3`) and uses every VRAM slot it has (`FNX_EXPERT_DYN_GIB=20.16`).
   Deep in a chat, a new kernel stages the indexer's keys in shared memory (`FNX_QSA_STAGE=1`).

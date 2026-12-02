@@ -409,6 +409,76 @@ it (P), in turn C P C P, each on a fresh load; the numbers are the means of the 
 measured: the 64 GB and 32 GB modes, the Coder mask, the fast profile, `--cpu-experts`, `--pictures-gpu`, any
 `--route-prior` above 0, and another `--draft-vocab` (the tables were fit with the Slovenian one).
 
+### Short reads copy only the experts they pick (2 Dec)
+
+Since 2 Dec 2026 the two UD-Q4_K_XL templates also set **`FNX_PF_STAGE_USED=768`**. It changes how a short read gets
+its experts onto the cards, and nothing that is computed.
+
+A read of `FNX_PF_STAGE_ROWS` (256) tokens or more stages its experts. Before a layer runs, the engine copies all of
+that layer's experts that are not in a VRAM slot into a stage buffer on each card, one layer ahead of the work. For a
+whole pass that is about 27 GiB a card. A short read needs only a part of them, because each of its tokens picks just
+a few experts a layer.
+
+With the switch, a read that is one chunk of fewer than 768 tokens does each layer in two steps:
+1. The layer's router runs, and the count of picks per expert goes to the host.
+2. Only the experts that were picked are copied in, to the same places in the stage buffer as before.
+
+The expert kernels then read the same bytes from the same places, so the output is the same bits. The price is that a
+layer's copy can no longer start a layer ahead: it waits for the layer's router. Below about 700 tokens the smaller
+copy wins. From 768 tokens on, nearly every expert is picked and the full copy, which overlaps the layer before, is
+faster, so reads of 768 tokens and more stage as before.
+
+Short reads are most of a conversation: the next turn of a chat, a tool's result in an agent's loop, a short question.
+Measured on our two P100 at 125 W a card, the 512k profile with 30 Nov's settings, the build before (`2ac39cf3`) and
+the same build with this change, each with the switch on for every read. Milliseconds to read, the mean of 3 reads:
+
+| New tokens | Context before | Before | With the switch | Speed |
+|---:|---:|---:|---:|---:|
+| 404 | 0 | 2,905 | **2,411** | +20.5 % |
+| 512 | 0 | 2,787 | **2,463** | +13.2 % |
+| 576 | 0 | 2,800 | **2,575** | +8.7 % |
+| 640 | 0 | 2,809 | **2,640** | +6.4 % |
+| 704 | 0 | 2,839 | 2,820 | +0.7 % |
+| 768 | 0 | 2,839 | 2,920 | −2.8 % |
+| 404 | 16,384 | 2,890 | **2,375** | +21.7 % |
+| 512 | 16,384 | 2,847 | **2,734** | +4.1 % |
+| 640 | 16,384 | 2,877 | **2,794** | +2.9 % |
+
+The first tokens and the first-token logits of all 31 reads were the same with and without it. Hence the bound 768.
+
+Writing, against the build before with the same settings, in turn P K P K at 125 W a card, each on a fresh load:
+
+| Test | Before (P) | With the switch (K) | Change |
+|---|---:|---:|---:|
+| Fresh writing | 55.87 | 56.38 | +0.9 % |
+| Code edit (Python) | 68.43 | 69.42 | +1.4 % |
+| Text edit (Markdown) | 71.57 | 71.77 | +0.3 % |
+| Koda's sampling | 56.44 | 56.64 | +0.3 % |
+| Klepet's sampling | 56.21 | 56.33 | +0.2 % |
+| Writing after a 36k read | 47.90 | 47.90 | the same |
+
+- **Same answers:** the first-token logits of 42 requests were the same in every run (KL 0). The greedy answers (6 of
+  6) were the same, and with a fixed seed so were the sampled ones (9 of 9).
+- **Writing** is the same within the noise (+0.5 % on the geometric mean). The gain is the time to the first token of a
+  short read.
+
+Our production has run it since 1 Dec, 22:04 CET (`85cb5642`: `2ac39cf3`'s sources with this change in `prefill.cu`).
+In this repository's `prefill.cu` the same passes over the cards also serve Edge0's latent layers (`FNX_LAT_SPLIT`).
+The switch adds its second step as one more pass there, and it stays off with `FNX_LATENT`.
+
+**Turning it off.** Remove `FNX_PF_STAGE_USED` from the profile, or set it to 0. The engine then stages as before, copy
+for copy. `fill_profile.py` leaves it out wherever it was not measured: the 64 GB and 32 GB modes, the Coder mask, the
+fast profile, `--cpu-experts`, `--pictures-gpu` and any `--route-prior` above 0.
+
+**Looked at and left out:**
+- **A better guess of the next layer's experts while writing.** The engine already copies in two guesses a row for layer
+  l + 1, taken from layer l's input to layer l + 1's router. That gives code edits +5-6 % against no guesses. We
+  replayed a real trace through a copy of the cache, which matches the engine's own count to 0.002 copies a layer-window.
+  A different order of guesses was no better at the same number of copies, and about +1 % at best with 54 % more
+  copies. Even a perfect guess would give about +1.7 % at the same number of copies.
+- **Lossless compression of the experts in VRAM:** their bytes shrink by about 5 % at most, and decoding them on the
+  P100 costs more than the copies it saves.
+
 ## Coder
 
 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF)

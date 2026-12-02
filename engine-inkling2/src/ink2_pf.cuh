@@ -83,11 +83,15 @@ __global__ void k_conv_state(const float* x, int C, float* st, int T) {   // the
 // within an expert does not change any row's result)
 __global__ void k_exp_count(const int* topi, int n, int* cnt) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) atomicAdd(&cnt[topi[i]], 1);
+    if (i < n && topi[i] >= 0) atomicAdd(&cnt[topi[i]], 1);   // p84: a pick a lighter reading pass left out
 }
 __global__ void k_exp_fill(const int* topi, int n, const int* offs, int* cur, int* slotrow, int* rowtok, int* rowexp) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (topi[i] < 0) {   // p84: a pick a lighter reading pass left out (no row; the sum skips it)
+        slotrow[i] = 0;
+        return;
+    }
     const int e = topi[i], r = offs[e] + atomicAdd(&cur[e], 1);
     slotrow[i] = r;
     rowtok[r] = i / TOPK;
@@ -118,6 +122,7 @@ __global__ void k_moe_comb(const float* ey, const int* slotrow, const int* topi,
     float v = 0;
     for (int k = 0; k < TOPK; ++k) {
         const int s = t * TOPK + k;
+        if (topw[s] == 0.0f) continue;   // p84: a pick a lighter reading pass left out
         const float y = ey[(size_t) slotrow[s] * N + c];
         v += (ds ? y * ds[topi[s]] : y) * topw[s];
     }

@@ -13,6 +13,8 @@ or 48 within 6 GB on 23 Nov (`INK2_LOSSY=1`, output changes).
 **Several chats at once** (test builds `build/ink2_tpb` and `build/ink2_pp`, `INK2_MULTI=tpb|pp`): up to 4-6 conversations
 write together, 121 / 136 tok/s in all with 2 / 4 (`ink2_tpb`, alone bit for bit `ink2_v1`) or 148 / 162-166 with 4 / 6
 (`ink2_pp`, a pipeline), each answer the same as alone.
+**Lighter reading** (2 Dec, opt-in, lossy): `INK2_READ_EXPERTS=3,3,8` reads long prompts 9-15 % faster with fewer experts in the
+loop's first two passes; off by default, and without it the output is the same bit for bit.
 The full write-up: [docs/INKLING2.md](../docs/INKLING2.md).
 
 ```bash
@@ -20,6 +22,7 @@ bash engine-inkling2/build.sh                 # build/ink2_v1, ink2_1c, ink2_tpb
 bash engine-inkling2/setup.sh /data/inkling2  # model 17.6 GB + drafters 0.99 + 0.4 GB + projector 0.64 GB (--no-pictures: without), a venv
 bash engine-inkling2/run.sh /data/inkling2 [CTX=32768|256k|512k] [PORT=8080]   # log also in /data/inkling2/ink2-PORT.log
 INK2_CARDS=1 bash engine-inkling2/run.sh /data/inkling2   # one P100 (INK2_LOSSY=1: faster, ~2 GB less RAM, output changes)
+INK2_READ_EXPERTS=3,3,8 bash engine-inkling2/run.sh /data/inkling2 512k   # lighter reading of long prompts (lossy, both cards)
 INK2_MULTI=tpb bash engine-inkling2/run.sh /data/inkling2  # up to 4 chats at once (test build; INK2_MULTI=pp: the pipeline)
 python3 engine-inkling2/tools/bench.py http://127.0.0.1:8080
 python3 engine-inkling2/tools/picture_check.py http://127.0.0.1:8080

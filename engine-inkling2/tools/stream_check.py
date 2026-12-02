@@ -1,5 +1,5 @@
 """Exercise the HTTP handler against a scripted Unix-socket engine, without CUDA or GGUF."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import http.client
 import importlib.util
@@ -124,6 +124,32 @@ class Streaming(unittest.TestCase):
         engine_record(conn, t=[self.ink.T_MODEL, self.ink.T_TOOL, *raw])
         if end:
             engine_record(conn, t=[self.ink.T_END])
+
+    def test_watch_is_local_uncached_and_opt_in(self):
+        directory = Path(self.resources.enter_context(TemporaryDirectory()))
+        recipe = directory / "recipe.json"
+        recipe.write_text('{"settings": {}}', encoding="utf-8")
+        self.assertIsNone(self.ink.WATCH)
+        disabled = load_server(directory, extra_args=["--active-recipe-file", str(recipe)])
+        self.assertIsNone(disabled.WATCH)
+        enabled = load_server(directory, extra_args=["--active-recipe-file", str(recipe)],
+                              settings={"INK2_WATCH": "1"})
+        self.assertIsNotNone(enabled.WATCH)
+
+        for watch, headers, status in (
+            (None, {}, 404),
+            (enabled.WATCH, {"Forwarded": "for=192.0.2.1"}, 404),
+            (enabled.WATCH, {"X-Forwarded-For": ""}, 404),
+            (enabled.WATCH, {}, 200),
+        ):
+            with self.subTest(status=status, headers=headers), patch.object(self.ink, "WATCH", watch):
+                with closing(http.client.HTTPConnection("127.0.0.1", self.http.server_port, timeout=3)) as client:
+                    client.request("GET", "/watch", headers=headers)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, status)
+                    if status == 200:
+                        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                    response.read()
 
     def test_streamed_tool_arguments_and_close(self):
         response = self.request().getresponse()

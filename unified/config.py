@@ -87,9 +87,9 @@ BACKEND_STARTUP_ENV = {
         "INK2_PF_QSF", "INK2_PF_QSF_MAX", "INK2_PF_RB", "INK2_PF_SMB", "INK2_PF_ZIP", "INK2_PV_SPLIT",
         "INK2_Q8G", "INK2_R6WPB", "INK2_R7TPB", "INK2_ROWS2", "INK2_ROWS3", "INK2_SHARE", "INK2_SNAP",
         "INK2_STARE", "INK2_T1TT", "INK2_TILE_S", "INK2_VRAM_LOG", "INK2_WIN_SEG", "INK2_XLL",
-        "INK2_XSPLIT",
+        "INK2_XSPLIT", "INK2_READ_EXPERTS", "INK2_READ_EXACT",
         # Controls read by the HTTP adapter and launcher.
-        "INK2_PICTURES", "INK2_VISION_TIMEOUT_SECONDS",
+        "INK2_PICTURES", "INK2_VISION_TIMEOUT_SECONDS", "INK2_WATCH",
         "INK2_ANSWER_RESERVE", "INK2_EFFORT", "INK2_EMPTY_NOTE", "INK2_EMPTY_STEP",
         "INK2_ENGINE_SECONDS", "INK2_FORCE_MIN_P", "INK2_FORCE_TEMP", "INK2_IMG_DIR",
         "INK2_JSON_SCHEMA", "INK2_LENIENT", "INK2_LOG_EVERY", "INK2_MIN_P", "INK2_OA_LOOKUP",
@@ -101,7 +101,8 @@ BACKEND_STARTUP_ENV = {
         "INK2_LOOP_RESAMPLE", "INK2_LOOP_SEED", "INK2_LOOP_SIG", "INK2_LOOP_SYSTEM",
         "INK2_LOOP_TEXT", "INK2_LOOP_TURNS", "INK2_LOOP_USER", "INK2_LOOP_USER_MSG",
     },
-    "strata-split": {"FNX_SSD_EXPERTS", "FNX_SSD_RAM_GIB", "FNX_SSD_AHEAD", "FNX_SSD_THREADS", "FNX_SSD_COPIERS"},
+    "strata": {"FNX_PF_STAGE_USED"},
+    "strata-split": {"FNX_PF_STAGE_USED", "FNX_SSD_EXPERTS", "FNX_SSD_RAM_GIB", "FNX_SSD_AHEAD", "FNX_SSD_THREADS", "FNX_SSD_COPIERS"},
 }
 SAMPLING_ORDER = (
     "temperature", "top_p", "top_k", "min_p", "repetition_penalty", "frequency_penalty",
@@ -283,7 +284,7 @@ def validate_settings(values):
     sampler, backend = values["sampler"], values["backend"]
     drafter = values["inkling_drafter"]
     if backend == "ink2_v1":
-        for name, limit in (("INK2_LOOP_MINP", 999), ("INK2_LOOP_LAST", None)):
+        for name, limit in (("INK2_LOOP_MINP", 999), ("INK2_LOOP_LAST", None), ("INK2_READ_EXACT", 2147483647)):
             value = values["env"].get(name)
             if value is None:
                 continue
@@ -292,8 +293,24 @@ def validate_settings(values):
             except ValueError:
                 number = -1
             if number < 0 or (limit is not None and number > limit):
-                valid = "an integer from 0 to 999" if limit is not None else "a nonnegative integer"
+                valid = f"an integer from 0 to {limit}" if limit is not None else "a nonnegative integer"
                 raise ValueError(f"env.{name.lower()} must be {valid}")
+        experts = values["env"].get("INK2_READ_EXPERTS")
+        if experts is not None:
+            counts = scalar_text(experts).split(",")
+            if not 1 <= len(counts) <= 3 or any(count.strip() not in {"1", "2", "3", "4", "5", "6", "7", "8"} for count in counts):
+                raise ValueError("env.ink2_read_experts must contain one to three comma-separated counts from 1 to 8")
+        watch = values["env"].get("INK2_WATCH")
+        if watch is not None and scalar_text(watch) not in ("0", "1"):
+            raise ValueError("env.ink2_watch must be 0 or 1")
+    stage_used = values["env"].get("FNX_PF_STAGE_USED")
+    if backend in ("strata", "strata-split") and stage_used is not None:
+        try:
+            rows = int(scalar_text(stage_used))
+        except ValueError:
+            rows = -1
+        if not 0 <= rows <= 2147483647:
+            raise ValueError("env.fnx_pf_stage_used must be an integer from 0 to 2147483647")
     if drafter not in ("auto", "dspark", "dflash2", "off"):
         raise ValueError("inkling_drafter must be auto, dspark, dflash2 or off")
     if drafter != "auto" and backend not in (None, "ink2_v1"):

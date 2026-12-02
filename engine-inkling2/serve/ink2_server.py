@@ -40,7 +40,9 @@ prompt are collapsed into one line each run (INK2_LOOP_COLLAPSE); a loop is also
 looping call cannot be written again (INK2_LOOP_BAN: back to its first token, banned there through the engine's "ban"); a user
 message after the system one when the loop goes on (INK2_LOOP_USER); an optional step without tools after repeated copies (INK2_LOOP_LAST); calls
 in other forms read too (INK2_LENIENT); tool errors as <|content_tool_error|> with INK2_TOOL_ERROR=1 (off by default). A tool
-result's name is the nearest call's with its id. An engine without "ban" is seen at once and the looping call is dropped."""
+result's name is the nearest call's with its id. An engine without "ban" is seen at once and the looping call is dropped.
+GET /watch, for a monitor on the same machine: what the last requests got and everything the engine wrote for them, token by
+token, as it comes (Watch). It answers only 127.0.0.1 / ::1 and no request a proxy forwarded; anyone else gets the 404."""
 import argparse
 import array
 import base64
@@ -157,6 +159,13 @@ METRICS = [   # name, type, help, value
      lambda: TOTALS["loop_drops"]),
 ]
 LOG_EVERY = float(os.environ.get("INK2_LOG_EVERY", "60"))
+# GET /watch (a monitor on this machine; see do_GET for who gets it): the last WATCH_KEEP requests, each with what it got (the
+# messages after the last answer, WATCH_MSG characters a message, WATCH_IN in all, the system message's length only) and all the
+# engine wrote for it as it comes, token by token: special tokens by their names, what the server put between two engine passes
+# (a note, a closed reasoning) and how many tokens it cut there. ?id=N&od=C: request N's text from character C on (the later
+# requests whole); &rep=R: at most R characters of each. Nothing else changes: the record is kept beside the request, every step
+# of it in a try (Watch).
+WATCH_KEEP, WATCH_OUT, WATCH_MSG, WATCH_IN = 4, 262144, 8000, 24000
 KEEPALIVE_SECONDS = 15
 POLL_SECONDS = 1
 QUEUE_SECONDS = 3600
@@ -1853,6 +1862,8 @@ def engine_lines(req, service):
                 raise ConnectionError("the engine closed while receiving the prompt")
             pending = pending[sent:]
             idle_deadline = time.monotonic() + ENGINE_SECONDS
+        if WATCH is not None:
+            WATCH.engine(req)
         buf = b""
         while True:
             service()
@@ -1869,7 +1880,199 @@ def engine_lines(req, service):
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 if line.strip():
-                    yield json.loads(line)
+                    msg = json.loads(line)
+                    if WATCH is not None and "t" in msg:
+                        WATCH.toks(msg["t"])
+                    yield msg
+
+
+def _watch_text(content):
+    """/watch: a message's content as text (its text parts; a picture as [picture])."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for p in content:
+            if isinstance(p, dict):
+                kind = str(p.get("type") or "")
+                out.append(p.get("text") or "" if "text" in kind else "[picture]" if "image" in kind else f"[{kind}]")
+            elif isinstance(p, str):
+                out.append(p)
+        return "".join(out)
+    return "" if content is None else json.dumps(content, ensure_ascii=False)
+
+
+_WATCH_KIND = {k: v for k, v in {T_THINK: "r", T_TEXT: "c", T_TOOL: "tool", T_MODEL: "h", T_END: "h", T_ERR: "tool"}.items()
+               if k is not None}
+
+
+class Watch:
+    """/watch (see WATCH_KEEP). A request's record: "in" (what it got), "segs" ([kind, [text, ...], characters], kind "r"
+    reasoning, "c" answer, "h" a message's head (a call's tool name), "tool" a call's arguments, "sp" a special token, "s" tokens
+    the server put in, "x" a cut) and its numbers. Every method swallows its own errors."""
+
+    def __init__(self):
+        self.mutex = threading.Lock()
+        self.recs = collections.deque(maxlen=WATCH_KEEP)
+        self.cur, self.seq = None, 0
+
+    def begin(self, body, msgs, n_ids):
+        self.cur = None
+        try:
+            last = max((i for i, m in enumerate(msgs) if m.get("role") == "assistant"), default=-1)
+            new, room = [], WATCH_IN
+            for i, m in enumerate(msgs):
+                role = m.get("role")
+                if i <= last or role in ("system", "developer"):
+                    continue
+                text = _watch_text(m.get("content"))
+                keep = min(len(text), WATCH_MSG, max(room, 0))
+                item = {"role": role, "text": text[:keep], "chars": len(text)}
+                if role == "tool":
+                    item["name"] = m.get("name") or call_name(msgs, i)
+                new.append(item)
+                room -= keep
+            calls = [(c.get("function") or {}).get("name") for c in (msgs[last].get("tool_calls") or [])] if last >= 0 else []
+            tools = body.get("tools") or []
+            got = {"messages": len(msgs), "new": new, "after_answer": last >= 0, "calls": calls,
+                   "system_chars": sum(len(_watch_text(m.get("content"))) for m in msgs if m.get("role") in ("system", "developer")),
+                   "tools": len(tools), "tool_names": [(t.get("function") or {}).get("name") for t in tools[:40] if isinstance(t, dict)],
+                   "effort": effort_of(body), "max_tokens": body.get("max_tokens") or body.get("max_completion_tokens"),
+                   "stream": bool(body.get("stream"))}
+            with self.mutex:
+                self.seq += 1
+                rec = {"id": self.seq, "t0": time.time(), "t1": None, "t_first": None, "prompt": n_ids, "in": got, "segs": [],
+                       "n": 0, "drop": 0, "n_tok": 0, "finish": None, "timings": None, "kind": "c", "base": None, "wrote": [],
+                       "dec": codecs.getincrementaldecoder("utf-8")(errors="replace")}
+                self.recs.append(rec)
+            self.cur = rec
+        except Exception:
+            pass
+
+    def _add(self, rec, kind, text):   # under the mutex
+        if not text:
+            return
+        segs = rec["segs"]
+        if segs and segs[-1][0] == kind:
+            segs[-1][1].append(text)
+            segs[-1][2] += len(text)
+        else:
+            segs.append([kind, [text], len(text)])
+        rec["n"] += len(text)
+        while rec["n"] - rec["drop"] > WATCH_OUT and len(segs) > 1:
+            rec["drop"] += segs.pop(0)[2]
+        if rec["n"] - rec["drop"] > 2 * WATCH_OUT:   # one part over the limit: its head goes
+            s = "".join(segs[0][1])
+            cut = len(s) - WATCH_OUT
+            segs[0][1], segs[0][2] = [s[cut:]], len(s) - cut
+            rec["drop"] += cut
+
+    def _text(self, rec, ids, kind=None):   # under the mutex
+        for t in ids:
+            if t in SPECIAL or t == EOS:
+                self._add(rec, kind or rec["kind"], rec["dec"].decode(b"", final=True))
+                self._add(rec, "sp", TOKS[t] if t < len(TOKS) else f"<{t}>")
+                rec["kind"] = _WATCH_KIND.get(t, rec["kind"])
+            elif 0 <= t < len(TOKS):
+                self._add(rec, kind or rec["kind"], rec["dec"].decode(token_bytes(t)))
+            else:
+                self._add(rec, kind or rec["kind"], f"<{t}>")
+
+    def engine(self, req):
+        """An engine pass begins: against the last pass (its prompt + what it wrote), what the server cut and put in."""
+        rec = self.cur
+        if rec is None:
+            return
+        try:
+            toks = req.get("tokens") or []
+            with self.mutex:
+                base, wrote = rec["base"], rec["wrote"]
+                if base is None:   # the first pass: the part the prompt ends in
+                    for t in reversed(toks[-64:]):
+                        if t in _WATCH_KIND:
+                            rec["kind"] = _WATCH_KIND[t]
+                            break
+                else:
+                    k, m = base, min(len(toks), base + len(wrote))
+                    while k < m and toks[k] == wrote[k - base]:
+                        k += 1
+                    cut = base + len(wrote) - k
+                    if cut > 0:
+                        self._add(rec, "x", f" [the server cut {cut} tokens] ")
+                    if len(toks) > k:
+                        self._text(rec, toks[k:], "s")
+                    if cut <= 0 and len(toks) <= k:
+                        self._add(rec, "x", " [the engine writes on] ")
+                rec["base"], rec["wrote"] = len(toks), []
+        except Exception:
+            pass
+
+    def toks(self, ids):
+        rec = self.cur
+        if rec is None:
+            return
+        try:
+            with self.mutex:
+                if rec["t_first"] is None:
+                    rec["t_first"] = time.time()
+                rec["wrote"].extend(ids)
+                rec["n_tok"] += len(ids)
+                self._text(rec, ids)
+        except Exception:
+            pass
+
+    def end(self, finish, timings):
+        rec = self.cur
+        if rec is None:
+            return
+        try:
+            with self.mutex:
+                rec.update(t1=time.time(), finish=finish, timings=timings, wrote=[])
+        except Exception:
+            pass
+
+    def close(self):   # the request is over (also when it failed or its client left)
+        rec, self.cur = self.cur, None
+        if rec is None:
+            return
+        try:
+            with self.mutex:
+                if rec["t1"] is None:
+                    rec.update(t1=time.time(), finish="interrupted", wrote=[])
+        except Exception:
+            pass
+
+    def view(self, path):
+        try:
+            q = dict(p.split("=", 1) for p in (path.split("?", 1)[1] if "?" in path else "").split("&") if "=" in p)
+            want, od, rep = int(q.get("id", 0)), int(q.get("od", 0)), int(q.get("rep", 0))
+            st = STATE
+            live = {k: st.get(k) for k in ("busy", "n_prompt", "n_decoded", "part", "t_start", "requests", "tokens_out",
+                                            "n_cache", "n_total")}
+            if st.get("busy") and not st.get("n_decoded") and st.get("n_total") is not None:   # as /slots says it
+                live["read_est"] = read_estimate(st.get("n_cache") or 0, st["n_total"], time.time() - st["t_start"])
+            out = []
+            with self.mutex:
+                for rec in self.recs:
+                    if rec["id"] < want:
+                        continue
+                    start = max(od if rec["id"] == want else 0, rec["drop"], rec["n"] - rep if rep else 0)
+                    segs, pos = [], rec["drop"]
+                    for kind, parts, n in rec["segs"]:
+                        if pos + n > start:
+                            segs.append([kind, "".join(parts)[max(0, start - pos):]])
+                        pos += n
+                    item = {k: rec[k] for k in ("id", "t0", "t1", "t_first", "prompt", "n_tok", "finish", "timings")}
+                    item.update(od=start, len=rec["n"], out=segs)
+                    if rec["id"] != want:
+                        item["in"] = rec["in"]
+                    out.append(item)
+            return {"server": "ink2_server", "alias": A.alias, "ctx": A.ctx, "now": time.time(), "live": live, "reqs": out}
+        except Exception as ex:
+            return {"error": str(ex)}
+
+
+WATCH = Watch() if os.environ.get("INK2_WATCH", "0") == "1" else None
 
 
 class ChatStream:
@@ -1988,6 +2191,9 @@ class H(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models"):
             return self._send(200, {"object": "list", "data": [{"id": A.alias, "object": "model", "owned_by": "ink2_v1",
                                                                 "meta": {"n_ctx_train": 1048576, "n_ctx": A.ctx}}]})
+        if (path == "/watch" and WATCH is not None and self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                and not any(h in self.headers for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP"))):   # this machine only
+            return self._send(200, WATCH.view(self.path), no_store=True)
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -2186,6 +2392,8 @@ class H(BaseHTTPRequestHandler):
             STATE.update(busy=True, n_prompt=len(ids), n_decoded=0, part="", n_total=len(ids), n_cache=predict_cache(ids))
             STATE.update(t_start=time.time(), t_note=time.time())
             STATE["requests"] += 1
+            if WATCH is not None:
+                WATCH.begin(body, msgs, len(ids))
             said = False
             dropped = [0]
             jm = {"buf": [], "state": "ok", "hold": True} if jmode else None   # p78: a JSON answer is checked before it is sent
@@ -2390,6 +2598,8 @@ class H(BaseHTTPRequestHandler):
                 TOTALS["loop_drops"] += dropped[0]
             usage = {"prompt_tokens": len(ids), "completion_tokens": n, "total_tokens": len(ids) + n,
                      "prompt_tokens_details": {"cached_tokens": tot["cached"]}}
+            if WATCH is not None:
+                WATCH.end(finish, timings)
             if stream:
                 stream.event({}, finish, usage=usage, timings=timings)
                 stream.write(b"data: [DONE]\n\n")
@@ -2422,6 +2632,8 @@ class H(BaseHTTPRequestHandler):
         finally:
             if acquired:
                 STATE.update(busy=False)
+                if WATCH is not None:
+                    WATCH.close()
                 LOCK.release()
 
 

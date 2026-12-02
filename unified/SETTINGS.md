@@ -1433,6 +1433,48 @@ Control CPU expert work during prefill in the Strata layer-split worker.
 - **Valid values** Text 0 disables the CPU share. Use 1 to enable it on a supported layout. With the setting omitted, the worker enables it on a two-card layer split. The worker reads it at startup. Changing the execution path can change numerical results.
 - **Legacy names and notes** STRATA_SPLIT_CPU_SHARE
 
+### `env.fnx_pf_stage_used`
+
+Stage only the experts selected for short Flash-Next prefill passes.
+
+- **JSON paths** `settings.env.fnx_pf_stage_used, profiles.<profile>.settings.env.fnx_pf_stage_used`
+- **Command line** `--set 'env.fnx_pf_stage_used=JSON'`
+- **Environment** `SP100_ENV__FNX_PF_STAGE_USED`
+- **Valid values** Integer from 0 to 2147483647. Zero disables selected-expert staging. A positive value is the exclusive row limit for a one-chunk prefill pass using the supported expert cache. Latent experts and SSD-backed staging disable this path.
+- **Legacy names and notes** FNX_PF_STAGE_USED
+
+### `env.ink2_read_experts`
+
+Limit expert picks by loop pass during two-card Megla prefill.
+
+- **JSON paths** `settings.env.ink2_read_experts, profiles.<profile>.settings.env.ink2_read_experts`
+- **Command line** `--set 'env.ink2_read_experts=JSON'`
+- **Environment** `SP100_ENV__INK2_READ_EXPERTS`
+- **Valid values** One to three comma-separated counts from 1 through 8. Omitted counts use all eight experts. Lower counts change model results. Decode always uses all expert picks.
+- **Legacy names and notes** INK2_READ_EXPERTS
+- **Related settings** `env.ink2_read_exact, num_passes`
+
+### `env.ink2_read_exact`
+
+Use the full expert count for newly computed rows near the end of the Megla prompt.
+
+- **JSON paths** `settings.env.ink2_read_exact, profiles.<profile>.settings.env.ink2_read_exact`
+- **Command line** `--set 'env.ink2_read_exact=JSON'`
+- **Environment** `SP100_ENV__INK2_READ_EXACT`
+- **Valid values** Nonnegative integer through 2147483647. Default 2048. Zero permits the configured expert limits throughout prefill. Cached rows retain their previous expert choices.
+- **Legacy names and notes** INK2_READ_EXACT
+- **Related settings** `env.ink2_read_experts`
+
+### `env.ink2_watch`
+
+Capture recent Megla request and generation text for the local GET /watch endpoint.
+
+- **JSON paths** `settings.env.ink2_watch, profiles.<profile>.settings.env.ink2_watch`
+- **Command line** `--set 'env.ink2_watch=JSON'`
+- **Environment** `SP100_ENV__INK2_WATCH`
+- **Valid values** Text 1 enables capture and text 0 disables it. Default 0. Keep this endpoint private and block it at any reverse proxy. The endpoint accepts direct loopback requests and replies with Cache-Control: no-store.
+- **Legacy names and notes** INK2_WATCH
+
 ### `env.ink2_oa_mtp`
 
 Set Megla HTTP's default number of draft proposals.

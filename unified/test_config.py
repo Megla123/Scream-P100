@@ -186,6 +186,22 @@ class CompatibilityProfilesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ink2_loop_minp.*0 to 999"):
             resolve(cookbook, {}, {"SP100_ENV__INK2_LOOP_MINP": "1000"})
 
+    def test_upstream_prefill_and_monitor_options_resolve_and_validate(self):
+        cookbook = {"profile": "inkling-2-mini", "legacy_names": True}
+        settings, _ = resolve(cookbook, {"env": {"ink2_read_exact": 0}},
+                              {"INK2_READ_EXPERTS": "3,3,8", "SP100_ENV__INK2_WATCH": "1"})
+        self.assertEqual(settings["env"]["INK2_READ_EXPERTS"], "3,3,8")
+        self.assertEqual(settings["env"]["INK2_READ_EXACT"], 0)
+        self.assertEqual(settings["env"]["INK2_WATCH"], "1")
+        for setting, value in (("ink2_read_experts", "9"), ("ink2_read_exact", -1), ("ink2_watch", 2)):
+            with self.subTest(setting=setting), self.assertRaisesRegex(ValueError, setting):
+                resolve(cookbook, {"env": {setting: value}}, {})
+        flash = {"settings": {"backend": "strata-split"}, "legacy_names": True}
+        settings, _ = resolve(flash, {}, {"FNX_PF_STAGE_USED": "768"})
+        self.assertEqual(settings["env"]["FNX_PF_STAGE_USED"], "768")
+        with self.assertRaisesRegex(ValueError, "fnx_pf_stage_used"):
+            resolve(flash, {"env": {"fnx_pf_stage_used": -1}}, {})
+
     def test_megla_empty_legacy_environment_uses_configured_defaults(self):
         empty_layout = dict.fromkeys(("INK2_1C_PLAN", "INK2_1C_CACHE_MB", "INK2_1C_MARGIN_MB",
                                      "INK2_1C_SHARE", "INK2_1C_SCRATCH_MB"), "")
