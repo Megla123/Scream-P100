@@ -870,7 +870,7 @@
     },
     "env.fnx_pf_stage_used": {
       "kind": "setting",
-      "summary": "Stage only the experts selected for short Flash-Next prefill passes.",
+      "summary": "Stage only the selected experts for short prefill passes on the Flash-Next tensor-split worker.",
       "values": "Integer from 0 to 2147483647. Zero disables selected-expert staging. A positive value is the exclusive row limit for a one-chunk prefill pass using the supported expert cache. Latent experts and SSD-backed staging disable this path."
     },
     "env.ink2_read_experts": {

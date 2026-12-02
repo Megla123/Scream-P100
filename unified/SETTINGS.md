@@ -1435,7 +1435,7 @@ Control CPU expert work during prefill in the Strata layer-split worker.
 
 ### `env.fnx_pf_stage_used`
 
-Stage only the experts selected for short Flash-Next prefill passes.
+Stage only the selected experts for short prefill passes on the Flash-Next tensor-split worker.
 
 - **JSON paths** `settings.env.fnx_pf_stage_used, profiles.<profile>.settings.env.fnx_pf_stage_used`
 - **Command line** `--set 'env.fnx_pf_stage_used=JSON'`

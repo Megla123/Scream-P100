@@ -101,7 +101,6 @@ BACKEND_STARTUP_ENV = {
         "INK2_LOOP_RESAMPLE", "INK2_LOOP_SEED", "INK2_LOOP_SIG", "INK2_LOOP_SYSTEM",
         "INK2_LOOP_TEXT", "INK2_LOOP_TURNS", "INK2_LOOP_USER", "INK2_LOOP_USER_MSG",
     },
-    "strata": {"FNX_PF_STAGE_USED"},
     "strata-split": {"FNX_PF_STAGE_USED", "FNX_SSD_EXPERTS", "FNX_SSD_RAM_GIB", "FNX_SSD_AHEAD", "FNX_SSD_THREADS", "FNX_SSD_COPIERS"},
 }
 SAMPLING_ORDER = (
@@ -305,7 +304,7 @@ def validate_settings(values):
         if watch is not None and scalar_text(watch) not in ("0", "1"):
             raise ValueError("env.ink2_watch must be 0 or 1")
     stage_used = values["env"].get("FNX_PF_STAGE_USED")
-    if backend in ("strata", "strata-split") and stage_used is not None:
+    if backend == "strata-split" and stage_used is not None:
         try:
             raw = scalar_text(stage_used)
             rows = int(raw) if re.fullmatch(r"[+-]?[0-9]+", raw) else -1
