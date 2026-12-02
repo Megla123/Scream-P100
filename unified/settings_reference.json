@@ -1136,6 +1136,52 @@
       "values": "0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0. Explicit thread memory policies and CPU-affinity constraints take precedence.",
       "related": []
     },
+    "env.fnx_draft_adapt": {
+      "kind": "setting",
+      "summary": "Select the Flash-Next serial MTP draft length using acceptance history.",
+      "values": "Use 1 for adaptive length (default) or 0 to use the configured maximum. Applies when serial MTP drafting is enabled. A matching fitted draft-stop rule takes precedence.",
+      "related": [
+        "env.fnx_draft_cost_live",
+        "env.fnx_draft_stop_iso"
+      ]
+    },
+    "env.fnx_draft_cost_live": {
+      "kind": "setting",
+      "summary": "Use observed decode round costs to adapt Flash-Next serial draft length.",
+      "values": "Use 1 to use measured costs when enough samples are available (default) or 0 to use only the configured cost estimates. Acceptance feedback remains active when env.fnx_draft_adapt=1. This setting is read when generation starts from the worker environment.",
+      "related": [
+        "env.fnx_draft_adapt",
+        "env.fnx_round_ms",
+        "env.fnx_draft_row_ms",
+        "env.fnx_draft_call_ms"
+      ]
+    },
+    "env.fnx_round_ms": {
+      "kind": "setting",
+      "summary": "Set the base Flash-Next serial speculative round cost estimate.",
+      "values": "Positive milliseconds as decimal text. The native fallback is 11.2. Used before live measurements are available or when env.fnx_draft_cost_live=0.",
+      "related": [
+        "env.fnx_draft_cost_live"
+      ]
+    },
+    "env.fnx_draft_row_ms": {
+      "kind": "setting",
+      "summary": "Set the added verification cost estimate per Flash-Next draft token.",
+      "values": "Nonnegative milliseconds as decimal text. The native fallback is 1.3. Used to estimate the added cost of a longer draft.",
+      "related": [
+        "env.fnx_round_ms",
+        "env.fnx_draft_call_ms"
+      ]
+    },
+    "env.fnx_draft_call_ms": {
+      "kind": "setting",
+      "summary": "Set the cost estimate of a Flash-Next MTP call after the first draft token.",
+      "values": "Nonnegative milliseconds as decimal text. The native fallback is 0.65. Used to estimate the added cost of a longer draft.",
+      "related": [
+        "env.fnx_round_ms",
+        "env.fnx_draft_row_ms"
+      ]
+    },
     "env.fnx_draft_stop_iso": {
       "kind": "setting",
       "summary": "Load a fitted Flash-Next MTP draft-stop rule.",

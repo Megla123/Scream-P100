@@ -1915,6 +1915,61 @@ Choose NUMA placement for the Flash-Next pinned exchange buffers.
 - **Valid values** 0 leaves normal allocation in place. 1 selects the card-local node and 2 selects the next card’s node. Defaults to 0. Explicit thread memory policies and CPU-affinity constraints take precedence.
 - **Legacy names and notes** FNX_NUMA_RING
 
+### `env.fnx_draft_adapt`
+
+Select the Flash-Next serial MTP draft length using acceptance history.
+
+- **JSON paths** `settings.env.fnx_draft_adapt, profiles.<profile>.settings.env.fnx_draft_adapt`
+- **Command line** `--set 'env.fnx_draft_adapt=JSON'`
+- **Environment** `SP100_ENV__FNX_DRAFT_ADAPT`
+- **Valid values** Use 1 for adaptive length (default) or 0 to use the configured maximum. Applies when serial MTP drafting is enabled. A matching fitted draft-stop rule takes precedence.
+- **Legacy names and notes** FNX_DRAFT_ADAPT
+- **Related settings** `env.fnx_draft_cost_live, env.fnx_draft_stop_iso`
+
+### `env.fnx_draft_cost_live`
+
+Use observed decode round costs to adapt Flash-Next serial draft length.
+
+- **JSON paths** `settings.env.fnx_draft_cost_live, profiles.<profile>.settings.env.fnx_draft_cost_live`
+- **Command line** `--set 'env.fnx_draft_cost_live=JSON'`
+- **Environment** `SP100_ENV__FNX_DRAFT_COST_LIVE`
+- **Valid values** Use 1 to use measured costs when enough samples are available (default) or 0 to use only the configured cost estimates. Acceptance feedback remains active when env.fnx_draft_adapt=1. This setting is read when generation starts from the worker environment.
+- **Legacy names and notes** FNX_DRAFT_COST_LIVE
+- **Related settings** `env.fnx_draft_adapt, env.fnx_round_ms, env.fnx_draft_row_ms, env.fnx_draft_call_ms`
+
+### `env.fnx_round_ms`
+
+Set the base Flash-Next serial speculative round cost estimate.
+
+- **JSON paths** `settings.env.fnx_round_ms, profiles.<profile>.settings.env.fnx_round_ms`
+- **Command line** `--set 'env.fnx_round_ms=JSON'`
+- **Environment** `SP100_ENV__FNX_ROUND_MS`
+- **Valid values** Positive milliseconds as decimal text. The native fallback is 11.2. Used before live measurements are available or when env.fnx_draft_cost_live=0.
+- **Legacy names and notes** FNX_ROUND_MS
+- **Related settings** `env.fnx_draft_cost_live`
+
+### `env.fnx_draft_row_ms`
+
+Set the added verification cost estimate per Flash-Next draft token.
+
+- **JSON paths** `settings.env.fnx_draft_row_ms, profiles.<profile>.settings.env.fnx_draft_row_ms`
+- **Command line** `--set 'env.fnx_draft_row_ms=JSON'`
+- **Environment** `SP100_ENV__FNX_DRAFT_ROW_MS`
+- **Valid values** Nonnegative milliseconds as decimal text. The native fallback is 1.3. Used to estimate the added cost of a longer draft.
+- **Legacy names and notes** FNX_DRAFT_ROW_MS
+- **Related settings** `env.fnx_round_ms, env.fnx_draft_call_ms`
+
+### `env.fnx_draft_call_ms`
+
+Set the cost estimate of a Flash-Next MTP call after the first draft token.
+
+- **JSON paths** `settings.env.fnx_draft_call_ms, profiles.<profile>.settings.env.fnx_draft_call_ms`
+- **Command line** `--set 'env.fnx_draft_call_ms=JSON'`
+- **Environment** `SP100_ENV__FNX_DRAFT_CALL_MS`
+- **Valid values** Nonnegative milliseconds as decimal text. The native fallback is 0.65. Used to estimate the added cost of a longer draft.
+- **Legacy names and notes** FNX_DRAFT_CALL_MS
+- **Related settings** `env.fnx_round_ms, env.fnx_draft_row_ms`
+
 ### `env.fnx_draft_stop_iso`
 
 Load a fitted Flash-Next MTP draft-stop rule.
