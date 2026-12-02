@@ -168,6 +168,7 @@ def run_benchmark(args, variants):
         **manifest,
         "command": shlex.join([sys.executable, *sys.argv]),
         "device_before": output(gpu_cmd).strip(),
+        "architecture": f"sm_{args.arch}",
         "nvcc_version": nvcc_version,
         "host_compiler_version": host_version,
         "repeats": args.repeats,

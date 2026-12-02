@@ -69,6 +69,8 @@ def measurements(test, path, data):
             contexts.update(device=device, nvcc=data["nvcc_version"], compiler=data["host_compiler_version"],
                             source_pins=data["source_pins"], repeats=data["repeats"],
                             launches=data["launches_per_sample"])
+            if "architecture" in data:
+                contexts["architecture"] = data["architecture"]
             if "binary_workload" in data:
                 contexts["binary_workload"] = data["binary_workload"]
             role = data["comparison"]

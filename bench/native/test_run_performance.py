@@ -152,6 +152,35 @@ class PerformanceRunnerTest(unittest.TestCase):
         self.assertEqual(incompatible["status"], "different_conditions")
         self.assertNotIn("normalized_change_percent", incompatible)
 
+    def test_cuda_summaries_require_matching_architecture(self):
+        def create(root, architecture):
+            folder = root / "shortconv"
+            folder.mkdir(parents=True)
+            data = {
+                "device_before": "GPU-fixture, Fixture, 8.6, 555.00",
+                "nvcc_version": "fixture", "host_compiler_version": "fixture",
+                "source_pins": {}, "repeats": 4, "launches_per_sample": 10,
+                "comparison": "baseline_vs_candidate",
+                "variants": {"strata": {"cases": {"short": {
+                    "correctness": "bit_exact", "baseline_median_us": 10,
+                    "candidate_median_us": 11, "median_paired_ratio": 1.1,
+                }}}},
+            }
+            if architecture:
+                data["architecture"] = architecture
+            (folder / "single.json").write_text(json.dumps(data))
+            return summary(root, ["shortconv"])
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = create(root / "original", "sm_80")
+            same = create(root / "same", "sm_80")
+            changed = create(root / "changed", "sm_86")
+            legacy = create(root / "legacy", None)
+        self.assertEqual(compare_summaries(original, same)["changes"][0]["status"], "comparable")
+        for other in (changed, legacy):
+            self.assertEqual(compare_summaries(original, other)["changes"][0]["status"], "different_conditions")
+
     def test_comparison_colors_filters_and_json_use_the_same_indicators(self):
         def case(name, metric, candidate):
             return {
