@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Run one model workload against original and unified OpenAI-compatible listeners."""
+import argparse
+from contextlib import contextmanager, redirect_stdout
+import http.client
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import select
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+from paired_cuda import HERE, output, sha256, summarize
+
+sys.path.insert(0, str(HERE.parent))
+import parity
+from nvidia_vram import descendants, process_table
+
+
+def origin(url):
+    parsed = urlsplit(url)
+    if (parsed.scheme != "http" or not parsed.hostname or not ipaddress.ip_address(parsed.hostname).is_loopback
+            or parsed.username is not None or parsed.query or parsed.fragment or parsed.path not in ("", "/")
+            or not parsed.port):
+        raise ValueError("use an HTTP loopback origin with an explicit port")
+    return parsed.hostname, parsed.port
+
+
+def assert_unbound(host, port):
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as client:
+        client.settimeout(1)
+        if client.connect_ex((host, port)) == 0:
+            raise RuntimeError(f"benchmark port {port} is occupied")
+
+
+def ready(host, port, model, authorization):
+    connection = http.client.HTTPConnection(host, port, timeout=2)
+    try:
+        connection.request("GET", "/v1/models", headers=authorization)
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return False
+            return any(record["id"] == model for record in json.load(response)["data"])
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
+
+
+def stop_listener(process, timeout):
+    # Keep handles for workers that launched their own sessions. PID handles
+    # continue to identify those workers after they are reparented.
+    handles = {}
+    try:
+        snapshot = process_table()
+        roots = {process.pid: snapshot[process.pid][1]} if process.pid in snapshot else {}
+        for pid in descendants(snapshot, roots) - {process.pid}:
+            try:
+                handles[pid] = os.pidfd_open(pid)
+            except ProcessLookupError:
+                pass
+        current = process_table()
+        verified = {pid for pid in handles if pid in current and current[pid][1] == snapshot[pid][1]}
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        forced = False
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            forced = True
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        for pid, fd in handles.items():
+            if pid not in verified or select.select([fd], [], [], 0)[0]:
+                continue
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                if not select.select([fd], [], [], 3)[0]:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    forced = True
+            except ProcessLookupError:
+                pass
+        if forced:
+            raise RuntimeError("benchmark listener required forced shutdown")
+    finally:
+        for fd in handles.values():
+            os.close(fd)
+
+
+@contextmanager
+def listener(spec, devices, host, port, model, authorization, log, timeout, stop_timeout):
+    assert_unbound(host, port)
+    env = os.environ | spec.get("env", {}) | {
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "CUDA_VISIBLE_DEVICES": devices,
+    }
+    with log.open("xb") as stream:
+        started = time.perf_counter()
+        process = subprocess.Popen(spec["argv"], cwd=spec.get("cwd"), env=env, stdin=subprocess.DEVNULL,
+                                   stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            while True:
+                if process.poll() is not None:
+                    raise RuntimeError(f"benchmark listener exited early, see {log}")
+                if ready(host, port, model, authorization):
+                    yield process.pid, time.perf_counter() - started
+                    return
+                if time.perf_counter() - started >= timeout:
+                    raise TimeoutError(f"benchmark listener did not become ready, see {log}")
+                time.sleep(0.25)
+        finally:
+            stop_listener(process, stop_timeout)
+            assert_unbound(host, port)
+
+
+def paired_timing(name, samples):
+    rows = "".join(f"{name},{i},{a},{b}\n" for i, (a, b) in enumerate(samples))
+    report = summarize(rows, len(samples))[name]
+    report["baseline_median"] = report.pop("baseline_median_us")
+    report["candidate_median"] = report.pop("candidate_median_us")
+    report["paired_samples"] = report.pop("paired_samples_us")
+    del report["correctness"]
+    if name.endswith("tokens_per_s") and report["status"] != "inconclusive":
+        report["status"] = "faster" if report["status"] == "slower" else "slower"
+    return report
+
+
+def comparison(runs):
+    results = {}
+    old_rows = [{case["name"]: case for case in original["cases"]} for original, _ in runs]
+    new_rows = [{case["name"]: case for case in candidate["cases"]} for _, candidate in runs]
+    metrics = [key for key in (*parity.METRICS, *parity.TOOL_METRICS) if key.endswith(("_ms", "_s"))]
+    for name, reference in old_rows[0].items():
+        samples = [rows[name] for rows in (*old_rows, *new_rows)]
+        count_fields = parity.count_fields(samples)
+        fields = ("output_sha256", "finish", *count_fields)
+        signature = tuple(reference.get(key) for key in fields)
+
+        def matches(row):
+            return tuple(row.get(key) for key in fields) == signature
+
+        old_stable = all(matches(cases[name]) for cases in old_rows)
+        new_equal = all(matches(cases[name]) for cases in new_rows)
+        missing = [key for key in count_fields if not all(parity.valid_count(row.get(key)) for row in samples)]
+        if missing:
+            status = "missing_work_counts"
+        else:
+            status = "variable_baseline" if not old_stable else "exact" if new_equal else "mismatch"
+        output = reference.get("output_sha256")
+        same_output = all(row.get("output_sha256") == output for row in samples)
+        counts = {key: reference.get(key) for key in count_fields}
+        same_work = not missing and all(all(row.get(key) == value for key, value in counts.items()) for row in samples)
+        timings = {}
+        if same_work:
+            for key in metrics:
+                samples = [(a[name].get(key), b[name].get(key)) for a, b in zip(old_rows, new_rows)]
+                if not all(value is not None and math.isfinite(value) and value > 0 for pair in samples for value in pair):
+                    continue
+                timings[key] = paired_timing(key, samples)
+        matching_rounds = []
+        for number, (original, candidate) in enumerate(zip(old_rows, new_rows, strict=True), 1):
+            before, after = original[name], candidate[name]
+            if (all(before.get(key) and before[key] == after.get(key) for key in ("output_sha256", "finish"))
+                    and all(parity.valid_count(before.get(key)) and parity.valid_count(after.get(key))
+                            and before[key] == after[key]
+                            for key in count_fields)):
+                matching_rounds.append(number)
+        results[name] = {"correctness": status, "matching_rounds": matching_rounds,
+                         "timings": timings if status == "exact" else {},
+                         "work_counts": counts if same_work else None,
+                         "response_signature": output, "output_matches": same_output}
+        if missing:
+            results[name]["missing_work_counts"] = missing
+        if status != "exact" and timings:
+            results[name]["diagnostic_timings"] = timings
+        if status != "exact":
+            for role, samples in (("baseline", old_rows), ("candidate", new_rows)):
+                differences = []
+                for index, sample in enumerate(samples, start=1):
+                    if change := parity.reply_differences(reference, sample[name]):
+                        differences.append({"round": index, "fields": change})
+                if differences:
+                    results[name].setdefault("response_differences", {})[role] = differences
+    return results
+
+
+def group_comparison(runs, cases):
+    first = runs[0][0]
+    concurrency = first.get("concurrency", 1)
+    groups = {}
+    for index, group in enumerate(parity.capture_groups(first, concurrency)):
+        start = index * concurrency
+        end = start + group["request_count"]
+        members = [cases[row["name"]] for row in first["cases"][start:end]]
+        if not all(member["work_counts"] is not None for member in members):
+            continue
+        count = sum(member["work_counts"]["completion_tokens"] for member in members)
+        elapsed = [(old["groups"][index]["elapsed_s"], new["groups"][index]["elapsed_s"]) for old, new in runs]
+        timings = {"elapsed_s": paired_timing("elapsed_s", elapsed)}
+        if count > 0:
+            key = "completion_tokens_per_s"
+            timings[key] = paired_timing(key, [(count / old, count / new) for old, new in elapsed])
+        exact = all(member["correctness"] == "exact" for member in members)
+        groups[f"batch-{index + 1}"] = {"response_signatures": [member["response_signature"] for member in members],
+                                        "work_counts": [member["work_counts"] for member in members],
+                                        "output_matches": all(member["output_matches"] for member in members),
+                                        "correctness": "exact" if exact else "mismatch",
+                                        "timings" if exact else "diagnostic_timings": timings}
+    return groups
+
+
+def workload_contract(plan, control, baseline_artifacts=None):
+    """Fingerprint effective launch settings independently of the candidate executable path."""
+    settings = {key: value for key, value in plan.items()
+                if key not in {"requests", "token_file", "candidate"}}
+    settings["authorization"] = plan.get("token_file") is not None
+    settings["configuration_files"] = {"baseline": configuration_files(plan["baseline"])}
+    if baseline_artifacts is not None:
+        settings["baseline_artifacts"] = baseline_artifacts
+    if not control:
+        candidate = plan["candidate"]
+        settings["candidate"] = {key: value for key, value in candidate.items() if key != "artifacts"}
+        settings["candidate"]["argv"] = candidate["argv"][1:]
+        settings["configuration_files"]["candidate"] = configuration_files(candidate)
+    return parity.digest(settings)
+
+
+def configuration_files(spec):
+    cwd = Path(spec.get("cwd") or ".")
+    digests = {}
+    for argument in spec["argv"][1:]:
+        _, separator, value = argument.partition("=")
+        name = value if argument.startswith("--") and separator else argument
+        path = cwd / name
+        if path.suffix == ".json" and path.is_file():
+            digests[name] = sha256(path)
+    return digests
+
+
+def launch_artifacts(spec):
+    cwd = Path(spec.get("cwd") or ".").resolve()
+    name = spec["argv"][0]
+    if "/" in name:
+        executable = cwd / name
+    else:
+        search = spec.get("env", {}).get("PATH", os.environ.get("PATH", os.defpath))
+        found = shutil.which(name, path=os.pathsep.join(str(cwd / part) for part in search.split(os.pathsep)))
+        if found is None:
+            raise FileNotFoundError(f"benchmark executable {name!r} is unavailable")
+        executable = Path(found)
+    extras = spec.get("artifacts", [])
+    if not isinstance(extras, list) or not all(isinstance(path, str) and path for path in extras):
+        raise ValueError("benchmark artifacts must be a list of file paths")
+    files = {path.resolve(strict=True) for path in (executable, *(cwd / extra for extra in extras))}
+    return {str(path): sha256(path) for path in sorted(files)}
+
+
+def launch_manifests(specs, control):
+    baseline = launch_artifacts(specs["baseline"])
+    candidate = baseline if control else launch_artifacts(specs["candidate"])
+    return {"baseline": baseline, "candidate": candidate}
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("plan", type=Path, help="JSON plan with original and unified standalone launch commands")
+    cli.add_argument("results", type=Path, help="new directory for reports and worker logs")
+    cli.add_argument("--rounds", type=int, default=7)
+    cli.add_argument("--control", action="store_true", help="run the original listener on both sides")
+    args = cli.parse_args(argv)
+    if args.rounds < 2:
+        cli.error("use at least two rounds")
+    plan = parity.read_json(args.plan)
+    url, model, devices = (plan[name] for name in ("url", "model", "devices"))
+    host, port = origin(url)
+    specs = {"baseline": plan["baseline"], "candidate": plan["baseline"] if args.control else plan["candidate"]}
+    artifacts = launch_manifests(specs, args.control)
+    requests = args.plan.parent / plan["requests"]
+    list(parity.request_sequence(requests))
+    token_file = plan.get("token_file")
+    if token_file is not None:
+        token_file = args.plan.parent / token_file
+    authorization = {"Authorization": "Bearer " + token_file.read_text().strip()} if token_file else {}
+    gpu_info = output(["nvidia-smi", "-i", devices, "--query-gpu=name,uuid,pci.bus_id,driver_version,memory.total", "--format=csv"])
+    args.results.mkdir(parents=True)
+    report = {
+        "command": shlex.join([sys.executable, *sys.argv]), "plan_sha256": sha256(args.plan),
+        "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
+        "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
+        "requests_sha256": sha256(requests), "source_pins": parity.read_json(HERE / "source-pins.json"),
+        "control": args.control, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
+        "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
+        "artifacts_sha256": artifacts,
+        "planned_rounds": args.rounds, "rounds": [],
+    }
+    capture_opts = {
+        "url": url, "model": model, "requests": requests, "token_file": token_file,
+        "timeout": plan.get("request_timeout_s", 600), "concurrency": plan.get("concurrency", 1),
+        "lookup": plan.get("lookup"), "vram_interval": plan.get("vram_interval_s", 1.0),
+        "include_output": True,
+    }
+    runs = []
+    for index in range(1, args.rounds + 1):
+        order = ("baseline", "candidate") if index % 2 else ("candidate", "baseline")
+        files, startup = {}, {}
+        for side in order:
+            print(f"Round {index} {side}", flush=True)
+            label = f"{index}-{side}"
+            prefix = args.results / label
+            with listener(specs[side], devices, host, port, model, authorization, prefix.with_suffix(".log"),
+                          plan.get("ready_timeout_s", 480), plan.get("shutdown_timeout_s", 360)) as (pid, elapsed):
+                files[side] = prefix.with_suffix(".json")
+                startup[side] = elapsed
+                parity.capture(SimpleNamespace(**capture_opts, label=label, out=files[side], worker_pid=[pid]))
+        observed = launch_manifests(specs, args.control)
+        for side in specs:
+            if observed[side] != artifacts[side]:
+                raise RuntimeError(f"The {side} launch artifacts changed during round {index}")
+        if (workload_contract(plan, args.control, observed["baseline"]) != report["workload_contract_sha256"]
+                or sha256(requests) != report["requests_sha256"]):
+            raise RuntimeError(f"The workload inputs changed during round {index}")
+        with (args.results / f"{index}-compare.txt").open("x") as log, redirect_stdout(log):
+            parity.compare(files["baseline"], files["candidate"])
+        runs.append(tuple(parity.read_json(files[side]) for side in ("baseline", "candidate")))
+        report["rounds"].append({"launch_order": order, "startup_s": startup,
+                                  "captures": {side: path.name for side, path in files.items()}})
+        report["cases"] = comparison(runs)
+        report["groups"] = group_comparison(runs, report["cases"])
+        exact = all(case["correctness"] == "exact" for case in report["cases"].values())
+        if exact or all(case["work_counts"] is not None for case in report["cases"].values()):
+            samples = [(row["startup_s"]["baseline"], row["startup_s"]["candidate"]) for row in report["rounds"]]
+            report["startup_s"] = paired_timing("startup_s", samples)
+            report["startup_correctness"] = "exact" if exact else "mismatch"
+        else:
+            report.pop("startup_s", None)
+            report.pop("startup_correctness", None)
+        temp = args.results / "report.tmp"
+        temp.write_text(json.dumps(report, indent=2) + "\n")
+        temp.replace(args.results / "report.json")
+    return 0 if all(case["correctness"] == "exact" for case in report["cases"].values()) else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
