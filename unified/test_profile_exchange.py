@@ -121,8 +121,10 @@ class ProfileExchangeTest(unittest.TestCase):
         recipe = self.root / "megla-snapshot.json"
         self.invoke("--legacy-names", "--backend", "ink2_v1", "--create-recipe", recipe,
                     INK2_OA_LOOKUP="31", INK2_FORCE_TEMP="0.3", INK2_JSON_SCHEMA="0",
+                    INK2_CKPT_MB="123", INK2_D2_ROWS="6", INK2_PICTURES="0",
                     INK2_UNRELATED="private")
-        expected = {"INK2_OA_LOOKUP": "31", "INK2_FORCE_TEMP": "0.3", "INK2_JSON_SCHEMA": "0"}
+        expected = {"INK2_OA_LOOKUP": "31", "INK2_FORCE_TEMP": "0.3", "INK2_JSON_SCHEMA": "0",
+                    "INK2_CKPT_MB": "123", "INK2_D2_ROWS": "6", "INK2_PICTURES": "0"}
         env = json.loads(recipe.read_text())["settings"]["env"]
         self.assertEqual({key: env[key] for key in expected}, expected)
         self.assertNotIn("INK2_UNRELATED", env)
@@ -143,6 +145,9 @@ class ProfileExchangeTest(unittest.TestCase):
                     "curl -H 'Cookie: sid=fixture-m' https://example.test",
                     "curl --proxy-user=user:fixture-n https://example.test",
                     "curl --cookie 'sid=fixture-o' https://example.test",
+                    "curl -fsSu 'user:fixture-p' https://example.test",
+                    "'curl' -u 'user:fixture-q' https://example.test",
+                    "curl " + chr(92) + "\n --user 'user:fixture-r' https://example.test",
                     "curl -fsS https://example.test/health",
                 ]}},
             },
@@ -167,7 +172,7 @@ class ProfileExchangeTest(unittest.TestCase):
         })
         self.assertEqual(data["ingredients"]["model"]["source"]["url"], "https://example.test/weights?revision=main")
         self.assertEqual(data["ingredients"]["services"]["notifications"]["run"], [
-            *["<redacted>"] * 5, "curl -fsS https://example.test/health",
+            *["<redacted>"] * 8, "curl -fsS https://example.test/health",
         ])
 
         result = self.invoke("--create-recipe", recipe, check=False)
