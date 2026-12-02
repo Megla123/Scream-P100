@@ -151,6 +151,22 @@ class Streaming(unittest.TestCase):
                         self.assertEqual(response.getheader("Cache-Control"), "no-store")
                     response.read()
 
+    def test_watch_omits_instruction_text_and_resumes_output_by_offset(self):
+        watch = self.ink.Watch()
+        watch.begin({}, [{"role": "system", "content": "private instruction"},
+                         {"role": "user", "content": "visible request"}], 2)
+        watch.engine({"tokens": [self.ink.T_TEXT]})
+        watch.toks(list(b"hello"))
+        watch.end("stop", {})
+        captured, = watch.view("/watch")["reqs"]
+        self.assertEqual(captured["in"]["system_chars"], len("private instruction"))
+        self.assertNotIn("private instruction", json.dumps(captured))
+        self.assertEqual(captured["in"]["new"][0]["text"], "visible request")
+        self.assertEqual(captured["out"], [["c", "hello"]])
+        resumed, = watch.view(f"/watch?id={captured['id']}&od=2")["reqs"]
+        self.assertEqual(resumed["out"], [["c", "llo"]])
+        self.assertNotIn("in", resumed)
+
     def test_streamed_tool_arguments_and_close(self):
         response = self.request().getresponse()
         self.resources.enter_context(response)

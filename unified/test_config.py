@@ -193,14 +193,16 @@ class CompatibilityProfilesTest(unittest.TestCase):
         self.assertEqual(settings["env"]["INK2_READ_EXPERTS"], "3,3,8")
         self.assertEqual(settings["env"]["INK2_READ_EXACT"], 0)
         self.assertEqual(settings["env"]["INK2_WATCH"], "1")
-        for setting, value in (("ink2_read_experts", "9"), ("ink2_read_exact", -1), ("ink2_watch", 2)):
+        for setting, value in (("ink2_read_experts", "9"), ("ink2_read_exact", -1),
+                               ("ink2_read_exact", "2_048"), ("ink2_watch", 2)):
             with self.subTest(setting=setting), self.assertRaisesRegex(ValueError, setting):
                 resolve(cookbook, {"env": {setting: value}}, {})
         flash = {"settings": {"backend": "strata-split"}, "legacy_names": True}
         settings, _ = resolve(flash, {}, {"FNX_PF_STAGE_USED": "768"})
         self.assertEqual(settings["env"]["FNX_PF_STAGE_USED"], "768")
-        with self.assertRaisesRegex(ValueError, "fnx_pf_stage_used"):
-            resolve(flash, {"env": {"fnx_pf_stage_used": -1}}, {})
+        for value in (-1, "7_68", "７６８"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "fnx_pf_stage_used"):
+                resolve(flash, {"env": {"fnx_pf_stage_used": value}}, {})
 
     def test_megla_empty_legacy_environment_uses_configured_defaults(self):
         empty_layout = dict.fromkeys(("INK2_1C_PLAN", "INK2_1C_CACHE_MB", "INK2_1C_MARGIN_MB",

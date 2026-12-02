@@ -289,7 +289,8 @@ def validate_settings(values):
             if value is None:
                 continue
             try:
-                number = int(scalar_text(value))
+                raw = scalar_text(value)
+                number = int(raw) if re.fullmatch(r"[+-]?[0-9]+", raw) else -1
             except ValueError:
                 number = -1
             if number < 0 or (limit is not None and number > limit):
@@ -306,7 +307,8 @@ def validate_settings(values):
     stage_used = values["env"].get("FNX_PF_STAGE_USED")
     if backend in ("strata", "strata-split") and stage_used is not None:
         try:
-            rows = int(scalar_text(stage_used))
+            raw = scalar_text(stage_used)
+            rows = int(raw) if re.fullmatch(r"[+-]?[0-9]+", raw) else -1
         except ValueError:
             rows = -1
         if not 0 <= rows <= 2147483647:
