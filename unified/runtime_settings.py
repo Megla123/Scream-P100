@@ -104,7 +104,11 @@ CREDENTIAL_NAMES = re.compile(
 )
 CREDENTIAL_ASSIGNMENT = re.compile(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)(?==)")
 CREDENTIAL_OPTION = re.compile(r"(?:^|\s)(--[a-zA-Z0-9-]+)(?=[=\s]|$)")
-CREDENTIAL_HEADER = re.compile(r"\b(?:authorization|x-api-key)\s*:", re.IGNORECASE)
+CREDENTIAL_HEADER = re.compile(r"\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-session-token)\s*:", re.IGNORECASE)
+CURL_CREDENTIAL = re.compile(
+    r"(?:^|[\s;&|])(?:[^\s;&|]*/)?curl(?=[\s])[^;&|\n]*?\s"
+    r"(?:--(?:proxy-user|user|cookie)(?=[=\s]|$)|-[uUb](?=[^\r\n]))"
+)
 URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"']+")
 
 
@@ -150,7 +154,7 @@ def recipe_metadata(value, *, environment=False):
             result.append(recipe_metadata(item))
         return result
     if isinstance(value, str):
-        if (CREDENTIAL_HEADER.search(value)
+        if (CREDENTIAL_HEADER.search(value) or CURL_CREDENTIAL.search(value)
                 or any(credential_name(match.group(1), environment=True) for match in CREDENTIAL_ASSIGNMENT.finditer(value))
                 or any(credential_name(match.group(1)) for match in CREDENTIAL_OPTION.finditer(value))):
             return "<redacted>"

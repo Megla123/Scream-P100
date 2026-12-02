@@ -117,13 +117,34 @@ class ProfileExchangeTest(unittest.TestCase):
         resolved = self.invoke("--cookbook", cookbook, "--recipe", "active", "--print-settings")
         self.assertEqual(json.loads(resolved.stdout)["settings"]["env"], env)
 
+    def test_create_recipe_round_trips_legacy_megla_server_environment(self):
+        recipe = self.root / "megla-snapshot.json"
+        self.invoke("--legacy-names", "--backend", "ink2_v1", "--create-recipe", recipe,
+                    INK2_OA_LOOKUP="31", INK2_FORCE_TEMP="0.3", INK2_JSON_SCHEMA="0",
+                    INK2_UNRELATED="private")
+        expected = {"INK2_OA_LOOKUP": "31", "INK2_FORCE_TEMP": "0.3", "INK2_JSON_SCHEMA": "0"}
+        env = json.loads(recipe.read_text())["settings"]["env"]
+        self.assertEqual({key: env[key] for key in expected}, expected)
+        self.assertNotIn("INK2_UNRELATED", env)
+        cookbook = self.root / "megla-cookbook.json"
+        self.invoke("--cookbook", cookbook, "--import-recipe", recipe, "--recipe", "active")
+        resolved = self.invoke("--cookbook", cookbook, "--recipe", "active", "--print-settings")
+        self.assertEqual(json.loads(resolved.stdout)["settings"]["env"], env)
+
     def test_create_recipe_excludes_credentials_and_unrelated_environment(self):
         cookbook = self.put("credential-settings.json", {"profile": "site", "profiles": {"site": {
             "ingredients": {
                 "model": {"file": "model.gguf", "source": {
                     "url": "https://user:fixture-a@example.test/weights?access_token=fixture-b&revision=main",
                 }},
-                "services": {"notifications": {"run": ["curl -H 'Authorization: Bearer fixture-h' https://example.test"]}},
+                "services": {"notifications": {"run": [
+                    "curl -H 'Authorization: Bearer fixture-h' https://example.test",
+                    "curl -u 'user:fixture-l' https://example.test",
+                    "curl -H 'Cookie: sid=fixture-m' https://example.test",
+                    "curl --proxy-user=user:fixture-n https://example.test",
+                    "curl --cookie 'sid=fixture-o' https://example.test",
+                    "curl -fsS https://example.test/health",
+                ]}},
             },
             "settings": {"backend": "strata", "server_options": {"api_key": "fixture-c", "no_api_key": False},
                          "strata_settings": {"telemetry_read_key": "fixture-d", "model_name": "local",
@@ -145,6 +166,9 @@ class ProfileExchangeTest(unittest.TestCase):
             "model_name": "local", "mcp_servers": {"example": {"url": "https://example.test/mcp"}},
         })
         self.assertEqual(data["ingredients"]["model"]["source"]["url"], "https://example.test/weights?revision=main")
+        self.assertEqual(data["ingredients"]["services"]["notifications"]["run"], [
+            *["<redacted>"] * 5, "curl -fsS https://example.test/health",
+        ])
 
         result = self.invoke("--create-recipe", recipe, check=False)
         self.assertEqual(result.returncode, 2)
