@@ -119,15 +119,18 @@ class ProfileExchangeTest(unittest.TestCase):
 
     def test_create_recipe_round_trips_legacy_megla_server_environment(self):
         recipe = self.root / "megla-snapshot.json"
-        self.invoke("--legacy-names", "--backend", "ink2_v1", "--create-recipe", recipe,
+        self.invoke("--legacy-names", "--backend", "ink2_v1", "--inkling-cards", "2", "--create-recipe", recipe,
                     INK2_OA_LOOKUP="31", INK2_FORCE_TEMP="0.3", INK2_JSON_SCHEMA="0",
                     INK2_CKPT_MB="123", INK2_D2_ROWS="6", INK2_PICTURES="0",
+                    INK2_1C_EXP_MB="2048", INK2_1C_Q8_FP4="1", INK2_1C_STAGE_MB="64",
                     INK2_UNRELATED="private")
         expected = {"INK2_OA_LOOKUP": "31", "INK2_FORCE_TEMP": "0.3", "INK2_JSON_SCHEMA": "0",
-                    "INK2_CKPT_MB": "123", "INK2_D2_ROWS": "6", "INK2_PICTURES": "0"}
+                    "INK2_CKPT_MB": "123", "INK2_D2_ROWS": "6", "INK2_PICTURES": "0",
+                    "INK2_1C_EXP_MB": "2048", "INK2_1C_Q8_FP4": "1"}
         env = json.loads(recipe.read_text())["settings"]["env"]
         self.assertEqual({key: env[key] for key in expected}, expected)
         self.assertNotIn("INK2_UNRELATED", env)
+        self.assertNotIn("INK2_1C_STAGE_MB", env)
         cookbook = self.root / "megla-cookbook.json"
         self.invoke("--cookbook", cookbook, "--import-recipe", recipe, "--recipe", "active")
         resolved = self.invoke("--cookbook", cookbook, "--recipe", "active", "--print-settings")
@@ -151,6 +154,8 @@ class ProfileExchangeTest(unittest.TestCase):
                     "curl -d '&' -u user:fixture-s https://example.test",
                     "curl -H 'X-Client-Secret: fixture-t' https://example.test",
                     "curl -fsS https://example.test/health",
+                    "curl -XPUT https://example.test",
+                    "curl -Aubuntu https://example.test",
                 ]}},
             },
             "settings": {"backend": "strata", "server_options": {"api_key": "fixture-c", "no_api_key": False},
@@ -175,6 +180,7 @@ class ProfileExchangeTest(unittest.TestCase):
         self.assertEqual(data["ingredients"]["model"]["source"]["url"], "https://example.test/weights?revision=main")
         self.assertEqual(data["ingredients"]["services"]["notifications"]["run"], [
             *["<redacted>"] * 10, "curl -fsS https://example.test/health",
+            "curl -XPUT https://example.test", "curl -Aubuntu https://example.test",
         ])
 
         result = self.invoke("--create-recipe", recipe, check=False)

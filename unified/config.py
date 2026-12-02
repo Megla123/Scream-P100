@@ -76,7 +76,7 @@ BACKEND_STARTUP_ENV = {
     "ink2_v1": {
         *MEGLA_LOOP_ENV,
         # Native worker controls passed through to the CUDA engine.
-        "INK2_AMAX", "INK2_ATTN_OLD",
+        "INK2_1C_EXP_MB", "INK2_1C_Q8_FP4", "INK2_AMAX", "INK2_ATTN_OLD",
         "INK2_ATT_PV", "INK2_ATT_ROWS", "INK2_ATT_W", "INK2_ATT_W_MIN", "INK2_CATM", "INK2_CKPT",
         "INK2_CKPT_EVERY", "INK2_CKPT_GAP", "INK2_CKPT_MB", "INK2_CKSPARE", "INK2_COMB2", "INK2_COMB4_MIN",
         "INK2_D2_QMIN", "INK2_D2_ROWS", "INK2_DS_PMIN", "INK2_DS_RING", "INK2_DS_ROWS", "INK2_DS_T1",
@@ -716,7 +716,7 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
                     for name in mapping(layer.get("env", {}), "env")}
     declared_env.update(internal["env"])
     if one_card:
-        declared_env.update(("INK2_1C_EXP_MB", "INK2_1C_Q8_FP4", "INK2_1C_STAGE_MB"))
+        declared_env.add("INK2_1C_STAGE_MB")
     declared_env.update(BACKEND_STARTUP_ENV.get(values["backend"], ()) if isinstance(values["backend"], str) else ())
     native_aliases = worker_launcher_aliases(values["backend"])
     inherited = {key: ambient[key] for key in (declared_env | bindings.keys()) & ambient.keys()
