@@ -1,0 +1,56 @@
+# Optional Unified Engine
+
+Build this directory separately using the CUDA toolkit used by the regular Scream build.
+
+```sh
+cmake -S engine-unified -B build-unified -DCMAKE_BUILD_TYPE=Release
+cmake --build build-unified --target scream-p100 --parallel 4
+build-unified/scream-p100 --list-backends
+```
+
+Use a separate build directory with `-DSCREAM_UNIFIED_32G=ON` for the
+SSD-backed tensor-split worker. Keep the entire build directory together
+if you move it, including `bin/`, `native/`, and `scream-native.path`.
+
+## Select a worker using the existing launchers
+
+### Flash-Next
+
+The root `run.sh` uses the `exe` field in the existing Strata run JSON.
+Leave that field pointing at your existing worker to keep using it. To select
+Unified, copy your run JSON and change only `exe` to the absolute path to
+`build-unified/bin/strata-split-2` for tensor split or
+`build-unified/bin/scream-strata-layer` for layer split. Pass the copy to
+`bash run.sh DATA --config FILE`. Keep the arguments and weights appropriate
+to the selected backend.
+
+### Inkling
+
+The Inkling launcher defaults to its existing worker and still accepts
+`INK2_CARDS` and `INK2_MULTI`. To run the Unified Megla backend, pass its
+socket-compatible worker path to that same launcher.
+
+```sh
+bash engine-inkling2/run.sh DATA 512k 8080 --engine /absolute/path/build-unified/bin/ink2_v1
+INK2_CARDS=1 bash engine-inkling2/run.sh DATA 32768 8080 --engine /absolute/path/build-unified/bin/ink2_1c
+```
+
+Select the Unified Strata Inkling executable through the `exe` field of a
+Strata Inkling run JSON with a Strata server that supports that worker.
+Use `build-unified/bin/strata-inkling` as the executable and keep the Strata
+Inkling model, tokenizer and worker arguments in that same run file.
+
+Each executable in `bin/` selects the matching native module by its filename.
+For direct native use, invoke `scream-p100 --backend NAME` followed by that
+worker's normal arguments. This build adds no Recipe or Cookbook layer.
+
+## Source layout
+
+The optional build stages copies of Scream's existing workers and applies
+`workers.patch` to those copies. It also stages the Strata engine snapshot
+from Niko1221/Strata v0.2.22 at `b28ca95e3e6847f2d5e317994f253b66716deeaa`
+before applying `strata-integration.patch`. The snapshot is committed with its
+license. The split worker uses the checked-in llama.cpp headers from
+`3cf03257f219afbe7334045ff7c6a06ac68c627d`, the same revision used by the existing build.
+CMake performs no network fetch. The original build scripts and
+engine source trees remain usable independently.

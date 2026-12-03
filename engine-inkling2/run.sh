@@ -34,16 +34,18 @@
 # (INK2_READ_EXACT) and every written token stay full. Both cards only: the one-card and INK2_MULTI builds ignore it.
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); B=$H/build
-D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}
+D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--engine PATH] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}
 shift
 CTX=32768; CTX_SET=; PORT=8080
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then CTX=${1:-32768}; CTX_SET=${1:+1}; shift; fi
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then PORT=${1:-8080}; shift; fi
+ENGINE_OVERRIDE=
 DEVICE=${INK2_VISION_DEVICE-cpu}
 RESIDENCY=${INK2_VISION_RESIDENCY-auto}
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 2; }
   case "$1" in
+    --engine) ENGINE_OVERRIDE=${2:?--engine PATH} ;;
     --vision-device) DEVICE=$2 ;;
     --vision-residency) RESIDENCY=$2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -98,18 +100,22 @@ if [ "${INK2_CARDS:-2}" = 1 ]; then   # one P100: build/ink2_1c, no drafter unle
     INK2_1C_CACHE_MB=${INK2_1C_CACHE_MB:-1536} INK2_1C_MARGIN_MB=${INK2_1C_MARGIN_MB:-150} \
     INK2_1C_SHARE=${INK2_1C_SHARE:-1} INK2_1C_SCRATCH_MB=${INK2_1C_SCRATCH_MB:-0}
   if [ "${INK2_LOSSY:-0}" = 1 ]; then export INK2_1C_Q8_FP4=1; MODE="one card, lossy (last 4 layers NVFP4)"; fi
-  [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
+  [ -n "$ENGINE_OVERRIDE" ] || [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
 fi
 SERVER=$H/serve/ink2_server.py; SL=()
 if [ -n "${INK2_MULTI:-}" ]; then   # several conversations at once (test builds): one slot a request, up to INK2_SLOTS side by side
   case "$INK2_MULTI" in tpb|pp) ;; *) echo "INK2_MULTI: tpb or pp" >&2; exit 2 ;; esac
   ENG=$B/ink2_$INK2_MULTI; SLOTS=${INK2_SLOTS:-4}
   [ -n "$CTX_SET" ] || CTX=$([ "$INK2_MULTI" = tpb ] && echo 24576 || echo 65536)
-  [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
+  [ -n "$ENGINE_OVERRIDE" ] || [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
   MODE="both cards, up to $SLOTS conversations at once (ink2_$INK2_MULTI, a slot of $CTX each, drafter $DRAFTER)"; INK2_PICTURES=0
   export INK2_SAMPLING=0 INK2_LOOP_RESAMPLE=0   # the multi builds write greedy (no sampling in ink2_tpb, ink2_pp), a loop's step too
   SERVER=$B/ink2_server_multi.py; SL=(--slots "$SLOTS")
   "$D/venv/bin/python" "$H/serve/make_multi.py" "$H/serve/ink2_server.py" "$SERVER" "ink2_$INK2_MULTI" >&2 || exit 1
+fi
+if [ -n "$ENGINE_OVERRIDE" ]; then
+  [ -x "$ENGINE_OVERRIDE" ] || { echo "no executable engine at $ENGINE_OVERRIDE" >&2; exit 1; }
+  ENG=$ENGINE_OVERRIDE
 fi
 MMPROJ=$D/mmproj-Inkling-2-Mini-BF16.gguf; VIS=()
 ENCODER=$B/ink2_vis
