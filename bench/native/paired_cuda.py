@@ -80,9 +80,9 @@ def candidate_sources(repo, revision, paths):
         git(repo, "archive", "--output", archive, revision, "engine", "engine-32g", "engine-inkling2/src")
         subprocess.run(["tar", "-xf", archive], cwd=stage, check=True)
         for name in ("workers.patch", "loop-controls.patch"):
-            patch = git(repo, "show", f"{revision}:engine-unified/{name}")
+            patch = subprocess.check_output(["git", "-C", repo, "show", f"{revision}:engine-unified/{name}"])
             subprocess.run(["patch", "-s", "-p1", "--batch", "--forward", "--fuzz=0"],
-                           input=patch, text=True, cwd=stage, check=True)
+                           input=patch, cwd=stage, check=True)
         return [(stage / path).read_text() for path in paths]
 
 
@@ -94,7 +94,9 @@ def candidate_header(repo, revision, name):
 def staged_strata(args, revision, original_strata, paths):
     isolated = isolated_engine(args.candidate, revision)
     directory = "engine-unified" if isolated else "unified"
-    patch = git(args.candidate, "show", f"{revision}:{directory}/strata-integration.patch")
+    patch = subprocess.check_output([
+        "git", "-C", args.candidate, "show", f"{revision}:{directory}/strata-integration.patch"
+    ])
     with tempfile.TemporaryDirectory() as folder:
         stage = Path(folder)
         archive = stage / "engine.tar"
@@ -104,7 +106,7 @@ def staged_strata(args, revision, original_strata, paths):
             git(args.strata, "archive", "--output", archive, f"{original_strata}:engine")
         subprocess.run(["tar", "-xf", archive], cwd=stage, check=True)
         subprocess.run(["patch", "-s", "-p1", "--batch", "--forward", "--fuzz=0"],
-                       input=patch, text=True, cwd=stage, check=True)
+                       input=patch, cwd=stage, check=True)
         return [(stage / path).read_text() for path in paths]
 
 def write_bundle(args, pins, revision, snippets, snippet_name, shared, fixture, *, headers=None):
