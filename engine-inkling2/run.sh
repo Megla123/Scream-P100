@@ -120,6 +120,7 @@ if [ -n "${INK2_MULTI:-}" ]; then   # several conversations at once (test builds
   "$D/venv/bin/python" "$H/serve/make_multi.py" "$H/serve/ink2_server.py" "$SERVER" "ink2_$INK2_MULTI" >&2 || exit 1
 fi
 if [ -n "$ENGINE_OVERRIDE" ]; then
+  case "$ENGINE_OVERRIDE" in /*) ;; *) ENGINE_OVERRIDE=$PWD/$ENGINE_OVERRIDE ;; esac
   [ -x "$ENGINE_OVERRIDE" ] || { echo "no executable engine at $ENGINE_OVERRIDE" >&2; exit 1; }
   ENG=$ENGINE_OVERRIDE
 fi
