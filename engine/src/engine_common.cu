@@ -2,6 +2,8 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "p100_over.hpp"
+#include "packed_q8.hpp"
+#include "../core/request_rows.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
@@ -277,7 +279,7 @@ void Engine::set_images(const std::vector<Image>& images) {
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
         LaneDev& D = b->lanes[(size_t) cur_];
-        if (!D.mrope_buf) D.mrope_buf = dalloc<int>(tab.size());
+        if (!D.mrope_buf) D.mrope_buf = dalloc<int>(resources_, tab.size());
         ck(cudaMemcpy(D.mrope_buf, tab.data(), tab.size() * sizeof(int), cudaMemcpyHostToDevice), "rotary table");
         b->mrope = D.mrope = D.mrope_buf;
     }
@@ -374,7 +376,7 @@ void Engine::batch_graph_stash(int T) {
 }
 
 void vram_step(const char* what);   // model.cpp (FNX_PROF)
-void Engine::warm_graphs() {
+void Engine::warm_graphs(int solo_rows, bool warm_batch_drafts) {
     const int was = cur_;
     warming_ = true;
     std::vector<int> lanes;
@@ -391,13 +393,13 @@ void Engine::warm_graphs() {
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
         for (LaneDev& D : b->lanes)
-            if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
+            if (!D.mrope_buf) D.mrope_buf = dalloc<int>(resources_, (size_t) max_ctx_ * 3);
     }
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
-    for (int T = 1; T <= MAXT; ++T) {
+    for (int T = 1; T <= solo_rows; ++T) {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
-        if (T == 1 || T == MAXT) std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
+        if (T == 1 || T == solo_rows) std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
     }
     vram_step("ogrevanje: okna");
     if (mtp_)
@@ -409,7 +411,8 @@ void Engine::warm_graphs() {
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
-    if (batched && batch_drafts() != BatchDrafts::off && precap()) {
+    const bool batch_windows = batched && warm_batch_drafts && batch_drafts() != BatchDrafts::off;
+    if (batch_windows && precap()) {
         // FNX_PRECAP: every uniform layout (k rows a lane) of the first n lanes, n = 1 .. lanes, kept as graphs: a window of the lanes
         // in order with the same drafts each (or none) then never captures. The mean capture is what the planner is charged
         const auto t0 = std::chrono::steady_clock::now();
@@ -429,7 +432,7 @@ void Engine::warm_graphs() {
         for (const auto& v : cb_[0]->batch_cache) total += (long) v.size();
         std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    } else if (batched && batch_drafts() != BatchDrafts::off)
+    } else if (batch_windows)
         for (int T = 2; T <= MAXT; ++T) {
             const int n = std::min((int) lanes.size(), T);
             std::vector<int> counts((size_t) n, T / n);
@@ -456,30 +459,15 @@ std::vector<long> Engine::free_vram_mib() const {
     return v;
 }
 
-namespace {
-std::mutex owned_mu;
-std::vector<std::function<void()>>& owned_list() {
-    static std::vector<std::function<void()>> list;
-    return list;
-}
-}  // namespace
-
-void own(std::function<void()> release) {
-    std::lock_guard<std::mutex> l(owned_mu);
-    owned_list().push_back(std::move(release));
-}
-
-std::vector<std::function<void()>> take_owned() {
-    std::lock_guard<std::mutex> l(owned_mu);
-    return std::move(owned_list());
-}
-
 // every card idle, the window graphs destroyed, then what the engine made released, newest first (errors ignored: a
 // destructor must not throw, and the process may be on its way out)
-Engine::~Engine() {
+Engine::~Engine() { release_resources(); }
+
+void Engine::release_resources() noexcept {
+    pool_.reset();
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
-        cudaDeviceSynchronize();
+        if (b->st) cudaDeviceSynchronize();
         if (b->cpux) p100_cpu_stop(b->cpux), b->cpux = nullptr;
         if (b->dma) p100_dma_stop(b->dma), b->dma = nullptr;
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
@@ -489,10 +477,10 @@ Engine::~Engine() {
             for (CardBuf::GraphEntry& e : v)
                 if (e.exec) cudaGraphExecDestroy(e.exec);
     }
-    std::vector<std::function<void()>> o = take_owned();
-    for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
+    resources_.clear();
     cudaGetLastError();
     for (CardBuf* b : cb_) delete b;
+    cb_.clear();
 }
 
 void Engine::embed_token(int tok, int cell, float* out) const {
@@ -508,12 +496,7 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
     const Tensor& te = *m_.tok_embd;
     const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
-    for (int b = 0; b < N / 32; ++b) {
-        uint16_t dh;
-        std::memcpy(&dh, row + b * 34, 2);
-        const float d = h2f(dh);
-        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
-    }
+    scream::decode_q8_0(row, out, N, h2f);
 }
 
 void Engine::dump_dev(const std::string& name, int layer, const float* p, int T, int n) {
@@ -541,7 +524,7 @@ Engine::SeqState::~SeqState() {
     for (void* p : host) std::free(p);
 }
 
-void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
+void stage_copy(scream::CudaResources& resources, CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
     if (!b.stage[0]) {
         for (int k = 0; k < 2; ++k) {
             const cudaError_t e = cudaHostAlloc((void**) &b.stage[k], STAGE_BYTES, cudaHostAllocPortable);
@@ -550,9 +533,9 @@ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces,
                 b.stage[k] = nullptr;
                 throw std::runtime_error("state staging: page-locked host memory for 32 MiB: " + std::string(cudaGetErrorString(e)));
             }
+            resources.pinned_buffer(b.stage[k]);
             ck(cudaEventCreateWithFlags(&b.stage_ev[k], cudaEventDisableTiming), "event");
-            own_pinned(b.stage[k]);
-            own_event(b.stage_ev[k]);
+            resources.event(b.stage_ev[k], b.dev);
         }
     }
     const size_t nblk = (total + STAGE_BYTES - 1) / STAGE_BYTES;
@@ -651,7 +634,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
+        stage_copy(resources_, *cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
     });
     return s;
 }
@@ -673,7 +656,7 @@ void Engine::load_state(const SeqState& s) {
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
+        stage_copy(resources_, *cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
     });
     history_ = s.tokens;
     pos_ = pos;
@@ -718,13 +701,13 @@ void Engine::commit(int n) {
         // ~0.5 ms of host time a commit)
         const unsigned wrote = (tag_ & 1u) ^ 1u;
         constexpr int CJ = 2 * NL + HIST_JOBS;
-        if (!h_.commit_jobs) h_.commit_jobs = halloc<CopyJob>((size_t) NCARD * CJ);
+        if (!h_.commit_jobs) h_.commit_jobs = halloc<CopyJob>(resources_, (size_t) NCARD * CJ);
         for (CardBuf* b : cb_)
             if (!b->commit_jobs) {
                 ck(cudaSetDevice(b->dev), "set");
-                b->commit_jobs = dalloc<CopyJob>(CJ);
+                b->commit_jobs = dalloc<CopyJob>(resources_, CJ);
                 ck(cudaEventCreateWithFlags(&b->commit_ev, cudaEventDisableTiming), "commit event");
-                own_event(b->commit_ev);
+                resources_.event(b->commit_ev);
             }
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
@@ -772,28 +755,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
     if (T < 1 || T > MAXT) throw std::runtime_error("top_tokens: 1..MAXT rows");
     if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_tokens: one penalty list per row");
     if (!tk_.pen_tok) {
-        tk_.pen_tok = halloc<int>((size_t) MAXT * PEN_CAP);
-        tk_.pen_cnt = halloc<int>((size_t) MAXT * PEN_CAP);
-        tk_.pen_n = halloc<int>(MAXT);
-        tk_.v = halloc<float>((size_t) NCARD * MAXT * TOPK_N);
-        tk_.i = halloc<int>((size_t) NCARD * MAXT * TOPK_N);
-        tk_.err = halloc<unsigned>(NCARD);
-        tk_.par = halloc<float>((size_t) MAXT * 3);
-        tk_.bias_off = halloc<int>((size_t) NCARD * MAXT);
-        tk_.bias_n = halloc<int>((size_t) NCARD * MAXT);
+        tk_.pen_tok = halloc<int>(resources_, (size_t) MAXT * PEN_CAP);
+        tk_.pen_cnt = halloc<int>(resources_, (size_t) MAXT * PEN_CAP);
+        tk_.pen_n = halloc<int>(resources_, MAXT);
+        tk_.v = halloc<float>(resources_, (size_t) NCARD * MAXT * TOPK_N);
+        tk_.i = halloc<int>(resources_, (size_t) NCARD * MAXT * TOPK_N);
+        tk_.err = halloc<unsigned>(resources_, NCARD);
+        tk_.par = halloc<float>(resources_, (size_t) MAXT * 3);
+        tk_.bias_off = halloc<int>(resources_, (size_t) NCARD * MAXT);
+        tk_.bias_n = halloc<int>(resources_, (size_t) NCARD * MAXT);
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
-            b->tk_bias_off = dalloc<int>(MAXT);
-            b->tk_bias_n = dalloc<int>(MAXT);
+            b->tk_bias_off = dalloc<int>(resources_, MAXT);
+            b->tk_bias_n = dalloc<int>(resources_, MAXT);
             ck(cudaMemset(b->tk_bias_off, 0, MAXT * 4), "bias rows");
             ck(cudaMemset(b->tk_bias_n, 0, MAXT * 4), "bias rows");
-            b->tk_pen_tok = dalloc<int>((size_t) MAXT * PEN_CAP);
-            b->tk_pen_cnt = dalloc<int>((size_t) MAXT * PEN_CAP);
-            b->tk_pen_n = dalloc<int>(MAXT);
-            b->tk_v = dalloc<float>((size_t) MAXT * TOPK_N);
-            b->tk_i = dalloc<int>((size_t) MAXT * TOPK_N);
-            b->tk_err = dalloc<unsigned>(1);
-            b->tk_par = dalloc<float>((size_t) MAXT * 3);
+            b->tk_pen_tok = dalloc<int>(resources_, (size_t) MAXT * PEN_CAP);
+            b->tk_pen_cnt = dalloc<int>(resources_, (size_t) MAXT * PEN_CAP);
+            b->tk_pen_n = dalloc<int>(resources_, MAXT);
+            b->tk_v = dalloc<float>(resources_, (size_t) MAXT * TOPK_N);
+            b->tk_i = dalloc<int>(resources_, (size_t) MAXT * TOPK_N);
+            b->tk_err = dalloc<unsigned>(resources_, 1);
+            b->tk_par = dalloc<float>(resources_, (size_t) MAXT * 3);
         }
     }
     // the rows' penalty lists at the stride of the longest (the copies carry only what is used)
@@ -831,12 +814,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
     }
     if (!lists.empty() && !tk_.bias_tok) {
         for (const CardW& w : m_.cards) tk_.bias_cap = std::max(tk_.bias_cap, (int) (w.v1 - w.v0));
-        tk_.bias_tok = halloc<int>((size_t) NCARD * BIAS_LISTS * tk_.bias_cap);
-        tk_.bias_val = halloc<float>((size_t) NCARD * BIAS_LISTS * tk_.bias_cap);
+        tk_.bias_tok = halloc<int>(resources_, (size_t) NCARD * BIAS_LISTS * tk_.bias_cap);
+        tk_.bias_val = halloc<float>(resources_, (size_t) NCARD * BIAS_LISTS * tk_.bias_cap);
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
-            b->tk_bias_tok = dalloc<int>((size_t) BIAS_LISTS * tk_.bias_cap);
-            b->tk_bias_val = dalloc<float>((size_t) BIAS_LISTS * tk_.bias_cap);
+            b->tk_bias_tok = dalloc<int>(resources_, (size_t) BIAS_LISTS * tk_.bias_cap);
+            b->tk_bias_val = dalloc<float>(resources_, (size_t) BIAS_LISTS * tk_.bias_cap);
         }
     }
     on_cards([&](int c) {
@@ -945,13 +928,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     ensure_pages(pos_ + T);
     const auto t0 = std::chrono::steady_clock::now();
     if (!h_.R0) {
-        h_.R0 = halloc<float>((size_t) MAXT * ROW_W);
-        h_.ctl = halloc<int>(2);
+        h_.R0 = halloc<float>(resources_, (size_t) MAXT * ROW_W);
+        h_.ctl = halloc<int>(resources_, 2);
     }
     if (!h_.bv) {   // shared with the draft layer, which can run first (over a prompt read by prefill)
-        h_.bv = halloc<float>(NCARD * MAXT);
-        h_.bi = halloc<int>(NCARD * MAXT);
-        h_.err = halloc<unsigned>(NCARD);
+        h_.bv = halloc<float>(resources_, NCARD * MAXT);
+        h_.bi = halloc<int>(resources_, NCARD * MAXT);
+        h_.err = halloc<unsigned>(resources_, NCARD);
     }
     const int h0 = (int) history_.size();
     embed_into(0, T, pos_, [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; }, nullptr);
@@ -1075,13 +1058,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     cur.tag = tag_;
     cur.history = std::move(history_);
     if (!h_.R0) {
-        h_.R0 = halloc<float>((size_t) MAXT * ROW_W);
-        h_.ctl = halloc<int>(2);
+        h_.R0 = halloc<float>(resources_, (size_t) MAXT * ROW_W);
+        h_.ctl = halloc<int>(resources_, 2);
     }
     if (!h_.bv) {
-        h_.bv = halloc<float>(NCARD * MAXT);
-        h_.bi = halloc<int>(NCARD * MAXT);
-        h_.err = halloc<unsigned>(NCARD);
+        h_.bv = halloc<float>(resources_, NCARD * MAXT);
+        h_.bi = halloc<int>(resources_, NCARD * MAXT);
+        h_.err = halloc<unsigned>(resources_, NCARD);
     }
     std::vector<int> lane_ctl((size_t) 2 * T);
     try {
@@ -1122,7 +1105,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         batch_graph_stash(T);
         const auto tc = std::chrono::steady_clock::now();
         each([&](int, CardBuf& b, const CardW&) {
-            if (!b.lane_rows[(size_t) T]) b.lane_rows[(size_t) T] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+            if (!b.lane_rows[(size_t) T]) b.lane_rows[(size_t) T] = dalloc<const int*>(resources_, (size_t) LANE_ROW_COLS * MAXT);
             std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
             for (int r = 0; r < T; ++r) {
                 const LaneDev& LD = b.lanes[(size_t) lanes[r]];
@@ -1131,7 +1114,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                 lane_row_extra(rows.data(), r, LD);
             }
             ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
-            if (!b.lane_gdn[(size_t) T]) b.lane_gdn[(size_t) T] = dalloc<float*>((size_t) 2 * NL * MAXT);
+            if (!b.lane_gdn[(size_t) T]) b.lane_gdn[(size_t) T] = dalloc<float*>(resources_, (size_t) 2 * NL * MAXT);
             std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
             for (int l = 0; l < NL; ++l)
                 for (int r = 0; r < T; ++r) {
@@ -1219,11 +1202,11 @@ BatchDrafts batch_drafts() {
 RowSegs row_segs(const std::vector<int>& counts) {
     RowSegs sg;
     const int nl = (int) counts.size();
-    for (int i = 0; i < nl; ++i) {
-        sg.r0.push_back(sg.T);
-        for (int j = 0; j < counts[(size_t) i]; ++j) sg.row_lane.push_back(i);
-        sg.T += counts[(size_t) i];
-        sg.order.push_back(i);
+    for (const auto span : scream::counted_batch_rows(counts.data(), nl)) {
+        sg.r0.push_back(span.first);
+        sg.row_lane.insert(sg.row_lane.end(), span.count, span.owner);
+        sg.T = span.end();
+        sg.order.push_back(span.owner);
     }
     std::stable_sort(sg.order.begin(), sg.order.end(), [&](int a, int b) { return counts[(size_t) a] < counts[(size_t) b]; });
     for (int s = 0; s < nl; ++s) {
@@ -1245,9 +1228,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     int T = 0;
     for (int k : counts) {
         if (k < 1) throw std::runtime_error("verify_rows: a lane with no rows");
+        if (k > MAXT - T) throw std::runtime_error("verify_rows: at most MAXT rows in all, a token each");
         T += k;
     }
-    if (T > MAXT || (int) tokens.size() != T) throw std::runtime_error("verify_rows: at most MAXT rows in all, a token each");
+    if (tokens.size() != (size_t) T) throw std::runtime_error("verify_rows: at most MAXT rows in all, a token each");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify_rows: the last window is not committed");
     for (int i = 0; i < nl; ++i) {
         if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("verify_rows: no lane " + std::to_string(lanes[i]));
@@ -1263,18 +1247,18 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     cur.tag = tag_;
     cur.history = std::move(history_);
     if (!h_.R0) {
-        h_.R0 = halloc<float>((size_t) MAXT * ROW_W);
-        h_.ctl = halloc<int>(2);
+        h_.R0 = halloc<float>(resources_, (size_t) MAXT * ROW_W);
+        h_.ctl = halloc<int>(resources_, 2);
     }
     if (!h_.bv) {
-        h_.bv = halloc<float>(NCARD * MAXT);
-        h_.bi = halloc<int>(NCARD * MAXT);
-        h_.err = halloc<unsigned>(NCARD);
+        h_.bv = halloc<float>(resources_, NCARD * MAXT);
+        h_.bi = halloc<int>(resources_, NCARD * MAXT);
+        h_.err = halloc<unsigned>(resources_, NCARD);
     }
     for (CardBuf* b : cb_)
         if (!b->row_pos) {
             ck(cudaSetDevice(b->dev), "set");
-            b->row_pos = dalloc<int>(MAXT);
+            b->row_pos = dalloc<int>(resources_, MAXT);
         }
     const RowSegs sg = row_segs(counts);
     std::vector<int> lane_ctl((size_t) 2 * nl), row_pos((size_t) T);
@@ -1346,7 +1330,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         };
         if (eager) swap_eager();
         each([&](int, CardBuf& b, const CardW&) {
-            if (!b.lane_rows[(size_t) T]) b.lane_rows[(size_t) T] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+            if (!b.lane_rows[(size_t) T]) b.lane_rows[(size_t) T] = dalloc<const int*>(resources_, (size_t) LANE_ROW_COLS * MAXT);
             std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
             for (int r = 0; r < T; ++r) {
                 const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
@@ -1355,9 +1339,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                 lane_row_extra(rows.data(), r, LD);
             }
             ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
-            if (!b.lane_gdn[(size_t) T]) b.lane_gdn[(size_t) T] = dalloc<float*>((size_t) 2 * NL * MAXT);
-            if (!b.seg_ctl[(size_t) T]) b.seg_ctl[(size_t) T] = dalloc<const int*>(MAXT);
-            if (!b.seg_row0[(size_t) T]) b.seg_row0[(size_t) T] = dalloc<int>(MAXT);
+            if (!b.lane_gdn[(size_t) T]) b.lane_gdn[(size_t) T] = dalloc<float*>(resources_, (size_t) 2 * NL * MAXT);
+            if (!b.seg_ctl[(size_t) T]) b.seg_ctl[(size_t) T] = dalloc<const int*>(resources_, MAXT);
+            if (!b.seg_row0[(size_t) T]) b.seg_row0[(size_t) T] = dalloc<int>(resources_, MAXT);
             std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
             std::vector<const int*> sctl((size_t) MAXT, nullptr);
             std::vector<int> srow0((size_t) MAXT, 0);
@@ -1376,7 +1360,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             ck(cudaMemcpy(b.seg_row0[(size_t) T], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
             if (!eager) ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
         });
-        enqueue_rows(lanes, counts);
+        enqueue_rows(lanes, counts, sg);
         if (eager) {
             swap_eager();
             last_capture_ms = 0.0;
@@ -1514,22 +1498,24 @@ void Engine::commit_rows(const std::vector<int>& keep) {
     const int nl = (int) w.lanes.size();
     if (nl == 0) throw std::runtime_error("commit_rows: no window to commit");
     if ((int) keep.size() != nl) throw std::runtime_error("commit_rows: a kept count per lane");
-    for (int i = 0; i < nl; ++i)
-        if (keep[i] < 1 || keep[i] > w.counts[(size_t) i]) throw std::runtime_error("commit_rows: keep 1 .. its rows of each lane");
-    const RowSegs sg = row_segs(w.counts);
+    const auto spans = scream::counted_batch_rows(w.counts.data(), nl);
     bool cut = false;
-    for (int i = 0; i < nl; ++i) cut = cut || keep[i] < w.counts[(size_t) i];
+    for (const auto span : spans) {
+        const int kept = keep[span.owner];
+        if (!span.includes_prefix(kept)) throw std::runtime_error("commit_rows: keep 1 .. its rows of each lane");
+        cut = cut || kept < span.count;
+    }
     if (cut) {
         // a lane cut back takes its kept row's states and histories from the window's snapshots at its rows, as commit()
         // does (the history half its window wrote: the parity after its tag's)
         constexpr int CJ = 2 * NL + HIST_JOBS;
-        if (!h_.rows_commit_jobs) h_.rows_commit_jobs = halloc<CopyJob>((size_t) NCARD * MAXT * CJ);
+        if (!h_.rows_commit_jobs) h_.rows_commit_jobs = halloc<CopyJob>(resources_, (size_t) NCARD * MAXT * CJ);
         for (CardBuf* b : cb_)
             if (!b->rows_commit_jobs) {
                 ck(cudaSetDevice(b->dev), "set");
-                b->rows_commit_jobs = dalloc<CopyJob>((size_t) MAXT * CJ);
+                b->rows_commit_jobs = dalloc<CopyJob>(resources_, (size_t) MAXT * CJ);
                 ck(cudaEventCreateWithFlags(&b->rows_commit_ev, cudaEventDisableTiming), "commit_rows event");
-                own_event(b->rows_commit_ev);
+                resources_.event(b->rows_commit_ev);
             }
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
@@ -1539,12 +1525,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
             ck(cudaEventSynchronize(b.rows_commit_ev), "commit_rows table");
             CopyJob* jobs = static_cast<CopyJob*>(h_.rows_commit_jobs) + (size_t) c * MAXT * CJ;
             int k = 0;
-            for (int i = 0; i < nl; ++i) {
-                if (keep[i] == w.counts[(size_t) i]) continue;
-                const int lane = w.lanes[(size_t) i];
+            for (const auto span : spans) {
+                const int kept = keep[span.owner];
+                if (kept == span.count) continue;
+                const int lane = w.lanes[(size_t) span.owner];
                 const LaneDev& LD = b.lanes[(size_t) lane];
                 const unsigned wrote = ((lane == cur_ ? tag_ : lanes_[(size_t) lane].tag) & 1u) ^ 1u;
-                const size_t at = (size_t) (sg.r0[(size_t) i] + keep[i] - 1);
+                const size_t at = (size_t) (span.first + kept - 1);
                 for (int l = 0; l < NL; ++l) {
                     if (is_attn(l)) continue;
                     jobs[k++] = {LD.S[(size_t) l], b.snap[l] + at * sfloats, sfloats * 4};
@@ -1560,12 +1547,12 @@ void Engine::commit_rows(const std::vector<int>& keep) {
             copy_many(b.rows_commit_jobs, k, b.st);
         });
     }
-    for (int i = 0; i < nl; ++i) {
-        const int lane = w.lanes[(size_t) i];
-        const auto from = w.tokens.begin() + sg.r0[(size_t) i];
+    for (const auto span : spans) {
+        const int lane = w.lanes[(size_t) span.owner], kept = keep[span.owner];
+        const auto from = w.tokens.begin() + span.first;
         std::vector<int>& h = lane == cur_ ? history_ : lanes_[(size_t) lane].history;
-        h.insert(h.end(), from, from + keep[i]);
-        (lane == cur_ ? pos_ : lanes_[(size_t) lane].pos) += keep[i];
+        h.insert(h.end(), from, from + kept);
+        (lane == cur_ ? pos_ : lanes_[(size_t) lane].pos) += kept;
     }
     rows_pending_ = RowsWindow{};
 }

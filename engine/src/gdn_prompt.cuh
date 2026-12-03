@@ -48,14 +48,8 @@ __global__ void k_gdn_pf_hist(const float* __restrict__ qkvz, float* __restrict_
     const unsigned* tags = (const unsigned*) ctl;
     const float* hin = hist + (size_t) (tags[3] & 1u) * 3 * ch;
     float* hout = hist + (size_t) ((tags[3 + 2 * (ng - 1)] & 1u) ^ 1u) * 3 * ch;
-    float v[3];   // read before writing: hin and hout can be the same buffer
-#pragma unroll
-    for (int k = 0; k < 3; ++k) {
-        const int r = C - 3 + k;
-        v[k] = r >= 0 ? qkvz[(size_t) r * row_stride + c] : hin[(size_t) (3 + r) * ch + c];
-    }
-#pragma unroll
-    for (int k = 0; k < 3; ++k) hout[(size_t) k * ch + c] = v[k];
+    scream::commit_shortconv_history(hout + c, ch, hin + c, ch, C,
+        [&](int row) { return qkvz + (size_t) row * row_stride + c; });
 }
 
 // threads per column: each walks HS / GDN_PF_PARTS rows of the column's state (more threads, a shorter chain per row
@@ -103,31 +97,13 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
 #pragma unroll 1
         for (int t = 0; t < n; ++t) {
             const float gv = gates[t][0], bv = gates[t][1];
-            float kvd0 = 0.f, kvd1 = 0.f, kvd2 = 0.f, kvd3 = 0.f;
-#pragma unroll
-            for (int r = 0; r < GDN_PF_RP; r += 4) {
-                kvd0 += s[r] * xs[1][t][r][part];
-                kvd1 += s[r + 1] * xs[1][t][r + 1][part];
-                kvd2 += s[r + 2] * xs[1][t][r + 2][part];
-                kvd3 += s[r + 3] * xs[1][t][r + 3][part];
-            }
-            float kvd = (kvd0 + kvd1) + (kvd2 + kvd3);
+            const auto key = [&](int row) { return xs[1][t][row][part]; };
+            float kvd = scream::gdn::column_dot<scream::gdn::Math::expression, 4>(s, key);
 #pragma unroll
             for (int o = 1; o < GDN_PF_PARTS; o <<= 1) kvd += __shfl_xor_sync(0xffffffffu, kvd, o);
-            const float delta = (vs[t][cl] - gv * kvd) * bv;
-            float at0 = 0.f, at1 = 0.f, at2 = 0.f, at3 = 0.f;
-#pragma unroll
-            for (int r = 0; r < GDN_PF_RP; r += 4) {
-                s[r] = gv * s[r] + xs[1][t][r][part] * delta;
-                s[r + 1] = gv * s[r + 1] + xs[1][t][r + 1][part] * delta;
-                s[r + 2] = gv * s[r + 2] + xs[1][t][r + 2][part] * delta;
-                s[r + 3] = gv * s[r + 3] + xs[1][t][r + 3][part] * delta;
-                at0 += s[r] * xs[0][t][r][part];
-                at1 += s[r + 1] * xs[0][t][r + 1][part];
-                at2 += s[r + 2] * xs[0][t][r + 2][part];
-                at3 += s[r + 3] * xs[0][t][r + 3][part];
-            }
-            float at = (at0 + at1) + (at2 + at3);
+            const float delta = scream::gdn::residual(vs[t][cl], gv, kvd, bv);
+            float at = scream::gdn::advance_and_project<scream::gdn::Math::expression, 4>(s, gv, delta, key,
+                [&](int row) { return xs[0][t][row][part]; });
 #pragma unroll
             for (int o = 1; o < GDN_PF_PARTS; o <<= 1) at += __shfl_xor_sync(0xffffffffu, at, o);
             if (part == 0) os[t][cl] = at * scale;

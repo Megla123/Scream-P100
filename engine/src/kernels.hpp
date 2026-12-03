@@ -12,7 +12,13 @@
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
+namespace scream { class CudaResources; }
+namespace strata::kernels::p100f::iqg { struct Tabs; }
+
 namespace fnx {
+
+using P100MoeTables = strata::kernels::p100f::iqg::Tabs;
+const P100MoeTables* make_p100_moe_tables(scream::CudaResources& owner, void* stream);
 
 // one matrix (or one expert's matrix) applied to up to MAXT activation rows
 struct Job {
@@ -334,9 +340,11 @@ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
 void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
 // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
 // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
+void moe_gate_up_mma(const P100MoeTables* tables, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                     const uint16_t* xh, float* gu, void* st);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
+void moe_down_mma(const P100MoeTables* tables, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                  const uint16_t* h16, float* part, void* st);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
@@ -353,7 +361,8 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
 // GP100: the decode window's routed experts, a lane per row (p100_moe_rows.cuh); x: FP16 rows
 bool p100_rows_on();
 void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st);
-void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st);
+void p100_moe_rows(const P100MoeTables* tables, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T,
+                    const uint16_t* x, float* out, void* st);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
 // the weighted sum of the expert rows, read by the ring in place of x when part is not null

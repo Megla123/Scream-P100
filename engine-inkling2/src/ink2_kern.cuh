@@ -5,6 +5,13 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "../../shared/attention_reduce.cuh"
+#include "../../shared/inkling_depth_mix.cuh"
+#include "../../shared/moe_router.cuh"
+#include "../../shared/rms_norm.cuh"
+#include "../../shared/shortconv.cuh"
+#include "../../shared/shortconv_history.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -188,12 +195,10 @@ __global__ void __launch_bounds__(256) k_gemv32(const float* __restrict__ W, int
 __global__ void k_rms(const float* x, int ldx, const float* w, float* y, int ldy, int n, float eps) {
     __shared__ float red[32];
     const float* xr = x + (size_t) blockIdx.x * ldx;
-    float ss = 0;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
-    ss = block_sum(ss, red);
-    const float k = 1.0f / sqrtf(ss / n + eps);
     float* yr = y + (size_t) blockIdx.x * ldy;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = w ? xr[i] * k * w[i] : xr[i] * k;
+    using namespace scream::rms;
+    scalar_row<Inverse::reciprocal_sqrt, Product::value_scale, true>(
+        xr, w, yr, n, blockDim.x, eps, [&](float sum) { return block_sum(sum, red); });
 }
 // control's gate input: [rms(x); rms(m)] (eps 1e-6, no weight), 2N a row
 __global__ void k_ctrl_in(const float* x, const float* m, int ldm, float* xm) {
@@ -248,9 +253,7 @@ __global__ void __launch_bounds__(256) k_mix(States S, const float* q, int nq, f
         const int j = threadIdx.x;
         float m = -INFINITY;
         for (int s = 0; s < S.n; ++s) m = fmaxf(m, w[j][s]);
-        float l = 0;
-        for (int s = 0; s < S.n; ++s) { w[j][s] = expf(w[j][s] - m); l += w[j][s]; }
-        for (int s = 0; s < S.n; ++s) w[j][s] /= l;
+        scream::inkling::depth_weights<scream::inkling::DepthWeight::normalized_state>(w[j], S.n, m, w[j]);
     }
     __syncthreads();
     for (int j = 0; j < nq; ++j) {   // out [nq][T][N]: each query's rows contiguous
@@ -271,22 +274,17 @@ __global__ void k_conv(const float* x, int C, float* st, const float* w, const f
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float s0 = st[c], s1 = st[C + c], s2 = st[2 * C + c];
-    const float w0 = w[c * 4 + 0], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    const float4 taps = scream::shortconv::load_taps(w + c * 4);
     for (int t = 0; t < T; ++t) {
         const float xt = x[(size_t) t * C + c];
-        float o = 0.0f;
-        o += s0 * w0;
-        o += s1 * w1;
-        o += s2 * w2;
-        o += xt * w3;
+        float sum = scream::shortconv::tap_sum<scream::shortconv::Order::serial>(
+            make_float4(s0, s1, s2, xt), taps);
+        // Keep the dynamic address in this loop to preserve Pascal's register schedule.
         if (dyn) {
             const float* dt = dyn + ((size_t) t * (C / hs) + c / hs) * NCONV;
-            o = o + dt[0] * xt;
-            o = o + dt[1] * s2;
-            o = o + dt[2] * s1;
-            o = o + dt[3] * s0;
+            sum = scream::shortconv::accumulate(sum, make_float4(xt, s2, s1, s0), scream::shortconv::load_taps(dt));
         }
-        y[(size_t) t * C + c] = (xt + o) * k;
+        y[(size_t) t * C + c] = scream::shortconv::scale_output<scream::shortconv::Order::serial>(xt, sum, k);
         s0 = s1;
         s1 = s2;
         s2 = xt;
@@ -468,15 +466,16 @@ __global__ void __launch_bounds__(128) k_attn_comb(const float* part, int nparts
     __shared__ float sh[HD];
     const int t = blockIdx.y, h = blockIdx.x;
     const float* p = part + ((size_t) t * NH_C + h) * nparts * (HD + 2);
+    using namespace scream::attention;
+    // Retain the original loop schedule for large split counts on Pascal.
     float M = 0.0f;   // the sink
     for (int i = 0; i < nparts; ++i) M = fmaxf(M, p[(size_t) i * (HD + 2)]);
-    float L = expf(0.0f - M), acc = 0.0f;
+    float L = weight<Exp::natural>(0.0f, M), acc = 0.0f;
     for (int i = 0; i < nparts; ++i) {
         const float* pi = p + (size_t) i * (HD + 2);
         if (pi[1] == 0.0f) continue;
-        const float f = expf(pi[0] - M);
-        L += pi[1] * f;
-        acc += pi[2 + threadIdx.x] * f;
+        const float f = weight<Exp::natural>(pi[0], M);
+        add_partial<Add::expression>(L, acc, pi[1], pi[2 + threadIdx.x], f);
     }
     const size_t o = ((size_t) t * NH_C + h) * HD + threadIdx.x;
     float y = acc / L;
@@ -515,8 +514,8 @@ __global__ void __launch_bounds__(128) k_attn_comb2(const float* part, int npart
             const float l = lw[i];
             if (l == 0.0f) continue;
             const float f = fw[i];
-            L += l * f;
-            acc += pd[(size_t) i * (HD + 2)] * f;
+            scream::attention::add_partial<scream::attention::Add::expression>(
+                L, acc, l, pd[(size_t) i * (HD + 2)], f);
         }
     }
     const size_t o = ((size_t) t * NH_C + h) * HD + threadIdx.x;
@@ -566,16 +565,15 @@ __global__ void __launch_bounds__(128 / S) k_attn_comb4(const float* part, int n
                 const float l = lw[i + j];
                 if (l == 0.0f) continue;
                 const float f = fw[i + j];
-                L += l * f;
-                acc += vv[j] * f;
+                scream::attention::add_partial<scream::attention::Add::expression>(L, acc, l, vv[j], f);
             }
         }
         for (; i < n; ++i) {
             const float l = lw[i];
             if (l == 0.0f) continue;
             const float f = fw[i];
-            L += l * f;
-            acc += pd[(size_t) i * (HD + 2)] * f;
+            scream::attention::add_partial<scream::attention::Add::expression>(
+                L, acc, l, pd[(size_t) i * (HD + 2)], f);
         }
     }
     out[((size_t) t * NH_C + h) * HD + d] = acc / L;
@@ -622,16 +620,15 @@ __global__ void __launch_bounds__(128) k_attn_comb5(const float* part, int npart
                 const float l = lw[i + j];
                 if (l == 0.0f) continue;
                 const float f = fw[i + j];
-                L += l * f;
-                acc += vv[j] * f;
+                scream::attention::add_partial<scream::attention::Add::expression>(L, acc, l, vv[j], f);
             }
         }
         for (; i < n; ++i) {
             const float l = lw[i];
             if (l == 0.0f) continue;
             const float f = fw[i];
-            L += l * f;
-            acc += pd[(size_t) i * (HD + 2)] * f;
+            scream::attention::add_partial<scream::attention::Add::expression>(
+                L, acc, l, pd[(size_t) i * (HD + 2)], f);
         }
     }
     const size_t o = ((size_t) t * NH_C + h) * HD + threadIdx.x;
@@ -651,21 +648,7 @@ __global__ void k_route(const float* logits, const float* bias, float wscale, in
     pr[e] = p;
     sv[e] = p + (bias ? bias[e] : 0.0f);
     si[e] = e;
-    __syncthreads();
-    for (int k = 2; k <= NE; k <<= 1)   // bitonic sort, descending by value, ascending by index on ties
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int ix = e ^ j;
-            if (ix > e) {
-                const bool up = (e & k) == 0;
-                const float a = sv[e], b = sv[ix];
-                const int ia = si[e], ib = si[ix];
-                const bool a_first = a > b || (a == b && ia < ib);
-                if (up ? !a_first : a_first) {
-                    sv[e] = b; sv[ix] = a; si[e] = ib; si[ix] = ia;
-                }
-            }
-            __syncthreads();
-        }
+    scream::moe::sort_inkling_experts<NE>(e, sv, si);
     if (e == 0) {
         float s = 0;
         for (int k = 0; k < TOPK; ++k) s += pr[si[k]];
@@ -1066,7 +1049,8 @@ __global__ void __launch_bounds__(256) k_ctrl_gf(const float* __restrict__ Wg, c
     }
 }
 // depth mixing in one pass of reductions: a block of 768 threads a row (3 values a thread), the S norms and S x nq dots at once
-__global__ void __launch_bounds__(768) k_mix2(States S, const float* q, int nq, float* out) {
+template <typename StateArgument>
+__device__ __forceinline__ void mix_depth_row(StateArgument S, const float* q, int nq, float* out) {
     constexpr int NS = MAXB + 2, NR = NS * 5;   // per state: its sum of squares and up to 4 dots
     __shared__ float red[24][NR];
     __shared__ float inv[NS], w[4][NS];
@@ -1117,9 +1101,7 @@ __global__ void __launch_bounds__(768) k_mix2(States S, const float* q, int nq, 
             w[j][s] = red[0][s * 5 + 1 + j] * iv / sqrtf((float) N);
             mx = fmaxf(mx, w[j][s]);
         }
-        float l = 0;
-        for (int s = 0; s < S.n; ++s) { w[j][s] = expf(w[j][s] - mx); l += w[j][s]; }
-        for (int s = 0; s < S.n; ++s) w[j][s] /= l;
+        scream::inkling::depth_weights<scream::inkling::DepthWeight::normalized_state>(w[j], S.n, mx, w[j]);
     }
     __syncthreads();
     for (int j = 0; j < nq; ++j)
@@ -1132,6 +1114,10 @@ __global__ void __launch_bounds__(768) k_mix2(States S, const float* q, int nq, 
                 if (s < S.n) v += w[j][s] * (xv[s][k] * inv[s]);
             out[((size_t) j * gridDim.x + t) * N + i] = v;
         }
+}
+
+__global__ void __launch_bounds__(768) k_mix2(States S, const float* q, int nq, float* out) {
+    mix_depth_row(S, q, nq, out);
 }
 
 
@@ -1185,9 +1171,7 @@ __global__ void __launch_bounds__(256) k_mix3b(States S, int nq, float* out, int
             w[j][s] = red[s * 5 + 1 + j] * iv / sqrtf((float) N);
             mx = fmaxf(mx, w[j][s]);
         }
-        float l = 0;
-        for (int s = 0; s < S.n; ++s) { w[j][s] = expf(w[j][s] - mx); l += w[j][s]; }
-        for (int s = 0; s < S.n; ++s) w[j][s] /= l;
+        scream::inkling::depth_weights<scream::inkling::DepthWeight::normalized_state>(w[j], S.n, mx, w[j]);
     }
     __syncthreads();
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -1301,8 +1285,8 @@ struct ECache {
     uint8_t* const* sp = nullptr;         // p63: [S] the slots' addresses (the cache's block, then pieces of the reading path's buffers)
     int S0 = 0;                           // p63: slots from S0 on lie in the reading path's buffers (emptied before a prompt is read)
 };
-__global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned* stamp, const uint8_t** gt, const uint8_t** dt) {
-    if (threadIdx.x || blockIdx.x) return;
+__device__ __forceinline__ void cache_assign_rows(ECache c, const int* topi, int nj, const unsigned* stamp,
+                                                    const uint8_t** gt, const uint8_t** dt) {
     const unsigned st = *stamp;
     int nf = 0;
     if (c.nscr) {   // p34: the last forward's scratch picks get their RAM bases back
@@ -1368,6 +1352,11 @@ __global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned
     }
     *c.nfill = nf;
     if (c.nscr) *c.nscr = ns;
+}
+__global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned* stamp,
+                               const uint8_t** gt, const uint8_t** dt) {
+    if (threadIdx.x || blockIdx.x) return;
+    cache_assign_rows(c, topi, nj, stamp, gt, dt);
 }
 __global__ void __launch_bounds__(256) k_cache_fill(ECache c) {   // block (x, j): a share of fill j's bytes, 16 at a time
     const int j = blockIdx.y;
@@ -1570,12 +1559,8 @@ __global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float*
         if (i >= N) continue;
         const float a = NC == 1 ? own[j] : card == 0 ? own[j] + oth[i] : oth[i] + own[j];
         const float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
-        float o = 0.0f;
-        o += s0 * w[i * 4 + 0];
-        o += s1 * w[i * 4 + 1];
-        o += s2 * w[i * 4 + 2];
-        o += a * w[i * 4 + 3];
-        const float r = (a + o) * k;
+        const float r = scream::shortconv::step<scream::shortconv::Order::serial>(
+            make_float4(s0, s1, s2, a), scream::shortconv::load_taps(w + i * 4), k);
         st[i] = s1;
         st[N + i] = s2;
         st[2 * N + i] = a;
@@ -1623,19 +1608,9 @@ __global__ void __launch_bounds__(128) k_post_qkv(float* q, float* r, const floa
     float* st = isk ? sk : sv;
     const float* w = isk ? kw : vw;
     const float xt = x[c], s0 = st[c], s1 = st[KVC + c], s2 = st[2 * KVC + c];
-    float o = 0.0f;
-    o += s0 * w[c * 4 + 0];
-    o += s1 * w[c * 4 + 1];
-    o += s2 * w[c * 4 + 2];
-    o += xt * w[c * 4 + 3];
-    if (dyn) {
-        const float* dt = dyn + h * NCONV;
-        o = o + dt[0] * xt;
-        o = o + dt[1] * s2;
-        o = o + dt[2] * s1;
-        o = o + dt[3] * s0;
-    }
-    float y = (xt + o) * kconv;
+    float y = scream::shortconv::step<scream::shortconv::Order::serial>(
+        make_float4(s0, s1, s2, xt), scream::shortconv::load_taps(w + c * 4), kconv, dyn != nullptr,
+        [&] { return scream::shortconv::load_taps(dyn + h * NCONV); });
     st[c] = s1;
     st[KVC + c] = s2;
     st[2 * KVC + c] = xt;
@@ -1672,7 +1647,10 @@ __global__ void __launch_bounds__(256) k_ctrl_down1(const float* __restrict__ W,
 }
 
 // the router's top-k with the experts' jobs written too (T rows)
-__global__ void k_route_jobs(const float* logits, const float* bias, float wscale, int* topi, float* topw, EJob* jobs) {
+template <bool AssignCache>
+__device__ __forceinline__ void route_jobs(const float* logits, const float* bias, float wscale, int* topi,
+                                           float* topw, EJob* jobs, ECache cache,
+                                           const unsigned* stamp, const uint8_t** gu, const uint8_t** dn) {
     __shared__ float sv[NE];
     __shared__ int si[NE];
     __shared__ float pr[NE];
@@ -1681,21 +1659,7 @@ __global__ void k_route_jobs(const float* logits, const float* bias, float wscal
     pr[e] = p;
     sv[e] = p + (bias ? bias[e] : 0.0f);
     si[e] = e;
-    __syncthreads();
-    for (int kk = 2; kk <= NE; kk <<= 1)
-        for (int j = kk >> 1; j > 0; j >>= 1) {
-            const int ix = e ^ j;
-            if (ix > e) {
-                const bool up = (e & kk) == 0;
-                const float a = sv[e], b = sv[ix];
-                const int ia = si[e], ib = si[ix];
-                const bool a_first = a > b || (a == b && ia < ib);
-                if (up ? !a_first : a_first) {
-                    sv[e] = b; sv[ix] = a; si[e] = ib; si[ix] = ia;
-                }
-            }
-            __syncthreads();
-        }
+    scream::moe::sort_inkling_experts<NE>(e, sv, si);
     if (e == 0) {
         float s = 0;
         for (int k = 0; k < TOPK; ++k) s += pr[si[k]];
@@ -1705,8 +1669,25 @@ __global__ void k_route_jobs(const float* logits, const float* bias, float wscal
             topw[t * TOPK + k] = (pr[si[k]] / s) * wscale;
             jobs[t * TOPK + k] = EJob{t, k, si[k]};
         }
+        if constexpr (AssignCache)
+            cache_assign_rows(cache, topi, TOPK, stamp, gu, dn);
     }
 }
+
+__global__ void k_route_jobs(const float* logits, const float* bias, float wscale, int* topi, float* topw, EJob* jobs) {
+    route_jobs<false>(logits, bias, wscale, topi, topw, jobs, {}, nullptr, nullptr, nullptr);
+}
+
+#if INK2_NC == 1
+// The one-row router has one block. Its lead thread owns both the ranked
+// expert list and the cache assignment, so the fill still uses a separate launch.
+__global__ void k_route_jobs_cached(const float* logits, const float* bias, float wscale, int* topi,
+                                    float* topw, EJob* jobs, ECache cache, const unsigned* stamp,
+                                    const uint8_t** gu, const uint8_t** dn) {
+    route_jobs<true>(logits, bias, wscale, topi, topw, jobs, cache, stamp, gu, dn);
+}
+
+#endif
 
 // p4f: the writing path's attention (T = 1) by KV head: a block = one of the card's KV heads and KC2 keys, for its 3 query heads at once
 // (K and V rows read once); 8 lanes a key (16 dims each, two 16-byte loads), 4 keys a warp at a time, the 3 dots reduced over the 8
@@ -2230,15 +2211,11 @@ __global__ void k_conv_roll(float* st, const float* bak, const float* hist, int 
     int C, kind, r, c;
     if (o < 6 * KVC) { C = KVC; kind = o / (3 * KVC); r = (o % (3 * KVC)) / KVC; c = o % KVC; }
     else { const int o2 = o - 6 * KVC; C = N; kind = 2 + o2 / (3 * N); r = (o2 % (3 * N)) / N; c = o2 % N; }
-    const int e = keep + r;   // index into [state (3), window inputs]
-    float v;
-    if (e < 3) {
-        v = bak[(size_t) s * SLOTST + (o - r * C) + e * C];
-    } else {
+    const float* saved = bak + (size_t) s * SLOTST + (o - r * C);
+    st[i] = *scream::shortconv_history_source(saved, C, r, keep, [&](int row) {
         const size_t hoff = kind == 0 ? 0 : kind == 1 ? (size_t) MAXT * KVC : kind == 2 ? (size_t) 2 * MAXT * KVC : (size_t) 2 * MAXT * KVC + MAXT * N;
-        v = hist[(size_t) s * HISTS + hoff + (size_t) (e - 3) * C + c];
-    }
-    st[i] = v;
+        return hist + (size_t) s * HISTS + hoff + (size_t) row * C + c;
+    });
 }
 
 // p5b: draft windows read each picked expert once for all its tokens. k_mt_jobs (one block) groups a window's T * TOPK picks by
@@ -2454,19 +2431,9 @@ __global__ void __launch_bounds__(128) k_post_qkvT(float* q, float* r, const flo
     const float xt = x[(size_t) t * KVC + c], s0 = in(t - 3), s1 = in(t - 2), s2 = in(t - 1);
     float* hh = isk ? hk : hv;
     if (hh) hh[(size_t) t * KVC + c] = xt;
-    float o = 0.0f;
-    o += s0 * w[c * 4 + 0];
-    o += s1 * w[c * 4 + 1];
-    o += s2 * w[c * 4 + 2];
-    o += xt * w[c * 4 + 3];
-    if (dyn) {
-        const float* dt = dyn + ((size_t) t * NKV_C + h) * NCONV;
-        o = o + dt[0] * xt;
-        o = o + dt[1] * s2;
-        o = o + dt[2] * s1;
-        o = o + dt[3] * s0;
-    }
-    float y = (xt + o) * kconv;
+    float y = scream::shortconv::step<scream::shortconv::Order::serial>(
+        make_float4(s0, s1, s2, xt), scream::shortconv::load_taps(w + c * 4), kconv, dyn != nullptr,
+        [&] { return scream::shortconv::load_taps(dyn + ((size_t) t * NKV_C + h) * NCONV); });
     const float ss = block_sum(y * y, red);
     if (isk) {
         const float f = fminf(fmaxf(qk_thr / (sqrtf(ss) + 1e-6f), 0.0f), 1.0f);
@@ -2536,12 +2503,8 @@ __global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const flo
         if (i >= N) continue;
         const float a = card == 0 ? own[j] + oth[j] : oth[j] + own[j];
         const float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
-        float o = 0.0f;
-        o += s0 * w[i * 4 + 0];
-        o += s1 * w[i * 4 + 1];
-        o += s2 * w[i * 4 + 2];
-        o += a * w[i * 4 + 3];
-        const float r = (a + o) * k;
+        const float r = scream::shortconv::step<scream::shortconv::Order::serial>(
+            make_float4(s0, s1, s2, a), scream::shortconv::load_taps(w + i * 4), k);
         st[i] = s1;
         st[N + i] = s2;
         st[2 * N + i] = a;
@@ -2587,18 +2550,14 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
     }
     for (int i = threadIdx.x; i < N; i += 1024) {
         float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
-        const float w0 = w[i * 4 + 0], w1 = w[i * 4 + 1], w2 = w[i * 4 + 2], w3 = w[i * 4 + 3];
+        const float4 taps = scream::shortconv::load_taps(w + i * 4);
         for (int t = 0; t < T; ++t) {
             const size_t e = (size_t) t * N + i;
             const float mine = own((int) e);
             const float a = NC == 1 ? mine : card == 0 ? mine + scratch[e] : scratch[e] + mine;
             if (hist) hist[e] = a;
-            float o = 0.0f;
-            o += s0 * w0;
-            o += s1 * w1;
-            o += s2 * w2;
-            o += a * w3;
-            const float rr = (a + o) * k;
+            const float rr = scream::shortconv::step<scream::shortconv::Order::serial>(
+                make_float4(s0, s1, s2, a), taps, k);
             if (bpush) {
                 bpush[e] = cur[e];
                 cur[e] = rr;

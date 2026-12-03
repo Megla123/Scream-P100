@@ -2,13 +2,12 @@
 // that tie each flag to the request it is for. Plain C++ (tools/sfnx_input_test.cpp tests it without a GPU)
 #pragma once
 
+#include "../core/command_inbox.hpp"
+
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
-#include <deque>
 #include <iostream>
-#include <mutex>
 #include <string>
 #include <utility>
 
@@ -24,12 +23,10 @@ constexpr int MAX_SLOTS = 8;
 // another client's), BSTOP <slot> and BYIELD <slot> for that slot's latest BGEN / BGENI, and BYIELD also for the latest
 // GEN / GENI (a solo read gives way, its part read waiting in the slot named)
 struct Input {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::pair<std::string, long>> lines;
-    bool eof = false;
-    long seq = 0;       // request lines queued (under mu)
-    long running = 0;   // the request the engine is on (begin / end; under mu), 0: none
+    using Command = std::pair<std::string, long>;
+    scream::CommandInbox<Command> inbox;
+    long seq = 0;       // request lines queued (under the inbox lock)
+    long running = 0;   // the request the engine is on (begin / end; under the inbox lock), 0: none
     // the reader's own: the numbers of the latest GEN / GENI and of each slot's latest BGEN / BGENI
     long solo_seq = 0, slot_seq[MAX_SLOTS] = {};
     std::atomic<long> stop_upto{0}, solo_yield_upto{0}, bstop_upto[MAX_SLOTS], yield_upto[MAX_SLOTS];
@@ -44,33 +41,37 @@ struct Input {
     }
     void run(std::istream& is = std::cin) {
         std::string line;
-        while (std::getline(is, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line == "STOP") {
-                std::lock_guard<std::mutex> lk(mu);
+        while (std::getline(is, line)) submit(std::move(line));
+        close_input();
+    }
+    void submit(std::string line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "STOP") {
+            inbox.synchronize([&] {
                 stop_upto = seq;
                 if (running > 0 && running == seq) stop_now = true;
-                continue;
+            });
+            return;
+        }
+        int slot = -1;
+        if (std::sscanf(line.c_str(), "BSTOP %d", &slot) == 1) {
+            if (slot >= 0 && slot < MAX_SLOTS) bstop_upto[slot] = slot_seq[slot];
+            else std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
+            return;
+        }
+        if (std::sscanf(line.c_str(), "BYIELD %d", &slot) == 1) {
+            if (slot >= 0 && slot < MAX_SLOTS) {
+                yield_upto[slot] = slot_seq[slot];
+                solo_yield_slot = slot;   // before the number: whoever sees the number sees this slot or a later one
+                solo_yield_upto = solo_seq;
+            } else {
+                std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing yields\n", line.c_str(), slot, MAX_SLOTS - 1);
             }
-            int slot = -1;
-            if (std::sscanf(line.c_str(), "BSTOP %d", &slot) == 1) {
-                if (slot >= 0 && slot < MAX_SLOTS) bstop_upto[slot] = slot_seq[slot];
-                else std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
-                continue;
-            }
-            if (std::sscanf(line.c_str(), "BYIELD %d", &slot) == 1) {
-                if (slot >= 0 && slot < MAX_SLOTS) {
-                    yield_upto[slot] = slot_seq[slot];
-                    solo_yield_slot = slot;   // before the number: whoever sees the number sees this slot or a later one
-                    solo_yield_upto = solo_seq;
-                } else {
-                    std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing yields\n", line.c_str(), slot, MAX_SLOTS - 1);
-                }
-                continue;
-            }
-            const std::string cmd = line.substr(0, line.find(' '));
-            const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
-            std::lock_guard<std::mutex> lk(mu);
+            return;
+        }
+        const std::string cmd = line.substr(0, line.find(' '));
+        const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
+        inbox.enqueue([&] {
             long n = 0;
             if (request) {
                 n = ++seq;
@@ -78,39 +79,31 @@ struct Input {
                 else if (std::sscanf(line.c_str() + cmd.size(), " %d", &slot) == 1 && slot >= 0 && slot < MAX_SLOTS)
                     slot_seq[slot] = n;
             }
-            lines.emplace_back(line, n);
-            cv.notify_one();
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        eof = true;
-        cv.notify_one();
+            return Command{std::move(line), n};
+        });
     }
+    void close_input() { inbox.close(); }
     // the next queued line and its request number (0: not a request): waiting for one (at most `most`) when wait, else
     // only if one is there
     bool next(std::string& line, long& n, bool wait, std::chrono::milliseconds most = std::chrono::milliseconds::max()) {
-        std::unique_lock<std::mutex> lk(mu);
-        if (wait && most == std::chrono::milliseconds::max()) cv.wait(lk, [&] { return !lines.empty() || eof; });
-        else if (wait) cv.wait_for(lk, most, [&] { return !lines.empty() || eof; });
-        if (lines.empty()) return false;
-        line = std::move(lines.front().first);
-        n = lines.front().second;
-        lines.pop_front();
-        return true;
+        return inbox.take(wait, most, [&](Command&& command) {
+            line = std::move(command.first);
+            n = command.second;
+        });
     }
-    bool closed() {
-        std::lock_guard<std::mutex> lk(mu);
-        return eof && lines.empty();
-    }
+    bool closed() const { return inbox.drained(); }
     // the engine starts on request n / is done with it (stop_now follows STOP for it in between)
     void begin(long n) {
-        std::lock_guard<std::mutex> lk(mu);
-        running = n;
-        stop_now = stop_upto == n;
+        inbox.synchronize([&] {
+            running = n;
+            stop_now = stop_upto == n;
+        });
     }
     void end() {
-        std::lock_guard<std::mutex> lk(mu);
-        running = 0;
-        stop_now = false;
+        inbox.synchronize([&] {
+            running = 0;
+            stop_now = false;
+        });
     }
     bool bstopped(int slot, long n) const { return bstop_upto[slot] >= n; }
     bool yielded(int slot, long n) const { return yield_upto[slot] >= n; }

@@ -33,12 +33,12 @@ differ only in numbers (turn_loop2). A looping tool call is cut and the model wr
 (INK2_LOOP_CALL); a reply that ends in a loop with nothing to show says so to the user. While a prompt is read, /slots says how
 far (llama-server's n_prompt_tokens_cache / _processed and n_prompt_tokens_total, the read so far estimated).
 Loops at tool calls, each with its own switch (loop_of(), collapse(), reply()): the loop's step is sampled at the model's own
-settings (T 1.0, top-p 1, top-k 0, min-p 0) with a fixed seed instead of greedily (INK2_LOOP_RESAMPLE); repeated steps in the
+settings (T 1.0, top-p 1, top-k 0, min-p 0.05 by default) with a fixed seed instead of greedily (INK2_LOOP_RESAMPLE); repeated steps in the
 prompt are collapsed into one line each run (INK2_LOOP_COLLAPSE); a loop is also seen as the same call with the same result
 (numbers, hex, times and uuids masked) counted over the turn with other calls between, and as cycles of up to 5 steps
 (INK2_LOOP_SIG, INK2_LOOP_CYCLE_MAX); one reasoning budget a step and no new reasoning after a forced close (INK2_THINK_ONCE); the
 looping call cannot be written again (INK2_LOOP_BAN: back to its first token, banned there through the engine's "ban"); a user
-message after the system one when the loop goes on (INK2_LOOP_USER); a step without tools after 6 copies (INK2_LOOP_LAST); calls
+message after the system one when the loop goes on (INK2_LOOP_USER); an optional step without tools after repeated copies (INK2_LOOP_LAST); calls
 in other forms read too (INK2_LENIENT); tool errors as <|content_tool_error|> with INK2_TOOL_ERROR=1 (off by default). A tool
 result's name is the nearest call's with its id. An engine without "ban" is seen at once and the looping call is dropped.
 GET /watch, for a monitor on the same machine: what the last requests got and everything the engine wrote for them, token by
@@ -50,6 +50,7 @@ import codecs
 import collections
 from contextlib import contextmanager
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -66,6 +67,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from ink2_sampling import SAMPLING_ALIASES, SAMPLING_BASE, sampling_fields, sampling_values
+from inkling_tool_stream import CanonicalToolStream
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--host", default="127.0.0.1")
@@ -78,11 +82,13 @@ ap.add_argument("--gguf-py", required=True, help="llama.cpp's gguf-py folder (kn
 ap.add_argument("--mmproj", default="", help="the vision projector GGUF; none = text only")
 ap.add_argument("--tok", default="", help="ink2_tok (the tokenizer that stays up); none = llama-tokenize once a request")
 ap.add_argument("--vis", default="", help="ink2_vis (build/ink2_vis, the image encoder)")
+ap.add_argument("--active-recipe-file", type=Path, help=argparse.SUPPRESS)
 ap.add_argument("--vision-device", default=os.environ.get("INK2_VISION_DEVICE", "cpu"),
                 help="cpu (default) or the CUDA GPU UUID for the image encoder")
 ap.add_argument("--vision-residency", default=os.environ.get("INK2_VISION_RESIDENCY", "auto"),
                 choices=("auto", "resident", "on-demand"), help="projector lifecycle (auto: resident on GPU)")
 A, _ = ap.parse_known_args()
+ACTIVE_RECIPE = json.loads(A.active_recipe_file.read_text(encoding="utf-8")) if A.active_recipe_file else None
 if A.vision_residency not in ("auto", "resident", "on-demand"):
     ap.error("INK2_VISION_RESIDENCY must be auto, resident or on-demand")
 VISION_RESIDENT = A.vision_residency == "resident" or (A.vision_residency == "auto" and A.vision_device != "cpu")
@@ -163,7 +169,12 @@ WATCH_KEEP, WATCH_OUT, WATCH_MSG, WATCH_IN = 4, 262144, 8000, 24000
 KEEPALIVE_SECONDS = 15
 POLL_SECONDS = 1
 QUEUE_SECONDS = 3600
-ENGINE_SECONDS = 7200
+try:
+    ENGINE_SECONDS = float(os.environ.get("INK2_ENGINE_SECONDS", "7200"))
+except ValueError:
+    ap.error("INK2_ENGINE_SECONDS must be a finite positive number")
+if not math.isfinite(ENGINE_SECONDS) or ENGINE_SECONDS <= 0:
+    ap.error("INK2_ENGINE_SECONDS must be a finite positive number")
 STREAM_TOOL_ARGUMENTS = os.environ.get("INK2_STREAM_TOOL_ARGUMENTS") == "1"
 
 
@@ -731,6 +742,20 @@ def place_images(ids, images, starts, work, check):
     return out, {"img": table, "embd": str(combined)}
 
 
+STRATA_SAMPLER = os.environ.get("INK2_STRATA_SAMPLER") == "1"
+SAMPLING_DEFAULTS = SAMPLING_BASE.copy()
+if STRATA_SAMPLER:
+    try:
+        configured = json.loads(os.environ.get("INK2_SAMPLING_DEFAULTS", "{}"))
+        if not isinstance(configured, dict):
+            raise ValueError("sampling defaults must be a JSON object")
+        unknown = configured.keys() - SAMPLING_BASE.keys() - SAMPLING_ALIASES.keys()
+        if unknown:
+            raise ValueError(f"unknown sampling default {min(unknown)}")
+        SAMPLING_DEFAULTS.update(sampling_values(configured))
+    except ValueError as ex:
+        ap.error(str(ex))
+
 SAMPLING = int(os.environ.get("INK2_SAMPLING", "0"))   # p76: 1 = the request's temperature / min_p / seed (0: greedy)
 MIN_P = float(os.environ.get("INK2_MIN_P", "0.05"))     # p76: a sampled request's min-p when it names none
 
@@ -836,60 +861,8 @@ def read_fit(cached, total, read_s):
         STATE["read_scale"] = 0.5 * STATE["read_scale"] + 0.5 * min(max(1000 * read_s / model, 0.25), 8.0)
 
 
-TOOL_HEAD = re.compile(rb'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*"args"\s*:\s*(?=\{)')
-
-
-def invalid_json_constant(value):
-    raise ValueError(f"{value} is not a JSON constant")
-
-
 class ToolOutputLimit(ValueError):
     pass
-
-
-class ToolArguments:
-    """Stream the object in a canonical tool envelope, holding its last brace until validation."""
-
-    def __init__(self, name):
-        self.name = name
-        self.decoder = codecs.getincrementaldecoder("utf-8")()
-        self.depth = 0
-        self.quoted = self.escaped = False
-        self.closed = self.started = False
-        self.pending = []
-        self.size = 0
-
-    def feed(self, data, out):
-        if self.closed:
-            return
-        text = self.decoder.decode(data)
-        end = len(text)
-        for i, char in enumerate(text):
-            if self.escaped:
-                self.escaped = False
-            elif self.quoted:
-                if char == "\\":
-                    self.escaped = True
-                elif char == '"':
-                    self.quoted = False
-            elif char == '"':
-                self.quoted = True
-            elif char == "{":
-                self.depth += 1
-            elif char == "}":
-                self.depth -= 1
-                if self.depth == 0:
-                    self.closed, end = True, i
-                    break
-        fragment = text[:end]
-        if fragment:
-            self.pending.append(fragment)
-            self.size += len(fragment)
-        if self.size >= 256:
-            out.append(("tool_args", {"name": self.name, "arguments": "".join(self.pending)}))
-            self.pending.clear()
-            self.size = 0
-            self.started = True
 
 
 class Parts:
@@ -904,6 +877,7 @@ class Parts:
         self.tool = bytearray()
         self.stream_names = stream_names
         self.arguments = None
+        self.tool_decoder = None
 
     def require_closed_tool(self, token_limit=False):
         if self.arguments and self.arguments.started:
@@ -912,7 +886,7 @@ class Parts:
             raise ValueError("streamed tool call ended before its envelope was validated")
 
     def _switch(self, out, mode):
-        if self.mode == "tool" and self.tool and LENIENT and not (self.arguments and self.arguments.started):
+        if self.mode == "tool" and self.tool and LENIENT:
             self._tool_done(out, keep_text=False)   # a call left open by the next block: a call when its JSON is whole
         self.require_closed_tool()
         self.arguments = None
@@ -921,11 +895,17 @@ class Parts:
             out.append((self.mode, tail))
         self.mode = mode
 
-    def finish(self):
-        """The reply ended (EOS, a stop, the length): a call whose JSON is whole but has no <|end_message|> is a call"""
+    def finish(self, token_limit=False):
+        """Recognize a complete tool envelope at an implicit reply boundary."""
         out = []
-        if self.mode == "tool" and self.tool and LENIENT and not (self.arguments and self.arguments.started):
-            self._tool_done(out, keep_text=False)
+        if self.mode == "tool" and self.tool and LENIENT:
+            try:
+                self._tool_done(out, keep_text=False)
+            except ValueError as error:
+                if token_limit:
+                    raise ToolOutputLimit("output token limit reached before the streamed tool call closed") from error
+                raise
+        self.require_closed_tool(token_limit=token_limit)
         return out
 
     def _tool_done(self, out, keep_text=True):
@@ -934,53 +914,37 @@ class Parts:
         self.tool.clear()
         self.arguments = None
         if args and args.started:
-            # A second root key could replace the name or arguments already published.
-            # Require one object followed directly by the outer closing brace.
-            raw = payload.decode("utf-8")
-            value = json.loads(raw, parse_constant=invalid_json_constant)
-            body = payload[TOOL_HEAD.match(payload).end():].decode("utf-8")
-            _, end = json.JSONDecoder().raw_decode(body)
-            if not args.closed or value["name"] != args.name or body[end:].strip() != "}":
-                raise ValueError("invalid streamed tool envelope")
-            out.append(("tool_end", "".join(args.pending) + "}"))
+            self.tool_decoder.decode(b"", final=True)
+            suffix, _ = args.finish()
+            out.append(("tool_end", suffix))
             return
         raw = payload.decode("utf-8", errors="replace")
         try:
             d = json.loads(raw)
-            a = d.get("args") if "args" in d or not LENIENT else d.get("arguments")   # also OpenAI's "arguments"
+            a = d.get("args") if "args" in d or not LENIENT else d.get("arguments")
             if isinstance(a, str) and LENIENT:
                 a = json.loads(a) if a.strip() else {}
             out.append(("tool", {"name": d["name"], "arguments": json.dumps(a or {}, ensure_ascii=False)}))
         except (ValueError, KeyError, TypeError, AttributeError):
-            lc = loose_call(raw)   # p37
-            if lc:
-                out.append(("tool", {"name": lc[0], "arguments": json.dumps(lc[1], ensure_ascii=False)}))
+            call = loose_call(raw)
+            if call:
+                out.append(("tool", {"name": call[0], "arguments": json.dumps(call[1], ensure_ascii=False)}))
             elif keep_text:
-                out.append(("c", raw))   # not a call after all: keep its text
+                out.append(("c", raw))
 
     def _tool_token(self, data, out):
         self.tool.extend(data)
-        if not self.stream_names:
-            return
         if self.arguments is None:
-            if len(self.tool) > 4096:
-                return
-            head = TOOL_HEAD.match(self.tool)
-            if not head:
-                return
-            try:
-                name = json.loads(head[1])
-            except ValueError:
-                return
-            if name not in self.stream_names:
-                return
-            self.arguments = ToolArguments(name)
-            data = self.tool[head.end():]
+            return
         try:
-            self.arguments.feed(data, out)
+            text = self.tool_decoder.decode(data)
         except UnicodeDecodeError:
             self.require_closed_tool()
             self.arguments = None
+            return
+        fragment = self.arguments.feed(text)
+        if fragment:
+            out.append(("tool_args", {"name": self.arguments.name, "arguments": fragment}))
 
     def feed(self, ids):
         out = []
@@ -994,6 +958,9 @@ class Parts:
             elif i == T_TOOL:
                 self._switch(out, "tool")
                 self.tool = bytearray()
+                if self.stream_names:
+                    self.arguments = CanonicalToolStream(self.stream_names)
+                    self.tool_decoder = codecs.getincrementaldecoder("utf-8")()
             elif i == T_END:
                 if self.mode == "tool":
                     self._tool_done(out)
@@ -1390,6 +1357,10 @@ LOOP_BAN = int(os.environ.get("INK2_LOOP_BAN", "1"))   # the looping call cannot
 LOOP_USER = int(os.environ.get("INK2_LOOP_USER", "1"))   # a loop that goes on after the note gets a user message too
 LOOP_LAST = int(os.environ.get("INK2_LOOP_LAST", "0"))   # this many copies (or 3 rounds of a cycle): a step without tools (0: off;
 #   off since 1 Dec: on a loop of 10 copies it banned the edit the model was about to write, and the step ended in text)
+if not 0 <= LOOP_MINP <= 999:
+    raise ValueError("INK2_LOOP_MINP must be an integer from 0 to 999")
+if LOOP_LAST < 0:
+    raise ValueError("INK2_LOOP_LAST must be a nonnegative integer")
 LOOP_LAST_ROUNDS = 3
 TOOL_ERROR = int(os.environ.get("INK2_TOOL_ERROR", "0"))   # 1: tool errors as <|content_tool_error|> (off until measured on the model)
 LENIENT = int(os.environ.get("INK2_LENIENT", "1"))   # calls written in other forms are read as calls too
@@ -1683,6 +1654,20 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
         if no_think and t == T_THINK:
             return True
         return bool(no_tools) and (t == T_TOOL or (out and out[-1] == T_MODEL and t not in SPECIAL and t != EOS))
+    def loop_rewind(events):
+        if not ban_calls or not (abort_calls or (BAN["ok"] and tot["bans"] < BAN_MAX)):
+            return None
+        hit = next((v for k, v in events if k == "tool" and _canon_val(v) in ban_calls), None)
+        if not hit:
+            return None
+        if abort_calls:
+            tot["aborted"] = hit["name"]
+            return None
+        start = _call_start(out)
+        if start is not None and start + 1 < len(out):
+            return start + 1, {out[start + 1]}, "the call " + hit["name"]
+        return None
+
     req = dict(req)
     while True:
         t_req, t_first, final, keep, rewind = time.time(), None, None, None, None
@@ -1708,14 +1693,11 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                             break
                         out.append(t)
                         evs = parts.feed([t])
-                        if ban_calls and (abort_calls or (BAN["ok"] and tot["bans"] < BAN_MAX)):   # the looping call written in full
-                            hit = next((v for k, v in evs if k == "tool" and _canon_val(v) in ban_calls), None)
-                            if hit and abort_calls:
-                                tot["aborted"] = hit["name"]
+                        if ban_calls and evs:
+                            rewind = loop_rewind(evs)
+                            if tot.get("aborted"):
                                 return shown(False)
-                            k0 = _call_start(out) if hit else None
-                            if hit and k0 is not None and k0 + 1 < len(out):
-                                rewind = (k0 + 1, {out[k0 + 1]}, "the call " + hit["name"])
+                            if rewind is not None:
                                 break
                         said = said or any(k in ("tool", "tool_end") or (k == "c" and v.strip()) for k, v in evs)
                         if on_part:
@@ -1755,6 +1737,12 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
             tot["cached"] = tot["cached"] if tot["cached"] is not None else 0
             tot["read_s"] += (t_first or t_req) - t_req
             tot["write_s"] += time.time() - (t_first or t_req)
+        end_events = []
+        if rewind is None and keep is None:
+            end_events = parts.finish(token_limit=len(out) >= mx and out[-1] != EOS)
+            rewind = loop_rewind(end_events)
+            if tot.get("aborted"):
+                return shown(False)
         if rewind is not None:   # the engine writes on from pos with the banned tokens left out there
             pos, toks, why = rewind
             if pos < len(out):   # a call taken back: the parts and the guard as they were after its <|message_model|>
@@ -1768,12 +1756,10 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                   file=sys.stderr, flush=True)
             continue
         if keep is None:
-            evs = parts.finish()   # a whole call without its <|end_message|>
-            said = said or bool(evs)
+            said = said or bool(end_events)
             if on_part:
-                for kind, val in evs:
+                for kind, val in end_events:
                     on_part(kind, val)
-            parts.require_closed_tool(token_limit=len(out) >= mx and out[-1] != EOS)
             if EMPTY_STEP and tools and not said and out and out[-1] == EOS:   # p77: an agent's step that would stop without a word
                 if tot.get("empty_retry"):
                     return shown(True, EMPTY_STOP)
@@ -1790,6 +1776,8 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                     out += note
                     parts, guard, r_n = Parts(stream_names), Loop(), 0
                     continue
+            if final.get("loop_stop") is True:
+                return shown(True, LOOP_END)
             return shown(False)
         if bud:   # p75: the reasoning over its budget, closed at a sentence end; not a loop cut
             bud = False
@@ -1874,7 +1862,8 @@ def engine_lines(req, service):
                 raise ConnectionError("the engine closed while receiving the prompt")
             pending = pending[sent:]
             idle_deadline = time.monotonic() + ENGINE_SECONDS
-        WATCH.engine(req)   # /watch
+        if WATCH is not None:
+            WATCH.engine(req)
         buf = b""
         while True:
             service()
@@ -1892,8 +1881,8 @@ def engine_lines(req, service):
                 line, buf = buf.split(b"\n", 1)
                 if line.strip():
                     msg = json.loads(line)
-                    if "t" in msg:
-                        WATCH.toks(msg["t"])   # /watch
+                    if WATCH is not None and "t" in msg:
+                        WATCH.toks(msg["t"])
                     yield msg
 
 
@@ -2083,7 +2072,7 @@ class Watch:
             return {"error": str(ex)}
 
 
-WATCH = Watch()
+WATCH = Watch() if os.environ.get("INK2_WATCH", "0") == "1" else None
 
 
 class ChatStream:
@@ -2146,10 +2135,12 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, obj, ctype="application/json"):
+    def _send(self, code, obj, ctype="application/json", *, no_store=False):
         b = obj.encode() if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(b)))
         try:
             self.end_headers()
@@ -2161,31 +2152,26 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0) or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
-    def _gone(self, streaming):
-        # Streaming clients can half-close their request and still read the
-        # reply. SSE writes detect the reset when such a client has actually
-        # left. For JSON replies, treat EOF as cancellation to avoid waiting
-        # until the final write to detect an abandoned request.
+    def _gone(self):
+        # A TCP FIN can mean shutdown(SHUT_WR) while the client still reads.
+        # Hard disconnects are observable here. Writes detect later failures.
         poller = select.poll()
-        poller.register(self.connection, 0 if streaming else select.POLLIN)
-        for _, events in poller.poll(0):
-            if events & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
-                return True
-            if events & select.POLLIN:
-                try:
-                    return not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-                except BlockingIOError:
-                    return False
-                except OSError:
-                    return True
-        return False
+        poller.register(self.connection, 0)
+        return any(events & (select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                   for _, events in poller.poll(0))
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.rstrip("/") == "/v1/recipe":
+            if ACTIVE_RECIPE is None or not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                return self._send(404, {"error": "no active recipe"}, no_store=True)
+            settings = {**ACTIVE_RECIPE["settings"], "port": self.server.server_address[1]}
+            return self._send(200, {**ACTIVE_RECIPE, "settings": settings}, no_store=True)
         if path == "/health":
             return self._send(200, {"status": "ok"})
         if path == "/props":
-            return self._send(200, {"default_generation_settings": {"n_ctx": A.ctx, "params": {"temperature": 0.0}}, "total_slots": 1,
+            params = SAMPLING_DEFAULTS if STRATA_SAMPLER else {"temperature": 0.0}
+            return self._send(200, {"default_generation_settings": {"n_ctx": A.ctx, "params": params}, "total_slots": 1,
                                     "model_path": A.model, "model_alias": A.alias, "chat_template": TEMPLATE, "build_info": "ink2_v1",
                                     "modalities": {"vision": bool(A.mmproj and A.vis), "audio": False}})
         if path == "/slots":
@@ -2205,9 +2191,9 @@ class H(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models"):
             return self._send(200, {"object": "list", "data": [{"id": A.alias, "object": "model", "owned_by": "ink2_v1",
                                                                 "meta": {"n_ctx_train": 1048576, "n_ctx": A.ctx}}]})
-        if (path == "/watch" and self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-                and not any(self.headers.get(h) for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP"))):   # this machine only
-            return self._send(200, WATCH.view(self.path))
+        if (path == "/watch" and WATCH is not None and self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                and not any(h in self.headers for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP"))):   # this machine only
+            return self._send(200, WATCH.view(self.path), no_store=True)
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -2254,7 +2240,12 @@ class H(BaseHTTPRequestHandler):
             mtp, lookup = int(body.get("mtp", MTP)), int(body.get("lookup", LOOKUP))
         except (TypeError, ValueError, OverflowError):
             return self._send(400, {"error": {"message": "invalid generation settings"}})
-        settings = (mx, mtp, lookup)
+        try:
+            sampling = ({"sampling": sampling_fields({**SAMPLING_DEFAULTS, **sampling_values(body)})} if STRATA_SAMPLER
+                        else sampling_of(body))
+        except ValueError as ex:
+            return self._send(400, {"error": {"message": str(ex), "type": "invalid_request_error"}})
+        settings = (mx, mtp, lookup, sampling)
         if not images:
             return self._complete_chat(body, ids, starts, {}, stream_names, t0, t_tok, settings, msgs, jmode, collapsed=collapsed)
         if not A.vis:
@@ -2267,7 +2258,7 @@ class H(BaseHTTPRequestHandler):
         stream = ChatStream(self, "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)) if body.get("stream") else None
 
         def check_vision():
-            if self._gone(stream is not None):
+            if self._gone():
                 raise ClientDisconnected
             if stream:
                 stream.keepalive()
@@ -2305,8 +2296,9 @@ class H(BaseHTTPRequestHandler):
         finally:
             VISION_SLOTS.release()
 
-    def _complete_chat(self, body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode, stream=None, collapsed=(0, 0)):
-        mx, mtp, lookup = settings
+    def _complete_chat(self, body, ids, starts, img_req, stream_names, t0, t_tok, settings, msgs, jmode,
+                       stream=None, collapsed=(0, 0)):
+        mx, mtp, lookup, sampling = settings
         n_col, n_rsn = collapsed
         tools = body.get("tools") if body.get("tool_choice") != "none" else None
         lp, n_ids = loop_of(body.get("messages") or []) if tools else None, len(ids)
@@ -2343,14 +2335,21 @@ class H(BaseHTTPRequestHandler):
                 return
             return self._send(400, error)
         mx = max(1, min(mx or A.ctx, A.ctx - len(ids) - 1))
-        req = {"stop": [EOS], "mtp": mtp, "lookup": lookup, **img_req, **sampling_of(body),
+        req = {"stop": [EOS], "mtp": mtp, "lookup": lookup, **img_req, **sampling,
                "ckpt": [x for x in starts if x < n_ids - 8][-4096:]}
-        if loop and LOOP_RESAMPLE:   # the loop's step sampled at T 1.0 with min-p LOOP_MINP, a fixed seed
-            req.update(temp_milli=1000, minp_milli=LOOP_MINP, seed=LOOP_SEED)
+        if loop and LOOP_RESAMPLE:
+            if STRATA_SAMPLER:
+                # Preserve the shared sampler's supported top-k limit and remove request-specific penalties.
+                req["sampling"] = sampling_fields({
+                    **SAMPLING_BASE, "temperature": 1.0, "min_p": LOOP_MINP / 1000, "seed": LOOP_SEED,
+                })
+            else:
+                req.update(temp_milli=1000, minp_milli=LOOP_MINP, seed=LOOP_SEED)
             extra.append("sampled" + (" without the note first" if LOOP_RESAMPLE == 2 else ""))
         if loop:   # a call taken back or dropped must not have streamed its arguments
             stream_names.difference_update(name for name, _ in loop[1])
-        if no_tools:
+        tools_disabled = bool(lp and lp["last"])
+        if tools_disabled:
             stream_names.clear()
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)
         new_stream = stream is None and body.get("stream")
@@ -2360,7 +2359,7 @@ class H(BaseHTTPRequestHandler):
             cid = stream.chunk["id"]
 
         def service():
-            if self._gone(stream is not None):
+            if self._gone():
                 raise ClientDisconnected
             if stream:
                 stream.keepalive()
@@ -2385,7 +2384,7 @@ class H(BaseHTTPRequestHandler):
             engine_deadline = time.monotonic() + ENGINE_SECONDS
 
             def engine_service():
-                if stream and time.monotonic() >= engine_deadline:
+                if time.monotonic() >= engine_deadline:
                     raise TimeoutError("inference exceeded the execution deadline")
                 service()
 
@@ -2393,7 +2392,8 @@ class H(BaseHTTPRequestHandler):
             STATE.update(busy=True, n_prompt=len(ids), n_decoded=0, part="", n_total=len(ids), n_cache=predict_cache(ids))
             STATE.update(t_start=time.time(), t_note=time.time())
             STATE["requests"] += 1
-            WATCH.begin(body, msgs, len(ids))   # /watch
+            if WATCH is not None:
+                WATCH.begin(body, msgs, len(ids))
             said = False
             dropped = [0]
             jm = {"buf": [], "state": "ok", "hold": True} if jmode else None   # p78: a JSON answer is checked before it is sent
@@ -2420,9 +2420,14 @@ class H(BaseHTTPRequestHandler):
                 dropped[0] += 1
                 print(f"ink2_server: a loop across turns: the same {val['name']} call after the note, dropped", file=sys.stderr, flush=True)
                 return True
+            suppressed_json_tool = False
+
             def on_part(kind, val):
-                nonlocal said
-                if kind == "tool" and (jm or looping(val)):
+                nonlocal said, suppressed_json_tool
+                if kind == "tool" and jm:
+                    suppressed_json_tool = True
+                    return
+                if kind == "tool" and (tools_disabled or looping(val)):
                     return
                 if jm and jm["hold"] and kind == "c":   # p78
                     jm["buf"].append(val)
@@ -2474,14 +2479,17 @@ class H(BaseHTTPRequestHandler):
                 think, content, pp = [note] if loop and note else [], [], Parts()
                 pp.mode = "r" if loop and note else "c"
                 for kind, val in pp.feed(out) + pp.finish():
-                    if kind == "tool" and (jm or looping(val)):
+                    if kind == "tool" and jm:
+                        suppressed_json_tool = True
+                        continue
+                    if kind == "tool" and (tools_disabled or looping(val)):
                         continue
                     if kind == "tool":
                         calls.append({"index": len(calls), "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                                       "function": {"name": val["name"], "arguments": val["arguments"]}})
                     else:
                         (think if kind == "r" else content).append(val)
-            if LENIENT and tools and not jm and not (stream.calls if stream else calls):   # calls written as XML in the answer
+            if LENIENT and tools and not tools_disabled and not jm and not (stream.calls if stream else calls):   # calls written as XML in the answer
                 for name, args in xml_calls("".join(ctext if stream else content), tools):
                     val = {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
                     print(f"ink2_server: a {name} call written as XML in the answer: read as a call", file=sys.stderr, flush=True)
@@ -2504,8 +2512,11 @@ class H(BaseHTTPRequestHandler):
                         val, errs = None, [str(ex)]
                     if not errs or attempt or img_req or remaining <= 0 or len(ids) + n + 256 >= A.ctx:
                         break
+                    retry_note = ("Tools are unavailable for this response. Answer with only the JSON required by the response format."
+                                  if suppressed_json_tool and not text.strip()
+                                  else JSON_RETRY.format(errors="; ".join(errs[:8])))
                     msgs2 = msgs + [{"role": "assistant", "content": text},
-                                    {"role": "system", "content": JSON_RETRY.format(errors="; ".join(errs[:8]))}]
+                                    {"role": "system", "content": retry_note}]
                     ids2, _ = TOKENS.ids(render(msgs2, effort_of(body), None, []))
                     if len(ids2) >= A.ctx - 64:
                         break
@@ -2587,7 +2598,8 @@ class H(BaseHTTPRequestHandler):
                 TOTALS["loop_drops"] += dropped[0]
             usage = {"prompt_tokens": len(ids), "completion_tokens": n, "total_tokens": len(ids) + n,
                      "prompt_tokens_details": {"cached_tokens": tot["cached"]}}
-            WATCH.end(finish, timings)   # /watch
+            if WATCH is not None:
+                WATCH.end(finish, timings)
             if stream:
                 stream.event({}, finish, usage=usage, timings=timings)
                 stream.write(b"data: [DONE]\n\n")
@@ -2615,11 +2627,13 @@ class H(BaseHTTPRequestHandler):
                 except ClientDisconnected:
                     pass
                 return
-            return self._send(500, {"error": {"message": str(ex)}})
+            status = 504 if isinstance(ex, TimeoutError) else 500
+            return self._send(status, {"error": {"message": str(ex)}})
         finally:
             if acquired:
                 STATE.update(busy=False)
-                WATCH.close()   # /watch
+                if WATCH is not None:
+                    WATCH.close()
                 LOCK.release()
 
 

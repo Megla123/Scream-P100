@@ -4,10 +4,11 @@
 // allocating thread ran on (29 Nov: every buffer of both cards on node 1); Inkling 2's p41 measured the same thing on the same
 // machine, 3-4 % on reading. 0 (the default): as before; 1: each card's buffers on its own node; 2: on the next card's (the one
 // that writes its receive slots). The allocation runs on the node's CPUs with MPOL_PREFERRED (a full node falls back to the other),
-// both put back after it; a machine with one node gets the pages it got before. On our server 1 gave nothing measurable for
+// subject to the caller's affinity and memory policy. Both are preserved after allocation. On our server 1 gave nothing measurable for
 // UD-Q4_K_XL (29-30 Nov: a read that rose with it rose as much without it, from the page cache), so it stays off
 #pragma once
 
+#include <linux/mempolicy.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -88,12 +89,21 @@ struct RingNumaScope {
         const int n = ring_numa_node();
         if (n < 0 || n >= 64) return;
         cpu_set_t want;
-        if (node_cpus(n, want) && sched_getaffinity(0, sizeof old, &old) == 0) aff = sched_setaffinity(0, sizeof want, &want) == 0;
-        const unsigned long mask = 1ul << n;
-        pol = syscall(SYS_set_mempolicy, 1 /* MPOL_PREFERRED */, &mask, 8 * sizeof mask) == 0;
+        if (node_cpus(n, want) && sched_getaffinity(0, sizeof old, &old) == 0) {
+            CPU_AND(&want, &want, &old);
+            if (CPU_COUNT(&want) != 0)
+                aff = sched_setaffinity(0, sizeof want, &want) == 0;
+        }
+        // An explicit caller policy takes precedence. Only change the default policy,
+        // which can be restored without guessing the caller's original node mask.
+        int policy = -1;
+        if (syscall(SYS_get_mempolicy, &policy, nullptr, 0ul, nullptr, 0ul) == 0 && policy == MPOL_DEFAULT) {
+            const unsigned long mask = 1ul << n;
+            pol = syscall(SYS_set_mempolicy, MPOL_PREFERRED, &mask, 8 * sizeof mask) == 0;
+        }
     }
     ~RingNumaScope() {
-        if (pol) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0);
+        if (pol) syscall(SYS_set_mempolicy, MPOL_DEFAULT, nullptr, 0);
         if (aff) sched_setaffinity(0, sizeof old, &old);
     }
     RingNumaScope(const RingNumaScope&) = delete;

@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fnx {
@@ -81,6 +82,7 @@ struct SsdLayer {
 constexpr int SSD_DEVS = 16;
 inline std::vector<SsdLayer> g_ssd_layers[SSD_DEVS];   // by device, [NL]: each card's loader fills its own
 inline std::vector<int> g_ssd_fd;                      // by shard, opened before the load: plain reads, the page cache's
+inline std::mutex g_ssd_source_mutex;
 inline std::atomic<unsigned long long> g_ssd_reads{0}, g_ssd_bytes{0}, g_ssd_ns{0};   // experts' parts read, bytes, time
 
 inline const char* ssd_tag(int g, bool dn) { return reinterpret_cast<const char*>(((uintptr_t) g << 2) | (dn ? 3u : 1u)); }
@@ -89,13 +91,28 @@ inline int ssd_expert(const void* p) { return (int) (reinterpret_cast<uintptr_t>
 
 // the shards opened for the reads (Model's constructor, before the cards load). Random access: no read-ahead past what is asked
 inline void ssd_open(const Gguf& g) {
-    if (!g_ssd_fd.empty()) return;
-    for (int s = 0; s < g.shards(); ++s) {
-        const int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("FNX_SSD_EXPERTS: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
-        posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
-        g_ssd_fd.push_back(fd);
+    std::lock_guard<std::mutex> lock(g_ssd_source_mutex);
+    if (!g_ssd_fd.empty()) throw std::runtime_error("FNX_SSD_EXPERTS already has a loaded model");
+    std::vector<int> files;
+    files.reserve(g.shards());
+    try {
+        for (int s = 0; s < g.shards(); ++s) {
+            const int fd = ::open(g.shard_path(s).c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) throw std::runtime_error("FNX_SSD_EXPERTS: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
+            posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+            files.push_back(fd);
+        }
+    } catch (...) {
+        for (int fd : files) ::close(fd);
+        throw;
     }
+    g_ssd_fd = std::move(files);
+}
+inline void ssd_close() {
+    std::lock_guard<std::mutex> lock(g_ssd_source_mutex);
+    for (int fd : g_ssd_fd) ::close(fd);
+    g_ssd_fd.clear();
+    for (auto& layers : g_ssd_layers) layers.clear();
 }
 inline int ssd_fd(const Tensor& t) {
     if (t.shard < 0 || t.shard >= (int) g_ssd_fd.size())

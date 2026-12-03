@@ -2,6 +2,7 @@
 // An expert's tokens come from its BigJob instead of a contiguous range, and its matrix from moe_expert (a VRAM slot or the mapped host copy).
 #include "kernels.hpp"
 #include "p100_over.hpp"
+#include "../core/cuda_resources.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -575,12 +576,26 @@ void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
 
 }  // namespace
 
+const P100MoeTables* make_p100_moe_tables(scream::CudaResources& owner, void* stream) {
+    TabStorage* storage = nullptr;
+    if (const auto error = cudaMalloc(&storage, sizeof(*storage)); error != cudaSuccess)
+        throw std::runtime_error(std::string("p100 moe tables: ") + cudaGetErrorString(error));
+    owner.device_buffer(storage);
+
+    const auto* tables = new Tabs(initialize_tables(storage, (cudaStream_t) stream));
+    owner.own([tables] { delete tables; });
+    if (const auto error = cudaGetLastError(); error != cudaSuccess)
+        throw std::runtime_error(std::string("p100 moe tables: ") + cudaGetErrorString(error));
+    return tables;
+}
+
 // mode 0: k_gemm4_job; 1, 2, 3, 4: FNX_PF_JOBV's kernel (the same bits)
-void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, int mode, void* st) {
+void p100_moe_mode(const P100MoeTables* tables, const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
+                   int njobs_cap, const uint16_t* x, float* out, int mode, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (A.n_in % 64) throw std::runtime_error("p100 moe: columns not in units of 64");
     JobArgs a{};
-    a.t = tabs(s);
+    a.t = *tables;
     a.wa = (const char*) A.p;
     a.sa = sa;
     a.row_bytes = A.row_bytes;
@@ -617,7 +632,8 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
     if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe: ") + cudaGetErrorString(e));
 }
 
-void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, void* st) {
+void p100_moe(const P100MoeTables* tables, const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
+              int njobs_cap, const uint16_t* x, float* out, void* st) {
     static const int mode = [] {
         const char* e = std::getenv("FNX_PF_JOBV");
         const int m = e ? std::atoi(e) : 0;
@@ -625,7 +641,7 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int 
         if (m) std::fprintf(stderr, "fnx: FNX_PF_JOBV %d: the prompt path's expert kernel with fitted lanes\n", m);
         return m;
     }();
-    p100_moe_mode(A, sa, jobs, njobs, njobs_cap, x, out, mode, st);
+    p100_moe_mode(tables, A, sa, jobs, njobs, njobs_cap, x, out, mode, st);
 }
 
 }  // namespace fnx

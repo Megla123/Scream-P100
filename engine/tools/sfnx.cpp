@@ -1,8 +1,10 @@
 // sFNX engine process for its front end (front/, Strata's line protocol): the engine half on stdin/stdout (token ids
 // only; the server tokenizes, applies the chat template, matches stop strings and parses tools).
 //
-//   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
+//   sfnx --serve --native MODEL.gguf [--spec K] [--mtp RT_DIR] [--draft-vocab VOCAB.bin] [--lookup K] [--max-context N]
+//   --spec 0 skips the MTP layer; --lookup 0 disables prompt lookup.
 //        [--conversation-cache-mib M] [--batch SLOTS]
+//        [--sampling FIELDS] supplies defaults for GEN and BGEN.
 //
 // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
 // <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified a window at a time),
@@ -42,10 +44,18 @@
 #include <thread>
 #include <vector>
 
+#include "../core/command_scheduler.hpp"
+#include "../core/native_generation.hpp"
+#include "../core/native_line_reader.hpp"
+#include "../core/worker_lifecycle.hpp"
+#include "../core/request_lifecycle.hpp"
+#include "image_embeddings.hpp"
+#include "integer_list.hpp"
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
+#include "inference_sampling_fields.hpp"
 #include "sfnx_input.hpp"
 
 namespace fnx { void model_loaded(Model& m); void put_report(); void vram_step(const char* what); }   // model.cpp
@@ -67,7 +77,9 @@ void say(const std::string& line) {
 
 struct Args {
     std::string gguf, mtp_dir, draft_vocab;
+    std::optional<std::string> test_prompt;
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
+    fnx::Sampling sampling;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
 };
@@ -86,10 +98,28 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--mtp") a.mtp_dir = val();
         else if (k == "--draft-vocab") a.draft_vocab = val();
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
-        else if (k == "--spec") a.K = std::stoi(val());
-        else if (k == "--lookup") a.lookup = std::stoi(val());
+        else if (k == "--spec" || k == "--lookup") {
+            const std::string v = val();
+            size_t parsed = 0;
+            const int n = std::stoi(v, &parsed);
+            if (parsed != v.size() || n < 0 || n >= fnx::MAXT)
+                throw std::runtime_error(k + " must be 0.." + std::to_string(fnx::MAXT - 1));
+            (k == "--spec" ? a.K : a.lookup) = n;
+        }
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
         else if (k == "--batch") a.batch = std::stoi(val());
+        else if (k == "--sampling") {
+            const auto s = scream::read_sampling_fields(val(), 64, fnx::Engine::PEN_CAP);
+            a.sampling.temperature = s.temperature.value_or(a.sampling.temperature);
+            a.sampling.top_p = s.top_p.value_or(a.sampling.top_p);
+            a.sampling.top_k = s.top_k.value_or(a.sampling.top_k);
+            a.sampling.min_p = s.min_p.value_or(a.sampling.min_p);
+            a.sampling.pen_repeat = s.repetition_penalty.value_or(a.sampling.pen_repeat);
+            a.sampling.pen_freq = s.frequency_penalty.value_or(a.sampling.pen_freq);
+            a.sampling.pen_present = s.presence_penalty.value_or(a.sampling.pen_present);
+            a.sampling.pen_last_n = s.penalty_last_n.value_or(a.sampling.pen_last_n);
+            if (s.seed) a.sampling.seed = *s.seed;
+        }
         else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();
@@ -112,7 +142,8 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
-    if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+    if (a.gguf.empty()) throw std::runtime_error("--native is required");
+    if (a.K > 0 && a.mtp_dir.empty()) throw std::runtime_error("--mtp is required when --spec is above 0");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -122,6 +153,7 @@ Args parse_args(int argc, char** argv) {
 // (sfnx-vision records) before the ids
 struct GenReq {
     long seq = 0;   // its number among the request lines (Input)
+    bool batch = false;
     int slot = -1;
     int max_new = 0;
     fnx::Sampling s;
@@ -153,54 +185,25 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
 // order, each on its run of n image-pad tokens. Each picture's cells get ids of their own from its key (the server's
 // hash of the picture, else its rows') and grid, so the conversation cache matches a picture by what it is
 void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_t>& keys, int pad) {
-    struct Rec {
-        int n, nx, ny;
-        size_t off;
-    };
-    std::vector<Rec> recs;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) throw std::runtime_error("GENI: cannot open " + path);
-    for (;;) {
-        int32_t h[5];
-        const size_t got = std::fread(h, 4, 5, f);
-        if (got == 0) break;
-        if (got != 5 || h[0] != 0x31455653 || h[1] < 1 || h[2] < 1 || h[3] < 1 || (int64_t) h[2] * h[3] != h[1] || h[4] != fnx::N) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: bad embeddings file (expected sfnx-vision records of width " + std::to_string(fnx::N) + ")");
-        }
-        const size_t off = r.img_rows.size(), cnt = (size_t) h[1] * fnx::N;
-        r.img_rows.resize(off + cnt);
-        if (std::fread(r.img_rows.data() + off, 4, cnt, f) != cnt) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: short embeddings file");
-        }
-        recs.push_back({h[1], h[2], h[3], off});
-    }
-    std::fclose(f);
-    if (!keys.empty() && keys.size() != recs.size()) throw std::runtime_error("GENI: img_keys and the file's images differ in number");
-    size_t k = 0;
-    for (size_t i = 0; i < r.ids.size();) {
-        if (r.ids[i] != pad) {
-            ++i;
-            continue;
-        }
-        if (k >= recs.size()) throw std::runtime_error("GENI: the prompt has more images than the embeddings file");
-        const Rec& im = recs[k];
-        const int64_t grid[3] = {im.n, im.nx, im.ny};
-        uint64_t key = fnv1a(grid, sizeof grid);
-        key = keys.empty() ? fnv1a(r.img_rows.data() + im.off, (size_t) im.n * fnx::N * 4, key) : fnv1a(&keys[k], 8, key);
-        for (int j = 0; j < im.n; ++j) {
-            if (i + j >= r.ids.size() || r.ids[i + j] != pad)
-                throw std::runtime_error("GENI: image " + std::to_string(k + 1) + " has " + std::to_string(im.n) + " rows but fewer image-pad tokens");
-            r.ids[i + j] = fnx::Engine::IMAGE_TOK | (int) (mix64(key + (uint64_t) j) & (fnx::Engine::IMAGE_TOK - 1));
-        }
-        r.hints.images.push_back(fnx::Engine::Image{(int) i, im.n, im.nx, im.ny, nullptr});
-        i += im.n;
-        ++k;
-    }
-    if (k != recs.size()) throw std::runtime_error("GENI: the embeddings file has more images than the prompt");
-    if (r.ids.back() >= fnx::Engine::IMAGE_TOK) throw std::runtime_error("GENI: the prompt cannot end in an image");
-    for (size_t j = 0; j < recs.size(); ++j) r.hints.images[j].rows = r.img_rows.data() + recs[j].off;
+    std::vector<scream::ImageEmbeddingRecord> records;
+    const auto pads = static_cast<size_t>(std::count(r.ids.begin(), r.ids.end(), pad));
+    const auto status = scream::read_sve1_embeddings(path, fnx::N, pads, records, r.img_rows);
+    if (status != scream::EmbeddingRead::complete)
+        throw std::runtime_error("GENI: " + scream::embedding_error(status, fnx::N, path));
+    if (!keys.empty() && keys.size() != records.size()) throw std::runtime_error("GENI: img_keys and the file's images differ in number");
+    const auto error = scream::map_image_prompt(r.ids, pad, records, [](size_t) {},
+        [&](size_t pos, const scream::ImageEmbeddingRecord& image, size_t index) {
+            const int64_t grid[3] = {image.rows, image.grid_x, image.grid_y};
+            uint64_t key = fnv1a(grid, sizeof grid);
+            key = keys.empty() ? fnv1a(r.img_rows.data() + image.value_offset,
+                                      (size_t) image.rows * fnx::N * sizeof(float), key)
+                               : fnv1a(&keys[index], sizeof(uint64_t), key);
+            for (int row = 0; row < image.rows; ++row)
+                r.ids[pos + row] = fnx::Engine::IMAGE_TOK | (int) (mix64(key + (uint64_t) row) & (fnx::Engine::IMAGE_TOK - 1));
+            r.hints.images.push_back(fnx::Engine::Image{(int) pos, image.rows, image.grid_x, image.grid_y,
+                                                       r.img_rows.data() + image.value_offset});
+        });
+    if (!error.empty()) throw std::runtime_error("GENI: " + error);
 }
 
 // a request line's fields, each parsed whole (the field named in the error): an int, a float, a 64-bit hex key
@@ -260,23 +263,28 @@ std::shared_ptr<const fnx::Bias> parse_bias(const std::string& cmd, const std::s
     return last;
 }
 
-GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images) {
-    std::istringstream is(line);
-    std::string cmd, word;
+GenReq parse_gen(scream::NativeCommandView command, scream::GenerationCommand generation,
+                 int vocab, int pad, const Args& args) {
+    const std::string cmd(command.name);
+    scream::NativeArguments<scream::NativeDelimiter::ascii_whitespace> fields(command.arguments.value_or(""));
+    const bool images = generation.embeddings;
     GenReq r;
-    is >> cmd;
-    if (batch) {
-        if (!(is >> word)) throw std::runtime_error(cmd + ": no slot");
-        r.slot = field_int(cmd, "slot", word);
+    r.s = args.sampling;
+    r.batch = generation.kind == scream::GenerationKind::batch;
+    if (r.batch) {
+        const auto slot = fields.next();
+        if (slot.empty()) throw std::runtime_error(cmd + ": no slot");
+        r.slot = field_int(cmd, "slot", std::string(slot));
     }
-    if (!(is >> word)) throw std::runtime_error(cmd + ": no max_new");
-    r.max_new = field_int(cmd, "max_new", word);
+    const auto budget = fields.next();
+    if (budget.empty()) throw std::runtime_error(cmd + ": no max_new");
+    r.max_new = field_int(cmd, "max_new", std::string(budget));
     if (r.max_new < 1) throw std::runtime_error(cmd + ": max_new must be a number >= 1");
-    std::string ids, emb_path;
+    std::string_view ids, emb_path;
     std::vector<uint64_t> img_keys;
-    while (is >> word) {
-        const size_t eq = word.find('=');
-        if (eq == std::string::npos) {
+    for (auto word = fields.next(); !word.empty(); word = fields.next()) {
+        const auto option = scream::native_option(word);
+        if (!option) {
             if (images && emb_path.empty()) {
                 emb_path = word;
                 continue;
@@ -284,7 +292,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             ids = word;
             break;
         }
-        const std::string k = word.substr(0, eq), v = word.substr(eq + 1);
+        const std::string k(option->key), v(option->value);
         if (k == "img_keys") {
             for (const std::string& h : split_commas(v)) img_keys.push_back(field_hex64(cmd, k, h));
             continue;
@@ -323,23 +331,23 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
     }
-    if (is >> word) throw std::runtime_error(cmd + ": text after the token ids");
+    if (!fields.next().empty()) throw std::runtime_error(cmd + ": text after the token ids");
     if (ids.empty()) throw std::runtime_error(cmd + ": no token ids");
     try {
         fnx::check_sampling(r.s);
     } catch (const std::runtime_error& ex) {
         throw std::runtime_error(cmd + ": " + ex.what());
     }
-    for (const std::string& t : split_commas(ids)) {
-        long long v = 0;
-        if (!fnx::parse_whole(t.c_str(), v)) throw std::runtime_error(cmd + ": token id '" + t + "' is not a whole number");
-        if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
-        r.ids.push_back((int) v);
-    }
-    if (images) attach_images(r, emb_path, img_keys, pad);
+    const auto tokens = scream::read_integer_list<scream::IntegerListFormat::csv>(ids, r.ids, 0, (long long) vocab - 1);
+    if (tokens.error == scream::IntegerListError::range)
+        throw std::runtime_error(cmd + ": token id " + std::string(tokens.field) + " outside the vocabulary");
+    if (tokens.error != scream::IntegerListError::none)
+        throw std::runtime_error(cmd + ": token id '" + std::string(tokens.field) + "' is not a whole number");
+    if (images) attach_images(r, std::string(emb_path), img_keys, pad);
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
     // request's ids replaced by the file's, so a request through the front end reads exactly the tokens fnx_run reads
-    if (const char* tp = std::getenv("SFNX_TEST_PROMPT"); tp && !images) {
+    if (args.test_prompt && !images) {
+        const char* tp = args.test_prompt->c_str();
         std::FILE* f = std::fopen(tp, "rb");
         if (!f) throw std::runtime_error(std::string("SFNX_TEST_PROMPT: cannot open ") + tp);
         uint32_t nl = 0, nd = 0;
@@ -383,9 +391,9 @@ std::vector<int> tail(const std::vector<int>& v, int n) {
 struct Slot {
     int lane = -1;
     std::unique_ptr<fnx::Session> sess;
-    bool decoding = false;
     long seq = 0;   // the request it reads or decodes for (Input's number: BSTOP and BYIELD for it)
-    int max_new = 0, produced = 0, x = -1;
+    scream::RequestState request;
+    int x = -1;
     int rounds = 0;   // batched windows it was in (after its first token's)
     fnx::Sampling s;
     std::mt19937_64 rng;
@@ -397,11 +405,10 @@ struct Slot {
     // a page): its request state stays, and so does its lane (never dealt to another slot meanwhile); it resumes from
     // `held` (its conversation, x not among it; kept here, not in the conversation cache, so nothing evicts it) once
     // there is room for it again
-    bool paused = false;
     std::shared_ptr<fnx::Engine::SeqState> held;
     int sat_out = 0;   // windows in a row it was left out of for want of a free page
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
-    bool free() const { return !decoding && !paused; }
+    bool free() const { return !request.active(); }
 };
 
 constexpr int pages_for(int n_pos) { return n_pos / fnx::KVP_POS + 1; }
@@ -439,7 +446,7 @@ struct Server {
             int k = -1;
             for (int i = 0; i < (int) slots.size(); ++i) {
                 const Slot& s = slots[(size_t) i];
-                if (i == keep || i == reading || s.decoding || s.paused || s.lane < 0 || e.lane_pages(s.lane) == 0) continue;
+                if (i == keep || i == reading || s.request.active() || s.lane < 0 || e.lane_pages(s.lane) == 0) continue;
                 if (k < 0 || s.used < slots[(size_t) k].used) k = i;
             }
             if (k < 0) return false;
@@ -481,9 +488,13 @@ struct Server {
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
-        if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
-            dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
-        e.warm_graphs();
+        auto batch_mode = a.batch > 1 ? fnx::batch_drafts() : fnx::BatchDrafts::off;
+        if (a.K == 0 && batch_mode != fnx::BatchDrafts::off)
+            batch_mode = a.lookup > 0 ? fnx::BatchDrafts::lookup : fnx::BatchDrafts::off;
+        if (batch_mode != fnx::BatchDrafts::off)
+            dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, batch_mode);
+        const int solo_rows = a.K > 0 ? fnx::MAXT : a.lookup + 1;
+        e.warm_graphs(solo_rows, batch_mode != fnx::BatchDrafts::off);
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -499,7 +510,7 @@ struct Server {
 
     bool any_decoding() const {
         for (const Slot& s : slots)
-            if (s.decoding || s.paused) return true;
+            if (s.request.decoding() || s.request.paused()) return true;
         return false;
     }
 
@@ -514,9 +525,8 @@ struct Server {
         const auto t_p = std::chrono::steady_clock::now();
         sl.held = sl.sess->unload();
         e.use_lane(was);
-        sl.decoding = false;
+        sl.request.pause();
         sl.sat_out = 0;
-        sl.paused = true;
         std::fprintf(stderr, "sfnx: K/V pool full: slot %d paused, its %zu tokens held in host memory in %.0f ms (%d pages free)\n", k,
                      sl.held->tokens.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p).count(),
                      e.free_pages());
@@ -529,13 +539,13 @@ struct Server {
         for (;;) {
             int k = -1;
             for (int i = 0; i < (int) slots.size(); ++i)
-                if (slots[(size_t) i].paused && (k < 0 || slots[(size_t) i].t0 < slots[(size_t) k].t0)) k = i;
+                if (slots[(size_t) i].request.paused() && (k < 0 || slots[(size_t) i].t0 < slots[(size_t) k].t0)) k = i;
             if (k < 0) return;
             Slot& sl = slots[(size_t) k];
             // with room for every decoding lane, it included, to grow RESUME_ROOM pages, so it is not paused again at once
             // (alone, its own pages are enough: a conversation always fits the pool)
             int others = 0;
-            for (const Slot& o : slots) others += o.decoding;
+            for (const Slot& o : slots) others += o.request.decoding();
             const int need = pages_for((int) sl.held->tokens.size() + fnx::MAXT) + (others ? RESUME_ROOM * (others + 1) : 0) -
                              e.lane_pages(sl.lane);
             if (!make_room(need, k)) return;
@@ -543,8 +553,7 @@ struct Server {
             const auto t_r = std::chrono::steady_clock::now();
             sl.sess->reload(*sl.held);
             e.use_lane(was);
-            sl.paused = false;
-            sl.decoding = true;
+            sl.request.start_decode();
             const size_t n = sl.held->tokens.size();
             sl.held.reset();
             std::fprintf(stderr, "sfnx: slot %d resumed: its %zu tokens reloaded in %.0f ms\n", k, n,
@@ -596,16 +605,16 @@ struct Server {
         Slot& sl = slots[(size_t) i];
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
         char buf[128];
-        std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms, dec ? sl.bl.accepted : 0L,
+        std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.request.output.emitted, fnx::finish_name(f), ms, dec ? sl.bl.accepted : 0L,
                       dec ? sl.bl.offered : 0L, sl.rounds);
         say(buf);
-        sl.decoding = false;
+        sl.request.release();
         sl.sat_out = 0;
         sl.used = ++clock;
         sl.idle_since = std::chrono::steady_clock::now();
         int busy = 0;
-        for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.produced, ms, fnx::finish_name(f), busy,
+        for (const Slot& o : slots) busy += o.request.decoding();
+        std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.request.output.emitted, ms, fnx::finish_name(f), busy,
                      dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
         save_routes();
     }
@@ -613,15 +622,14 @@ struct Server {
     // one window for every decoding slot: a row each
     void decode_step() {
         for (int i = 0; i < (int) slots.size(); ++i)
-            if (slots[(size_t) i].paused && slot_stopped(i)) {
-                slots[(size_t) i].paused = false;
+            if (slots[(size_t) i].request.paused() && slot_stopped(i)) {
                 slots[(size_t) i].held.reset();
                 finish_slot(i, fnx::Finish::cancel);
             }
         resume_paused();
         std::vector<int> rows;
         for (int i = 0; i < (int) slots.size(); ++i) {
-            if (!slots[(size_t) i].decoding) continue;
+            if (!slots[(size_t) i].request.decoding()) continue;
             if (slot_stopped(i)) {
                 finish_slot(i, fnx::Finish::cancel);
                 continue;
@@ -676,7 +684,7 @@ struct Server {
             pause_one(rows);
             std::vector<int> still;
             for (int i : rows)
-                if (slots[(size_t) i].decoding) still.push_back(i);
+                if (slots[(size_t) i].request.decoding()) still.push_back(i);
             rows = still;
         }
         for (int i : rows)
@@ -685,13 +693,13 @@ struct Server {
                 slots[(size_t) i].sat_out = 0;
             }
         if (dec) {
-            std::vector<fnx::BatchLane*> ls;
-            std::vector<int> limit;
+            std::vector<fnx::BatchDecoder::LaneWindow> windows;
+            windows.reserve(rows.size());
             for (int i : rows) {
-                ls.push_back(&slots[(size_t) i].bl);
-                limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
+                Slot& sl = slots[(size_t) i];
+                windows.push_back({sl.bl, sl.request.output});
+                ++sl.rounds;
             }
-            for (int i : rows) ++slots[(size_t) i].rounds;
             // FNX_BATCH_STATS=1: where a window cycle goes on the host, per 100 windows: the batch decoder's window (verify, draft layer and chain, the rest of it) and what runs
             // between two windows (this loop: upkeep, request polling, page rooms, finishing slots)
             static const bool wstats = fnx::env_flag("FNX_BATCH_STATS");
@@ -703,9 +711,8 @@ struct Server {
                 const double gap = std::chrono::duration<double, std::milli>(tw0 - t_prev_end).count();
                 if (gap < 400.0) acc_out += gap;
             }
-            const auto got = dec->window(ls, limit, [&](int r, int tok) {
+            const auto got = dec->window(windows, [&](int r, int tok) {
                 say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
-                ++slots[(size_t) rows[(size_t) r]].produced;
             });
             if (wstats) {
                 t_prev_end = std::chrono::steady_clock::now();
@@ -721,8 +728,9 @@ struct Server {
             }
             for (size_t r = 0; r < rows.size(); ++r) {
                 const int i = rows[r];
-                if (got[r].eos) finish_slot(i, fnx::Finish::stop);
-                else if (slots[(size_t) i].produced >= slots[(size_t) i].max_new) finish_slot(i, slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+                auto finish = got[r].finish;
+                if (finish == fnx::Finish::length && slot_stopped(i)) finish = fnx::Finish::cancel;
+                if (finish != fnx::Finish::running) finish_slot(i, finish);
             }
             return;
         }
@@ -754,12 +762,12 @@ struct Server {
             // greedy with a logit_bias: the best biased logit (step()'s argmax is without the list)
             const int tok = sl.s.temperature > 0.f ? fnx::sample_token(cand[r], sl.s, sl.rng) : fnx::has_bias(sl.s) ? cand[r][0].second : o[r];
             say("BT " + std::to_string(i) + " " + std::to_string(tok));
-            ++sl.produced;
+            sl.request.output.record();
             sl.x = tok;
             sl.recent.push_back(tok);
             if ((int) sl.recent.size() > 2 * fnx::Engine::PEN_CAP) sl.recent = tail(sl.recent, fnx::Engine::PEN_CAP);
             if (is_eos(tok)) finish_slot(i, fnx::Finish::stop);
-            else if (sl.produced >= sl.max_new) finish_slot(i, in.bstopped(i, sl.seq) ? fnx::Finish::cancel : fnx::Finish::length);
+            else if (sl.request.output.exhausted()) finish_slot(i, in.bstopped(i, sl.seq) ? fnx::Finish::cancel : fnx::Finish::length);
         }
     }
 
@@ -935,7 +943,7 @@ struct Server {
         // them end
         for (;;) {
             int growing = 0;
-            for (const Slot& o : slots) growing += o.decoding;
+            for (const Slot& o : slots) growing += o.request.decoding();
             const int need = pages_for((int) r.ids.size() + std::min(r.max_new, ADMIT_REPLY) + fnx::MAXT) + 2 * growing -
                              e.lane_pages(sl.lane);
             if (make_room(need, i)) break;
@@ -954,12 +962,14 @@ struct Server {
             decode_step();
         }
         fnx::GenStats st;
+        sl.request.admit(r.max_new);
         try {
             reading = i;
             s.read(r.ids, st, progress(i, r.seq), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
+            sl.request.release();
             if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
             st.prompt_tokens = it.read;
             done_line(st, fnx::Finish::cancel);
@@ -967,10 +977,12 @@ struct Server {
             return;
         } catch (const fnx::Refused& ex) {
             reading = -1;
+            sl.request.release();
             read_refused(i, ex, "BGEN");
             return;
         }
         if (in.bstopped(i, r.seq)) {   // BSTOP after the last chunk (or a prompt with nothing to read): cancelled before its first token
+            sl.request.release();
             done_line(st, fnx::Finish::cancel);
             say("BADM " + std::to_string(i) + " 0");
             sl.idle_since = std::chrono::steady_clock::now();
@@ -992,16 +1004,16 @@ struct Server {
         say("T " + std::to_string(tok));
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-        const bool more = !is_eos(tok) && r.max_new > 1;
+        sl.request.output.record();
+        const bool more = !is_eos(tok) && !sl.request.output.exhausted();
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
+            sl.request.release();
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        sl.decoding = true;
-        sl.max_new = r.max_new;
-        sl.produced = 1;
+        sl.request.start_decode();
         sl.rounds = 0;
         sl.x = tok;
         sl.recent.push_back(tok);
@@ -1012,7 +1024,7 @@ struct Server {
         }
         sl.t0 = t1;
         int busy = 0;
-        for (const Slot& o : slots) busy += o.decoding;
+        for (const Slot& o : slots) busy += o.request.decoding();
         std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
                      st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
     }
@@ -1042,52 +1054,68 @@ struct Server {
         }
     }
 
+    scream::CommandDispatch handle_command(const std::string& line, long seq, std::optional<GenReq>& pending) {
+        using scream::CommandDispatch;
+        if (line.empty()) return CommandDispatch::accepted;
+        const auto command = scream::native_command(line);
+        const std::string cmd(command.name);
+        if (cmd == "QUIT") return CommandDispatch::stopped;
+        if (cmd == "VRAM") {
+            vram(line);
+            return CommandDispatch::accepted;
+        }
+        const auto generation = scream::generation_command(command.name);
+        if (generation.kind == scream::GenerationKind::unknown || generation.kind == scream::GenerationKind::named) {
+            say("ERR " + cmd + ": not supported by sfnx");
+            return CommandDispatch::accepted;
+        }
+        const bool batch = generation.kind == scream::GenerationKind::batch;
+        if (batch && a.batch < 2) {
+            say("ERR " + cmd + ": sfnx runs without --batch");
+            return CommandDispatch::accepted;
+        }
+        if (generation.embeddings && !a.vision) {
+            say("ERR this engine was started without --vision");
+            return CommandDispatch::accepted;
+        }
+        try {
+            auto r = parse_gen(command, generation, m.vocab, (int) m.ple_image, a);
+            if (!scream::plan_request(r.ids.size(), r.max_new, a.max_ctx, 8, scream::ContextBudget::reserve_output))
+                throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
+            r.seq = seq;
+            pending.emplace(std::move(r));
+        } catch (const std::exception& ex) {
+            say(std::string("ERR ") + ex.what());
+            return CommandDispatch::accepted;
+        }
+        return CommandDispatch::yield;
+    }
+
     void run() {
         std::string line;
         long seq = 0;
-        for (;;) {
-            // requests first; the decoding slots' window when none is waiting
+        std::optional<GenReq> pending;
+        scream::run_native_scheduler(scream::CommandIntake::single, [&] {
             upkeep();
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
-                if (in.closed()) return;
+            return scream::SchedulerStatus{any_decoding(), true};
+        }, [&](bool wait) {
+            if (in.next(line, seq, wait, std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP)))
+                return scream::CommandRead::message;
+            return in.closed() ? scream::CommandRead::closed : scream::CommandRead::empty;
+        }, [&] {
+            return handle_command(line, seq, pending);
+        }, [&] {
+            if (!pending) {
                 decode_step();
-                continue;
+            } else {
+                if (pending->batch) admit(*pending);
+                else solo(*pending);
+                // FNX_ADMIT_INTERLEAVE runs one decode window between consecutive batch admissions.
+                if (pending->batch && interleave_ && any_decoding()) decode_step();
+                pending.reset();
             }
-            if (line.empty()) continue;
-            const std::string cmd = line.substr(0, line.find(' '));
-            if (cmd == "QUIT") return;
-            if (cmd == "VRAM") {
-                vram(line);
-                continue;
-            }
-            if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
-                say("ERR " + cmd + ": not supported by sfnx");
-                continue;
-            }
-            const bool batch = cmd[0] == 'B', images = cmd.back() == 'I';
-            if (batch && a.batch < 2) {
-                say("ERR " + cmd + ": sfnx runs without --batch");
-                continue;
-            }
-            if (images && !a.vision) {
-                say("ERR this engine was started without --vision");
-                continue;
-            }
-            GenReq r;
-            try {
-                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images);
-                if ((long) r.ids.size() + r.max_new + 8 > a.max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
-                r.seq = seq;
-            } catch (const std::exception& ex) {
-                say(std::string("ERR ") + ex.what());
-                continue;
-            }
-            if (batch) admit(r);
-            else solo(r);
-            // FNX_ADMIT_INTERLEAVE=1 (default off): a request read takes the engine for 0.2-0.5 s even for a few tokens; the slots already decoding run one window between two
-            // admissions instead of waiting for all of them (8 users that start together: the first ones decode while the last are read)
-            if (batch && interleave_ && any_decoding()) decode_step();
-        }
+            return scream::ComputeStep::again;
+        });
     }
     const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 0) != 0;   // off: measured no gain on 4 x R9700 (RESULTS-HIP.md section 8)
 };
@@ -1102,19 +1130,19 @@ void check_route_env() {
 
 // SFNX_TEST_PROMPT replaces every text request's tokens: it starts only beside SFNX_TEST_PROMPT_CONFIRM=1, so the one
 // variable leaking into a service's environment cannot turn every answer into the test prompt's
-void check_test_prompt() {
+std::optional<std::string> test_prompt_path() {
     const char* tp = std::getenv("SFNX_TEST_PROMPT");
-    if (!tp) return;
+    if (!tp) return std::nullopt;
     const char* ok = std::getenv("SFNX_TEST_PROMPT_CONFIRM");
     if (!ok || std::string(ok) != "1")
         throw std::runtime_error(std::string("SFNX_TEST_PROMPT=") + tp + " replaces every text request's tokens (measurements only): set "
                                  "SFNX_TEST_PROMPT_CONFIRM=1 beside it, or unset it");
     std::fprintf(stderr, "sfnx: SFNX_TEST_PROMPT: every text request reads %s instead of its own tokens\n", tp);
+    return tp;
 }
 
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No
-// destructors: freeing the conversation cache's pinned memory takes minutes, and the stdin reader thread keeps the
-// process up, while the front end waits for the ERR line or EOF
+// destructors: freeing the conversation cache's pinned memory takes minutes while the front end waits for EOF
 [[noreturn]] void fail(const std::exception& ex) {
     say(std::string("ERR ") + ex.what());
     std::fprintf(stderr, "sfnx: failed: %s\n", ex.what());
@@ -1123,72 +1151,93 @@ void check_test_prompt() {
     std::_Exit(1);
 }
 
-}  // namespace
+class SplitModelWorker {
+public:
+    SplitModelWorker(int argc, char** argv) : argc_(argc), argv_(argv) {}
 
-int main(int argc, char** argv) {
-    Args a;
-    try {
-        a = parse_args(argc, argv);
+    int configure() {
+        settings = parse_args(argc_, argv_);
         check_route_env();
-        check_test_prompt();
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "sfnx: %s\n", e.what());
-        return 2;
+        settings.test_prompt = test_prompt_path();
+        return 0;
     }
-    const auto t_load = std::chrono::steady_clock::now();
-    // made in place and failed like the rest, so a card or link refused at load ends with its reason too
-    std::optional<fnx::Model> m;
-    std::optional<fnx::Mtp> mtp;
-    std::optional<fnx::Engine> e;
-    try {
+
+    int load() {
         fnx::vram_step("zacetek");
-        m.emplace(a.gguf.c_str());
+        model.emplace(settings.gguf.c_str());
         fnx::vram_step("model");
-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
-        fnx::vram_step("plast ugibanja");
-        e.emplace(*m, a.max_ctx, a.batch);
+        if (settings.K > 0) {
+            drafter.emplace(*model, settings.mtp_dir, settings.draft_vocab);
+            fnx::vram_step("plast ugibanja");
+        }
+        engine.emplace(*model, settings.max_ctx, settings.batch);
         fnx::vram_step("pogon");
-        e->mtp_attach(*mtp);
-        fnx::vram_step("pripeta plast ugibanja");
-        fnx::model_loaded(*m);
+        if (drafter) {
+            engine->mtp_attach(*drafter);
+            fnx::vram_step("pripeta plast ugibanja");
+        }
+        fnx::model_loaded(*model);
         fnx::vram_step("konec nalaganja");
-    } catch (const std::exception& ex) {
-        fail(ex);
+        return 0;
     }
-    Input in;
-    try {
-        Server srv(a, *m, *e, in);
-        for (const auto& cw : m->cards)
+
+    int execute(scream::WorkerClock::time_point started) {
+        input.emplace();
+        server.emplace(settings, *model, *engine, *input);
+        for (const auto& cw : model->cards)
             std::fprintf(stderr, "fnx vram: card %d: weights %.2f GiB, of them experts %.2f GiB\n", cw.dev, cw.bytes / 1073741824.0, cw.expert_bytes / 1073741824.0);
         if (std::getenv("FNX_PROF")) fnx::dalloc_report(), fnx::put_report(), fnx::vram_step("ogreto");
         std::string vfree;   // each card's, "a / b / c"
-        for (const long v : e->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
+        for (const long v : engine->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
         std::fprintf(stderr,
                      "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
+                     std::chrono::duration<double>(scream::WorkerClock::now() - started).count(), settings.max_ctx, settings.K, settings.lookup, settings.batch,
                      fnx::NCARD, fnx::ring_f32() ? "fp32" : "fp16",
 #if FNX_27B
-                     "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());
+                     "f16", engine->free_pages() * fnx::S27_PP, vfree.c_str());
 #else
-                     fnx::kv_q8() ? "int8" : "f16", e->free_pages() * fnx::KVP_POS, vfree.c_str());
+                     fnx::kv_q8() ? "int8" : "f16", engine->free_pages() * fnx::KVP_POS, vfree.c_str());
 #endif
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
-        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " logit_bias=1" +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
-        say("READY " + std::to_string(a.max_ctx) + " stop");
-        std::thread reader([&] { in.run(); });
-        reader.detach();
-        try {
-            srv.run();
-        } catch (const std::exception& ex) {
-            fail(ex);
-        }
-    } catch (const std::exception& ex) {
-        fail(ex);
+        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(settings.K) + " conversation_cache_mib=" + std::to_string(settings.cache_mib) + " logit_bias=1" +
+            (settings.batch > 1 ? " batch_slots=" + std::to_string(settings.batch) + " slot_cache=1" : ""));
+        say("READY " + std::to_string(settings.max_ctx) + " stop");
+        reader.emplace();
+        reader->start([this](std::string line) { input->submit(std::move(line)); }, [this] { input->close_input(); });
+        server->run();
+        reader->finish();
+        std::fflush(stdout);
+        return 0;
     }
-    std::fflush(stdout);
-    std::_Exit(0);
+
+    int on_error(scream::WorkerPhase phase, const std::exception& error) {
+        if (phase != scream::WorkerPhase::configure) fail(error);
+        std::fprintf(stderr, "sfnx: %s\n", error.what());
+        return 2;
+    }
+
+private:
+    int argc_;
+    char** argv_;
+    Args settings;
+    std::optional<fnx::Model> model;
+    std::optional<fnx::Mtp> drafter;
+    std::optional<fnx::Engine> engine;
+    std::optional<Input> input;
+    std::optional<Server> server;
+    std::optional<scream::NativeLineReader> reader;
+};
+
+}  // namespace
+
+#if defined(SCREAM_UNIFIED_NATIVE)
+int scream_strata_main(int argc, char** argv)
+#else
+int main(int argc, char** argv)
+#endif
+{
+    return scream::run_model_worker<SplitModelWorker>(argc, argv);
 }

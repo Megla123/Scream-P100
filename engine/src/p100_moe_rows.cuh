@@ -415,15 +415,17 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
 }
 
 // Y[job.out[k] * n_out + row] = sum over the row of W[job.w][row][c] * x[job.y[k] * n_in + c]; x: FP16 rows, Y: floats
-void p100_moe_rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st) {
-    p100_moe_rows_phase_w(A, sa, jobs, njobs, njobs_cap, T, x, out, phase, st, nullptr, nullptr, nullptr, 0, nullptr);
+void p100_moe_rows_phase(const P100MoeTables* tables, const DW& A, size_t sa, const Job* jobs, const int* njobs,
+                         int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st) {
+    p100_moe_rows_phase_w(tables, A, sa, jobs, njobs, njobs_cap, T, x, out, phase, st, nullptr, nullptr, nullptr, 0, nullptr);
 }
-void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st,
+void p100_moe_rows_phase_w(const P100MoeTables* tables, const DW& A, size_t sa, const Job* jobs, const int* njobs,
+                           int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st,
                            const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err) {
     cudaStream_t s = (cudaStream_t) st;
     if (A.n_in % 32 || A.n_in / 8 % 4) throw std::runtime_error("p100 moe rows: columns not in units of 32");
     RowArgs a{};
-    a.t = tabs(s);
+    a.t = *tables;
     a.wa = (const char*) A.p;
     a.sa = sa;
     a.row_bytes = A.row_bytes;
@@ -457,8 +459,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe rows: ") + cudaGetErrorString(e));
 }
-void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st) {
-    p100_moe_rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, 0, st);
+void p100_moe_rows(const P100MoeTables* tables, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T,
+                    const uint16_t* x, float* out, void* st) {
+    p100_moe_rows_phase(tables, A, sa, jobs, njobs, njobs_cap, T, x, out, 0, st);
 }
 
 bool p100_overlap_on() {

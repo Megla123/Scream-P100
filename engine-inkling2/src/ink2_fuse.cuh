@@ -19,72 +19,8 @@ __global__ void __launch_bounds__(768) k_mix2x(States S0, const float* q0, int n
     const float* q = second ? q1 : q0;
     const int nq = second ? nq1 : nq0;
     float* out = second ? out1 : out0;
-    // k_mix2's body from here on
-    constexpr int NS = MAXB + 2, NR = NS * 5;
-    __shared__ float red[24][NR];
-    __shared__ float inv[NS], w[4][NS];
-    const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float acc[NR];
-#pragma unroll
-    for (int i = 0; i < NR; ++i) acc[i] = 0;
-    float xv[NS][3];
-#pragma unroll
-    for (int s = 0; s < NS; ++s)
-#pragma unroll
-        for (int k = 0; k < 3; ++k) xv[s][k] = 0;
-#pragma unroll
-    for (int k = 0; k < 3; ++k) {
-        const int i = threadIdx.x + 768 * k;
-        float qv[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) qv[j] = j < nq ? q[(size_t) j * N + i] : 0.0f;
-#pragma unroll
-        for (int s = 0; s < NS; ++s) {
-            if (s < S.n) {
-                const float v = S.p[s][(size_t) t * N + i];
-                xv[s][k] = v;
-                acc[s * 5] += v * v;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) acc[s * 5 + 1 + j] += v * qv[j];
-            }
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < NR; ++i) {
-        const float v = warp_sum(acc[i]);
-        if (lane == 0) red[warp][i] = v;
-    }
-    __syncthreads();
-    if (threadIdx.x < NR) {
-        float v = 0;
-        for (int k = 0; k < 24; ++k) v += red[k][threadIdx.x];
-        red[0][threadIdx.x] = v;
-    }
-    __syncthreads();
-    if (threadIdx.x < nq) {
-        const int j = threadIdx.x;
-        float mx = -INFINITY;
-        for (int s = 0; s < S.n; ++s) {
-            const float iv = 1.0f / sqrtf(red[0][s * 5] / N + 1e-6f);
-            if (j == 0) inv[s] = iv;
-            w[j][s] = red[0][s * 5 + 1 + j] * iv / sqrtf((float) N);
-            mx = fmaxf(mx, w[j][s]);
-        }
-        float l = 0;
-        for (int s = 0; s < S.n; ++s) { w[j][s] = expf(w[j][s] - mx); l += w[j][s]; }
-        for (int s = 0; s < S.n; ++s) w[j][s] /= l;
-    }
-    __syncthreads();
-    for (int j = 0; j < nq; ++j)
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            const int i = threadIdx.x + 768 * k;
-            float v = 0;
-#pragma unroll
-            for (int s = 0; s < NS; ++s)
-                if (s < S.n) v += w[j][s] * (xv[s][k] * inv[s]);
-            out[((size_t) j * gridDim.x + t) * N + i] = v;
-        }
+    // Keep the selected state addresses in place for the fused launch.
+    mix_depth_row<const States&>(S, q, nq, out);
 }
 
 // ------------------------------------------------------------------------------------------------------------ loop controllers
@@ -160,12 +96,10 @@ __global__ void k_rms3(const float* x0, const float* x1, const float* x2, const 
     const float* w = j == 0 ? w0 : j == 1 ? w1 : w2;
     float* y = j == 0 ? y0 : j == 1 ? y1 : y2;
     const float* xr = x + (size_t) blockIdx.x * N;
-    float ss = 0;
-    for (int i = threadIdx.x; i < N; i += blockDim.x) ss += xr[i] * xr[i];
-    ss = block_sum(ss, red);
-    const float k = 1.0f / sqrtf(ss / N + eps);
     float* yr = y + (size_t) blockIdx.x * N;
-    for (int i = threadIdx.x; i < N; i += blockDim.x) yr[i] = w ? xr[i] * k * w[i] : xr[i] * k;
+    using namespace scream::rms;
+    scalar_row<Inverse::reciprocal_sqrt, Product::value_scale, true>(
+        xr, w, yr, N, blockDim.x, eps, [&](float sum) { return block_sum(sum, red); });
 }
 
 // --------------------------------------------------------------------------------------- Q8S matrices of up to three inputs
@@ -363,26 +297,12 @@ __global__ void __launch_bounds__(256) k_route2(const float* __restrict__ W, con
     const int e = threadIdx.x;
     for (int t = 0; t < T; ++t) {
         if (e < NE) {
-            const float p = sigm(((volatile float*) y)[(size_t) t * NE + e]);
+            const float p = sigm(static_cast<const volatile float*>(y)[(size_t) t * NE + e]);
             pr[e] = p;
             sv[e] = p + (bias ? bias[e] : 0.0f);
             si[e] = e;
         }
-        __syncthreads();
-        for (int k2 = 2; k2 <= NE; k2 <<= 1)
-            for (int j = k2 >> 1; j > 0; j >>= 1) {
-                const int ix = e ^ j;
-                if (e < NE && ix > e) {
-                    const bool up = (e & k2) == 0;
-                    const float a = sv[e], b = sv[ix];
-                    const int ia = si[e], ib = si[ix];
-                    const bool a_first = a > b || (a == b && ia < ib);
-                    if (up ? !a_first : a_first) {
-                        sv[e] = b; sv[ix] = a; si[e] = ib; si[ix] = ia;
-                    }
-                }
-                __syncthreads();
-            }
+        scream::moe::sort_inkling_experts<NE, true>(e, sv, si);
         if (e == 0) {
             float s = 0;
             for (int k = 0; k < TOPK; ++k) s += pr[si[k]];

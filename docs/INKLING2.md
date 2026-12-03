@@ -133,6 +133,8 @@ answer (a system message by its length only) and everything the engine wrote for
 (`?id=N&od=C` goes on with request N from character C). It answers only 127.0.0.1 / ::1 and no request that carries a proxy's
 `Forwarded`, `X-Forwarded-For` or `X-Real-IP` header; anyone else gets the 404. Replies and the tokens sent to the engine are
 the same with it (16 cases on a fake engine, with and without streaming).
+Capture is disabled by default. Set `env.ink2_watch` to `1` in the Cookbook or set `INK2_WATCH=1` for the standalone server.
+Enable capture only when the listener is private and any reverse proxy blocks `/watch`, since a proxy that omits forwarding headers looks like a local client.
 Checked from a clean clone of this branch on our machine (22 Nov, CUDA 12.4, `HOST_CXX=g++-13`): `build.sh` in 3.5 min
 (llama.cpp downloaded and built anew), `setup.sh`, then for each option `run.sh`, `tools/picture_check.py` and `tools/bench.py`;
 in the morning with the pictures and the 512k option, at noon again with p19's faster reading (the same clone, `build.sh`
@@ -181,7 +183,9 @@ What it changes:
 - With `INK2_READ_EXPERTS=k1,k2,k3`, a prompt's token takes only the router's first `k1` experts in pass 1, `k2` in pass 2 and
   `k3` in pass 3. The kept weights are scaled back to the same sum. An expert that is left out is never read, and that is
   where the time is saved.
-- These stay full: the prelude (layers 0-5), the tail (layers 18-23), the prompt's last 2,048 tokens (`INK2_READ_EXACT`)
+Cached rows retain the expert choices from their original read. Prompt edits and continuations can therefore depend on cache history with lighter reading enabled.
+
+- These stay full: the prelude (layers 0-5), the tail (layers 18-23), newly computed rows among the prompt's last 2,048 tokens (`INK2_READ_EXACT`)
   and **every written token**. Writing speed does not change.
 
 Reading on both cards at 512k with DFlash 2, 125 W a card, both builds of this commit in the same window:
@@ -1603,7 +1607,7 @@ answer at `max_tokens`; 0 = off), see [JSON by schema](#json-by-schema-and-an-an
 [Loops](#loops-in-the-reasoning-the-answer-or-a-tool-call).
 From 2 Dec (p84) two more engine switches: `INK2_READ_EXPERTS` (unset = off; `k1,k2,k3`, e.g. `3,3,8`: the experts a prompt's
 token takes in loop pass 1, 2 and 3 while the prompt is read, lossy) and `INK2_READ_EXACT` (2048: the prompt's last tokens that
-are always read in full), see [Lighter reading](#lighter-reading-an-opt-in-long-prompts-read-9-15--faster-p84-2-dec).
+are read in full when newly computed), see [Lighter reading](#lighter-reading-an-opt-in-long-prompts-read-9-15--faster-p84-2-dec).
 Engine flags: `--model`, `--mtp`, `--draft-vocab`, `--ctx`,
 `--serve SOCK`, or `--tokens FILE [--gen N] [--logits F] [--logits-all F] [--dump DIR]` for tests (`--logits-all`: every row of the last window).
 

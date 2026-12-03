@@ -6,6 +6,9 @@
 #include "env.hpp"
 #include "peer_probe.hpp"
 #include "p100_over.hpp"
+#include "packed_iq4_nl.hpp"
+#include "packed_q8.hpp"
+#include "ple_rows.hpp"
 
 #include <cuda_runtime.h>
 #include <sys/mman.h>
@@ -190,16 +193,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     auto pxalloc = [&](size_t bytes) -> void* {
         void* p = nullptr;
         if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
+        resources_.device_buffer(p);
         ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
-        own_dev(p);
         return p;
     };
 #endif
     load_cvec();
+    const auto cleanup = [](Engine* engine) { engine->release_resources(); };
+    std::unique_ptr<Engine, decltype(cleanup)> rollback(this, cleanup);
+    cb_.reserve(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
+        cb_.push_back(b);
         ring_numa_for(w.dev, m.cards[(c + 1) % NCARD].dev);   // numa_ring_patch.py: this card's exchange buffers' node
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
@@ -209,38 +216,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         int prio_least = 0, prio_most = 0;
         if (prio) ck(cudaDeviceGetStreamPriorityRange(&prio_least, &prio_most), "stream priorities");
         ck(cudaStreamCreateWithPriority(&b->st, cudaStreamNonBlocking, prio ? prio_most : 0), "stream");
-        own_stream(b->st);
+        resources_.stream(b->st);
+        if (FNX_ARCH < 70 || p100_rows_on()) b->p100_tables = make_p100_moe_tables(resources_, b->st);
         ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
-        own_stream(b->st2);
+        resources_.stream(b->st2);
         ck(cudaEventCreateWithFlags(&b->fork, cudaEventDisableTiming), "event");
-        own_event(b->fork);
+        resources_.event(b->fork);
         ck(cudaEventCreateWithFlags(&b->join, cudaEventDisableTiming), "event");
-        own_event(b->join);
+        resources_.event(b->join);
         if (p100_overlap_on()) {
             ck(cudaStreamCreateWithFlags(&b->st3, cudaStreamNonBlocking), "stream");
-            own_stream(b->st3);
+            resources_.stream(b->st3);
             if (p100_dma_on()) b->dma = p100_dma_start(b->dev);
             ck(cudaEventCreateWithFlags(&b->fork2, cudaEventDisableTiming), "event");
-            own_event(b->fork2);
+            resources_.event(b->fork2);
             ck(cudaEventCreateWithFlags(&b->join2, cudaEventDisableTiming), "event");
-            own_event(b->join2);
+            resources_.event(b->join2);
         }
         ck(cudaEventCreate(&b->ev0), "event");
-        own_event(b->ev0);
+        resources_.event(b->ev0);
         ck(cudaEventCreate(&b->ev1), "event");
-        own_event(b->ev1);
+        resources_.event(b->ev1);
         const int P = MAXT * TOPK, ffs = w.ff1 - w.ff0;
-        b->R = dalloc<float>((size_t) MAXT * D);
+        b->R = dalloc<float>(resources_, (size_t) MAXT * D);
         if (cvec_.last >= 0) {   // FNX_CVEC: this card's copy of the directions
-            b->cvec = dalloc<float>((size_t) NL * N);
+            b->cvec = dalloc<float>(resources_, (size_t) NL * N);
             ck(cudaMemcpy(b->cvec, cvec_.dir.data(), (size_t) NL * N * sizeof(float), cudaMemcpyHostToDevice), "cvec");
         }
-        b->mixed = dalloc<float>((size_t) MAXT * N);
-        b->bo_a = dalloc<float>((size_t) MAXT * N);
-        b->bo_f = dalloc<float>((size_t) MAXT * N);
-        b->inj_a = dalloc<float>(MAXT * HC);
-        b->inj_f = dalloc<float>(MAXT * HC);
-        b->hcs = dalloc<float>(hc_scratch_floats(MAXT));
+        b->mixed = dalloc<float>(resources_, (size_t) MAXT * N);
+        b->bo_a = dalloc<float>(resources_, (size_t) MAXT * N);
+        b->bo_f = dalloc<float>(resources_, (size_t) MAXT * N);
+        b->inj_a = dalloc<float>(resources_, MAXT * HC);
+        b->inj_f = dalloc<float>(resources_, MAXT * HC);
+        b->hcs = dalloc<float>(resources_, hc_scratch_floats(MAXT));
         if (const int g = hc_prepare(b->hcs); g < hc_blocks())
             std::fprintf(stderr, "fnx: card %d: %d SMs: the hc read runs its %d blocks of work on %d\n", c, g, hc_blocks(), g);
         if (std::getenv("FNX_HC_BAR_WRAP")) {
@@ -248,42 +256,42 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             if (n <= 0 || n > 0xffffffffLL) throw std::runtime_error("FNX_HC_BAR_WRAP: want a barrier count > 0, got " + std::to_string(n));
             hc_preset_barrier(b->hcs, (unsigned) n);
         }
-        b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
-        b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
-        b->ab = dalloc<float>((size_t) MAXT * 2 * w.nv());
-        b->gdn_scratch = dalloc<float>(gdn_scratch_floats(w.nv()));
-        b->qg = dalloc<float>((size_t) MAXT * NQH * 2 * HD);
-        b->k = dalloc<float>((size_t) MAXT * NKVH * HD);
-        b->v = dalloc<float>((size_t) MAXT * NKVH * HD);
-        b->att = dalloc<float>((size_t) MAXT * w.nq * HD);
-        b->att_part = dalloc<float>(attn_scratch_floats(w.nq));
-        b->logits = dalloc<float>((size_t) MAXT * (NEXP + 1));
+        b->xq = dalloc<uint8_t>(resources_, (size_t) P * q8_1_bytes(N));
+        b->qkvz = dalloc<float>(resources_, (size_t) MAXT * (w.conv_ch() + w.nv() * HS));
+        b->ab = dalloc<float>(resources_, (size_t) MAXT * 2 * w.nv());
+        b->gdn_scratch = dalloc<float>(resources_, gdn_scratch_floats(w.nv()));
+        b->qg = dalloc<float>(resources_, (size_t) MAXT * NQH * 2 * HD);
+        b->k = dalloc<float>(resources_, (size_t) MAXT * NKVH * HD);
+        b->v = dalloc<float>(resources_, (size_t) MAXT * NKVH * HD);
+        b->att = dalloc<float>(resources_, (size_t) MAXT * w.nq * HD);
+        b->att_part = dalloc<float>(resources_, attn_scratch_floats(w.nq));
+        b->logits = dalloc<float>(resources_, (size_t) MAXT * (NEXP + 1));
         if (!m_.keep.empty()) {   // FNX_EXPERT_MASK (maska_patch.py): the kept experts as bits, a layer's row NEXP / 32 words
             std::vector<unsigned> bits((size_t) NL * NEXP / 32, 0u);
             for (int i = 0; i < NL * NEXP; ++i)
                 if (m_.kept(i)) bits[(size_t) (i >> 5)] |= 1u << (i & 31);
-            b->ekeep = dalloc<unsigned>(bits.size());
+            b->ekeep = dalloc<unsigned>(resources_, bits.size());
             ck(cudaMemcpy(b->ekeep, bits.data(), bits.size() * sizeof(unsigned), cudaMemcpyHostToDevice), "expert mask");
         }
-        b->topw = dalloc<float>(P);
-        b->topi = dalloc<int>(P);
-        b->njobs = dalloc<int>(2);
-        b->jobs_gu = dalloc<Job>(P + 1);
-        b->jobs_dn = dalloc<Job>(P + 1);
+        b->topw = dalloc<float>(resources_, P);
+        b->topi = dalloc<int>(resources_, P);
+        b->njobs = dalloc<int>(resources_, 2);
+        b->jobs_gu = dalloc<Job>(resources_, P + 1);
+        b->jobs_dn = dalloc<Job>(resources_, P + 1);
         for (int T = 1; T <= MAXT; ++T) {
             Job j{};
             j.w = 0;
             j.n = T;
             for (int t = 0; t < T; ++t) { j.y[t] = t; j.out[t] = t; }
-            b->dense[T] = dalloc<Job>(1);
+            b->dense[T] = dalloc<Job>(resources_, 1);
             ck(cudaMemcpy(b->dense[T], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
         }
-        if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + P), b->cpu_list = dalloc<int>(1 + P);
-        b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * ffs);
-        b->part = dalloc<float>((size_t) (P + MAXT) * N);
+        if (w.ec.n_slots) b->cache_list = dalloc<int>(resources_, 1 + P), b->cpu_list = dalloc<int>(resources_, 1 + P);
+        b->gu = dalloc<float>(resources_, (size_t) (P + MAXT) * 2 * ffs);
+        b->part = dalloc<float>(resources_, (size_t) (P + MAXT) * N);
         if (p100_rows_on()) {
-            b->xh16 = dalloc<uint16_t>((size_t) MAXT * N);
-            b->h16 = dalloc<uint16_t>((size_t) (P + MAXT) * ffs);
+            b->xh16 = dalloc<uint16_t>(resources_, (size_t) MAXT * N);
+            b->h16 = dalloc<uint16_t>(resources_, (size_t) (P + MAXT) * ffs);
         }
         // FNX_CPU_EXPERTS (p100_cpu.cuh): on the copy engine's path (the overlap and the row kernels), with host copies its decoders read
         if (p100_cpu_on()) {
@@ -314,62 +322,62 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             }
         }
         if (std::getenv("FNX_LATENT")) {   // edge0_patch.py
-            b->lxl = dalloc<float>((size_t) MAXT * LAT_W);
-            b->lxl16 = dalloc<uint16_t>((size_t) MAXT * LAT_W);
-            b->lz = dalloc<float>((size_t) MAXT * LAT_W);
-            b->latu = dalloc<float>((size_t) MAXT * N);
-            b->lzq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(LAT_W));
-            q8_twin(b->lzq, (size_t) MAXT * q8_1_bytes(LAT_W), dalloc<int8_t>((size_t) MAXT * LAT_W), dalloc<float>((size_t) MAXT * LAT_W / 32));
-            own([q = (const void*) b->lzq] { q8_untwin(q); });
+            b->lxl = dalloc<float>(resources_, (size_t) MAXT * LAT_W);
+            b->lxl16 = dalloc<uint16_t>(resources_, (size_t) MAXT * LAT_W);
+            b->lz = dalloc<float>(resources_, (size_t) MAXT * LAT_W);
+            b->latu = dalloc<float>(resources_, (size_t) MAXT * N);
+            b->lzq = dalloc<uint8_t>(resources_, (size_t) MAXT * q8_1_bytes(LAT_W));
+            q8_twin(b->lzq, (size_t) MAXT * q8_1_bytes(LAT_W), dalloc<int8_t>(resources_, (size_t) MAXT * LAT_W), dalloc<float>(resources_, (size_t) MAXT * LAT_W / 32));
+            resources_.own([q = (const void*) b->lzq] { q8_untwin(q); });
             if (g_lat_split) {   // edge0_patch6.py
-                b->lxg_in = hxalloc<unsigned long long>(lat_x_words());
-                b->lzs_in = hxalloc<unsigned long long>(lat_x_words());
+                b->lxg_in = hxalloc<unsigned long long>(resources_, lat_x_words());
+                b->lzs_in = hxalloc<unsigned long long>(resources_, lat_x_words());
             }
         }
-        b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
-        b->sh_hq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(ffs));
+        b->sh_gu = dalloc<float>(resources_, (size_t) MAXT * 2 * ffs);
+        b->sh_hq = dalloc<uint8_t>(resources_, (size_t) MAXT * q8_1_bytes(ffs));
         if (!std::getenv("FNX_NO_TWIN")) {
             // the split twins: xq's rows of n <= N columns sit at r q8_1_bytes(n), so r n < P N
-            q8_twin(b->xq, (size_t) P * q8_1_bytes(N), dalloc<int8_t>((size_t) P * N), dalloc<float>((size_t) P * N / 32));
-            q8_twin(b->sh_hq, (size_t) MAXT * q8_1_bytes(ffs), dalloc<int8_t>((size_t) MAXT * ffs), dalloc<float>((size_t) MAXT * ffs / 32));
-            for (const void* q : {(const void*) b->xq, (const void*) b->sh_hq}) own([q] { q8_untwin(q); });
+            q8_twin(b->xq, (size_t) P * q8_1_bytes(N), dalloc<int8_t>(resources_, (size_t) P * N), dalloc<float>(resources_, (size_t) P * N / 32));
+            q8_twin(b->sh_hq, (size_t) MAXT * q8_1_bytes(ffs), dalloc<int8_t>(resources_, (size_t) MAXT * ffs), dalloc<float>(resources_, (size_t) MAXT * ffs / 32));
+            for (const void* q : {(const void*) b->xq, (const void*) b->sh_hq}) resources_.own([q] { q8_untwin(q); });
         }
-        b->ple_emb = dalloc<float>((size_t) MAXT * N);
-        b->ple_key = dalloc<float>((size_t) 3 * MAXT * D);   // key, then room for gated and normalized rows
-        b->ple_val = dalloc<float>((size_t) MAXT * N);
-        b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
-        b->best_v = dalloc<float>(MAXT);
-        b->best_i = dalloc<int>(MAXT);
-        b->am_keys = dalloc<unsigned long long>(MAXT);
+        b->ple_emb = dalloc<float>(resources_, (size_t) MAXT * N);
+        b->ple_key = dalloc<float>(resources_, (size_t) 3 * MAXT * D);   // key, then room for gated and normalized rows
+        b->ple_val = dalloc<float>(resources_, (size_t) MAXT * N);
+        b->head_logits = dalloc<float>(resources_, (size_t) MAXT * (w.v1 - w.v0));
+        b->best_v = dalloc<float>(resources_, MAXT);
+        b->best_i = dalloc<int>(resources_, MAXT);
+        b->am_keys = dalloc<unsigned long long>(resources_, MAXT);
         if (c == 0 && env_flag("FNX_PREFETCH_PROBE")) {
-            b->probe_logits = dalloc<float>((size_t) MAXT * NEXP);
-            b->probe_guess = dalloc<int>((size_t) NL * MAXT * TOPK);
-            b->probe_cnt = dalloc<unsigned long long>(7);
+            b->probe_logits = dalloc<float>(resources_, (size_t) MAXT * NEXP);
+            b->probe_guess = dalloc<int>(resources_, (size_t) NL * MAXT * TOPK);
+            b->probe_cnt = dalloc<unsigned long long>(resources_, 7);
         }
         if (env_int("FNX_PREFETCH", 0) != 0 && b->dma && !env_flag("FNX_PREFETCH_PROBE")) {   // FNX_PREFETCH: every card
-            b->pf_logits = dalloc<float>((size_t) MAXT * NEXP);
-            b->pf_guess = dalloc<int>((size_t) MAXT * TOPK);
-            b->pf_list = dalloc<int>((size_t) 1 + MAXT * TOPK);
-            b->pf_want = dalloc<int>(1);
+            b->pf_logits = dalloc<float>(resources_, (size_t) MAXT * NEXP);
+            b->pf_guess = dalloc<int>(resources_, (size_t) MAXT * TOPK);
+            b->pf_list = dalloc<int>(resources_, (size_t) 1 + MAXT * TOPK);
+            b->pf_want = dalloc<int>(resources_, 1);
             if (env_int("FNX_MEMO", 0) != 0 || std::getenv("FNX_NOC_FILE")) {   // memo_patch.py
-                b->memo_guess = dalloc<int>((size_t) NL * MAXT * TOPK + 1);
-                b->memo_probe = dalloc<int>((size_t) MAXT * TOPK);
+                b->memo_guess = dalloc<int>(resources_, (size_t) NL * MAXT * TOPK + 1);
+                b->memo_probe = dalloc<int>(resources_, (size_t) MAXT * TOPK);
                 ck(cudaMemset(b->memo_guess, 0xff, ((size_t) NL * MAXT * TOPK + 1) * sizeof(int)), "memo");
                 ck(cudaMemset(b->memo_guess + (size_t) NL * MAXT * TOPK, 0, sizeof(int)), "memo");
                 ck(cudaMemset(b->memo_probe, 0xff, (size_t) MAXT * TOPK * sizeof(int)), "memo");
             }
         }
         if (c == 0 && env_flag("FNX_ROUTE_COUNT")) {
-            b->route_cnt = dalloc<unsigned>((size_t) 2 * NL * NEXP);
+            b->route_cnt = dalloc<unsigned>(resources_, (size_t) 2 * NL * NEXP);
             ck(cudaMemset(b->route_cnt, 0, (size_t) 2 * NL * NEXP * sizeof(unsigned)), "route counts");
         }
         if (const long long tr = env_int("FNX_ROUTE_TRACE", 0); c == 0 && tr > 0) {
             b->route_trace_cap = (unsigned long long) tr * 1000000ull;
             void* hp = nullptr;   // in mapped host memory: no VRAM for it
             ck(cudaHostAlloc(&hp, b->route_trace_cap * sizeof(unsigned), cudaHostAllocMapped), "route trace");
-            own_pinned(hp);
+            resources_.pinned_buffer(hp);
             b->route_trace = (unsigned*) hp;
-            b->route_trace_len = dalloc<unsigned long long>(1);
+            b->route_trace_len = dalloc<unsigned long long>(resources_, 1);
             ck(cudaMemset(b->route_trace_len, 0, sizeof(unsigned long long)), "route trace");
         }
         b->S.assign(NL, nullptr);
@@ -380,45 +388,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->vc.assign(NL, nullptr);
         b->qsa_ring.assign(NL, nullptr);
         b->qsa_pooled.assign(NL, nullptr);
-        b->qsa_y = dalloc<float>((size_t) MAXT * qsa_rows());
-        b->qsa_q = dalloc<float>((size_t) MAXT * 512);
-        b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
-        b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
-        b->qsa_ncells = dalloc<int>(MAXT);
+        b->qsa_y = dalloc<float>(resources_, (size_t) MAXT * qsa_rows());
+        b->qsa_q = dalloc<float>(resources_, (size_t) MAXT * 512);
+        b->qsa_scores = dalloc<float>(resources_, (size_t) MAXT * (max_ctx / 4));
+        b->qsa_cells = dalloc<int>(resources_, (size_t) MAXT * qsa_maxsel());
+        b->qsa_ncells = dalloc<int>(resources_, MAXT);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
-        int n_rec = 0;
-        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
-        b->snap_block = dalloc<float>(snap_floats * n_rec);
+        constexpr auto n_rec = layer_layout.before(NL).recurrent;
+        b->snap_block = dalloc<float>(resources_, snap_floats * n_rec);
         b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
-        for (int l = 0, k = 0; l < NL; ++l) {
+        for (int l = 0; l < NL; ++l) {
             if (is_attn(l)) {
-                b->qsa_ring[l] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
+                b->qsa_ring[l] = dalloc<uint16_t>(resources_, (size_t) qsa_ring_rows() * 128);
             } else {
-                b->S[l] = dalloc<float>((size_t) w.nv() * HS * HS);
-                b->chist[l] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
-                b->snap[l] = b->snap_block + snap_floats * k++;
-                b->hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
+                b->S[l] = dalloc<float>(resources_, (size_t) w.nv() * HS * HS);
+                b->chist[l] = dalloc<float>(resources_, (size_t) 2 * 3 * w.conv_ch());
+                b->snap[l] = b->snap_block + snap_floats * layer_layout.before(l).recurrent;
+                b->hsnap[l] = dalloc<float>(resources_, (size_t) MAXT * 3 * w.conv_ch());
             }
         }
-        b->ple_hist = dalloc<float>((size_t) 9 * D);
-        b->ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
-        b->ctl = dalloc<int>(2);
+        b->ple_hist = dalloc<float>(resources_, (size_t) 9 * D);
+        b->ple_hsnap = dalloc<float>(resources_, (size_t) MAXT * 9 * D);
+        b->ctl = dalloc<int>(resources_, 2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
-        b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT));
-        b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT));
+        b->ring.in = hxalloc<unsigned long long>(resources_, ring_in_words(MAXT));
+        b->ring.ag = hxalloc<unsigned long long>(resources_, ring_ag_words(MAXT));
         b->ring.f32 = ring_f32();
-        b->ring.err = dalloc<unsigned>(1);
+        b->ring.err = dalloc<unsigned>(resources_, 1);
         b->att_ring.card = c;
 #if FNX_HIP
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
-                                                     : hxalloc<unsigned long long>(att_ring_words());
+                                                     : hxalloc<unsigned long long>(resources_, att_ring_words());
 #else
-        b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
+        b->att_ring.in = hxalloc<unsigned long long>(resources_, att_ring_words());
 #endif
         b->att_ring.err = b->ring.err;
-        cb_.push_back(b);
     }
     ring_numa_node() = -1;   // numa_ring_patch.py: where each card's exchange buffers landed
     for (int c = 0; c < NCARD && ring_numa_mode() != 0; ++c)
@@ -462,10 +468,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         void* p = nullptr;
         ck(cudaHostAlloc(&p, n * sizeof(uint16_t), cudaHostAllocMapped | cudaHostAllocPortable), "memo");
         memo_ = (uint16_t*) p;
-        memo_pos_ = halloc<int>((size_t) memo_cap_);
-        memo_tok_ = halloc<int>((size_t) memo_cap_);
+        memo_pos_ = halloc<int>(resources_, (size_t) memo_cap_);
+        memo_tok_ = halloc<int>(resources_, (size_t) memo_cap_);
         for (int i = 0; i < memo_cap_; ++i) memo_pos_[i] = -1, memo_tok_[i] = -1;
-        memo_h_ = halloc<int>((size_t) NL * MAXT * TOPK + 1);
+        memo_h_ = halloc<int>(resources_, (size_t) NL * MAXT * TOPK + 1);
         ck(cudaHostAlloc(&p, 8 * sizeof(unsigned long long), cudaHostAllocMapped | cudaHostAllocPortable), "memo stat");
         memo_stat_ = (unsigned long long*) p;
         std::memset(memo_stat_, 0, 8 * sizeof(unsigned long long));
@@ -624,10 +630,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 if (el_.empty()) el_.resize(NCARD);
                 el_[c] = std::make_shared<ElasticRegion>();
                 region = (char*) el_[c]->alloc(b->dev, region_bytes);
-                own([r = el_[c]] { r->release(); });
+                resources_.own([r = el_[c]] { r->release(); });
                 dalloc_note(__FILE__, __LINE__, region_bytes);
             } else {
-                region = (char*) dalloc<uint8_t>(region_bytes);
+                region = (char*) dalloc<uint8_t>(resources_, region_bytes);
             }
             b->pool = (uint16_t*) region;
             ec.pool[p] = region + arena_slot_off(c);
@@ -638,9 +644,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
         } else {
             b->n_pages = n_pages;
-            b->pool = dalloc<uint16_t>((size_t) b->n_pages * kvp_page(c));
+            b->pool = dalloc<uint16_t>(resources_, (size_t) b->n_pages * kvp_page(c));
         }
-        b->pt = dalloc<int>((size_t) b->n_pages);
+        b->pt = dalloc<int>(resources_, (size_t) b->n_pages);
         b->pg.pt = b->pt;
         b->pg.page = kvp_page(c);
         b->pg.rows = kvp_rows(c);
@@ -660,7 +666,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             L.chist = b->chist;
             L.ple_hist = b->ple_hist;
             L.ring = b->qsa_ring;
-            L.ctl = dalloc<int>(2);
+            L.ctl = dalloc<int>(resources_, 2);
             b->lanes.push_back(L);
         }
     }
@@ -723,6 +729,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
         tag_max_ = (unsigned) v;
     }
+    rollback.release();
 }
 
 void Engine::clear_rings() {
@@ -797,7 +804,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
         epd[(size_t) i] = at + ec.dn_off[p];
         list.push_back(i);
     }
-    int* dlist = dalloc<int>(list.size());
+    int* dlist = dalloc<int>(resources_, list.size());
     ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
     cache_copy(ec, p, dlist, st);
     ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
@@ -1372,7 +1379,7 @@ int Engine::add_lane() {
             return p;
         };
         LaneDev L;
-        L.pt = dalloc<int>((size_t) b.n_pages);
+        L.pt = dalloc<int>(resources_, (size_t) b.n_pages);
         L.S.assign(NL, nullptr);
         L.chist.assign(NL, nullptr);
         L.ring.assign(NL, nullptr);
@@ -1386,7 +1393,7 @@ int Engine::add_lane() {
         }
         L.ple_hist = (float*) take((size_t) 9 * D * 4);
         L.mtp_ring = (uint16_t*) take(ring_bytes);
-        L.ctl = dalloc<int>(2);
+        L.ctl = dalloc<int>(resources_, 2);
         b.lanes.push_back(L);
     }
     return (int) lanes_.size() - 1;
@@ -1394,7 +1401,7 @@ int Engine::add_lane() {
 
 // the token rows into each of the HC streams, and the PLE rows
 void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char*) {
-    if (!h_.ple) h_.ple = halloc<float>((size_t) MAXT * N);
+    if (!h_.ple) h_.ple = halloc<float>(resources_, (size_t) MAXT * N);
     std::vector<float> emb((size_t) k * N);
     embed_rows(p0, k, tok_at, emb.data(), h_.ple + (size_t) r * N);
     for (int j = 0; j < k; ++j)
@@ -1408,13 +1415,19 @@ void Engine::rows_upload(CardBuf& b, int T) {
 
 void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
     std::memset(ple, 0, (size_t) T * N * sizeof(float));
-    static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
     const Tensor& pt = *m_.ple_table;
     const size_t prb = pt.row_bytes();
     // the PLE n-grams read an image cell as the model's image token
     const auto tok_at = [&](int q) -> int64_t {
         const int t = tok_at_cell(q);
         return t >= IMAGE_TOK ? m_.ple_image : t;
+    };
+    constexpr int heads_per_order = PLE_HEADS / (PLE_ORDERS - 1);
+    static_assert(heads_per_order * (PLE_ORDERS - 1) == PLE_HEADS);
+    const auto visit_rows = [&](int position, auto&& row) {
+        scream::visit_ple_rows<PLE_ORDERS, heads_per_order>(
+            tok_at(position), m_.ple_eos, m_.ple_mult.data(), m_.ple_vocab.data(), m_.ple_off.data(),
+            [&](int distance) { return position >= distance ? tok_at(position - distance) : -1; }, row);
     };
     // FNX_PLE_RAM=0: the table is the file's mapping (model_loaded), so a row not in the page cache is a disk read; asked for all
     // at once the reads overlap (MADV_WILLNEED starts them and returns), where the loop below alone would wait for one at a time.
@@ -1423,28 +1436,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
     if (ple_file) {
         constexpr uintptr_t PG = 4096;
         std::vector<uintptr_t> pages;
-        pages.reserve((size_t) T * (PLE_ORDERS - 1) * 8 * 2);
-        for (int t = 0; t < T; ++t) {
-            const int p = p0 + t;
-            int64_t ctx[PLE_ORDERS];
-            ctx[0] = tok_at(p);
-            bool cut = false;
-            for (int s = 1; s < PLE_ORDERS; ++s) {
-                const int q = p - s;
-                const int64_t tk = q >= 0 ? tok_at(q) : -1;
-                cut = cut || tk < 0 || tk == m_.ple_eos;
-                ctx[s] = cut ? m_.ple_eos : tk;
-            }
-            for (int n = 2; n <= PLE_ORDERS; ++n) {
-                uint64_t mixed = (uint64_t) ctx[0] * m_.ple_mult[0];
-                for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * m_.ple_mult[j];
-                for (int gi = 0; gi < 8; ++gi) {
-                    const int h = (n - 2) * 8 + gi;
-                    const uintptr_t a = (uintptr_t) (pt.data + (mixed % m_.ple_vocab[h] + m_.ple_off[h]) * prb);
-                    for (uintptr_t q = a / PG * PG; q < a + prb; q += PG) pages.push_back(q);
-                }
-            }
-        }
+        pages.reserve((size_t) T * PLE_HEADS * 2);
+        for (int t = 0; t < T; ++t)
+            visit_rows(p0 + t, [&](int, uint64_t row) {
+                const uintptr_t a = (uintptr_t) (pt.data + row * prb);
+                for (uintptr_t q = a / PG * PG; q < a + prb; q += PG) pages.push_back(q);
+            });
         std::sort(pages.begin(), pages.end());
         for (size_t i = 0; i < pages.size();) {   // runs of whole pages, one call each
             size_t j = i + 1;
@@ -1456,42 +1453,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
     for (int t = 0; t < T; ++t) {
         const int p = p0 + t;
         embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
-        // PLE rows: n-grams of this token and the PLE_ORDERS - 1 before it (EOS / sequence start cut the window)
-        int64_t ctx[PLE_ORDERS];
-        ctx[0] = tok_at(p);
-        bool cut = false;
-        for (int s = 1; s < PLE_ORDERS; ++s) {
-            const int q = p - s;
-            const int64_t tk = q >= 0 ? tok_at(q) : -1;
-            cut = cut || tk < 0 || tk == m_.ple_eos;
-            ctx[s] = cut ? m_.ple_eos : tk;
-        }
-        for (int n = 2; n <= PLE_ORDERS; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * m_.ple_mult[0];
-            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * m_.ple_mult[j];
-            for (int gi = 0; gi < 8; ++gi) {
-                const int h = (n - 2) * 8 + gi;
-                const uint64_t r = mixed % m_.ple_vocab[h] + m_.ple_off[h];
-                const uint8_t* src = pt.data + r * prb;
-                for (int b = 0; b < PLE_DIM / 32; ++b) {
-                    float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
-                    uint16_t dh;
-                    if (pt.type == T_Q8_0) {
-                        std::memcpy(&dh, src + b * 34, 2);
-                        const float d = h2f(dh);
-                        for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
-                        continue;
-                    }
-                    std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
-                    const float d = h2f(dh);
-                    const uint8_t* qs = src + b * 18 + 2;
-                    for (int j = 0; j < 16; ++j) {
-                        dst[j] = d * kv4[qs[j] & 15];
-                        dst[j + 16] = d * kv4[qs[j] >> 4];
-                    }
-                }
-            }
-        }
+        visit_rows(p, [&](int head, uint64_t row) {
+            const uint8_t* src = pt.data + row * prb;
+            float* dst = ple + (size_t) t * N + head * PLE_DIM;
+            if (pt.type == T_Q8_0) scream::decode_q8_0(src, dst, PLE_DIM, h2f);
+            else scream::decode_iq4_nl(src, dst, PLE_DIM, h2f);
+        });
     }
 }
 
@@ -1865,12 +1832,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         const bool split2 = dma && noc_mode().split == 2;   // perexp_patch.py: phase 2's blocks wait for their own expert's part
         const bool pf_wait = prefetch_ && dma && T >= prefetch_min_t_;   // FNX_PREFETCH: this layer's guessed experts, copied since the layer before
         if (pf_wait) (split ? p100_dma_wait2_gu : p100_dma_wait2)(b.dma, b.st);
-        p100_moe_rows_phase(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 1, b.st);
+        p100_moe_rows_phase(b.p100_tables, L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 1, b.st);
         prof_mark(b, PK_DOWN);
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
         if (pf_wait && split) p100_dma_wait2(b.dma, b.st);
-        p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
+        p100_moe_rows_phase(b.p100_tables, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
         prof_mark(b, PK_CACHE);
         if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
             ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
@@ -1881,9 +1848,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         else ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
         prof_mark(b, PK_GU);
         if (split2)
-            p100_moe_rows_phase_w(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, b.st, p100_dma_done(b.dma, 0),
+            p100_moe_rows_phase_w(b.p100_tables, L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, b.st, p100_dma_done(b.dma, 0),
                                   p100_dma_want_ptr(b.dma), b.cache_list, lyr, p100_dma_err_ptr(b.dma));
-        else p100_moe_rows_phase(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, b.st);
+        else p100_moe_rows_phase(b.p100_tables, L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, b.st);
         prof_mark(b, PK_DOWN);
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, b.cache_list, b.st);
         else p100_swiglu_after(b.gu, ffs, P, b.h16, b.cache_list, b.st);
@@ -1893,9 +1860,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             prof_mark(b, PK_DOWN);
         }
         if (split2)
-            p100_moe_rows_phase_w(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 2, b.st, p100_dma_done(b.dma, 1),
+            p100_moe_rows_phase_w(b.p100_tables, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 2, b.st, p100_dma_done(b.dma, 1),
                                   p100_dma_want_ptr(b.dma), b.cache_list, lyr, p100_dma_err_ptr(b.dma));
-        else p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 2, b.st);
+        else p100_moe_rows_phase(b.p100_tables, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 2, b.st);
         if (cpu_sp) {   // FNX_CPU_SHARE: the copied experts are done; now the CPU's rows
             prof_mark(b, PK_CACHE);
             ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
@@ -1909,14 +1876,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     else if (b.xh16) {
         if (lat) lat_in();
         else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
-        p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
+        p100_moe_rows(b.p100_tables, L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
     if (over) {
     } else if (b.xh16 && !sh_in) {
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
-        p100_moe_rows(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
+        p100_moe_rows(b.p100_tables, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
     } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (lat) {   // edge0_patch.py: the routed rows by group into z, then U (this card's ff part: the ring sums the cards)
         lat_z(b.part, b.topi, b.topw, L.lat_lab, L.lat_esc, T, b.lz, b.st);
@@ -2132,8 +2099,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
 // each lane's own work over its rows as a window of its own does it (the rows chained through its recurrent state, the
 // state and histories after each row kept for commit_rows), and every row's selection and attention partials at once,
 // each at its own position (row_pos) on its lane's pages
-void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts) {
-    const RowSegs sg = row_segs(counts);
+void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const RowSegs& sg) {
     const int T = sg.T, nl = (int) lanes.size();
     const float eps = m_.eps;
     int call = 0;
@@ -2230,61 +2196,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
         const CardW& w = m_.cards[c];
         const MtpCard& mc = mtp.cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        b.mtp_emb = dalloc<float>((size_t) MAXT * N);
-        b.mtp_en = dalloc<float>((size_t) MAXT * N);
-        b.mtp_e2 = dalloc<float>((size_t) MAXT * N);
+        b.mtp_emb = dalloc<float>(resources_, (size_t) MAXT * N);
+        b.mtp_en = dalloc<float>(resources_, (size_t) MAXT * N);
+        b.mtp_e2 = dalloc<float>(resources_, (size_t) MAXT * N);
         if (c == 0 && env_flag("FNX_MTP_NORM_STREAMS")) std::fprintf(stderr, "sfnx: the draft layer's source normalised per stream\n");
-        b.mtp_src = dalloc<float>((size_t) MAXT * D);
-        b.mtp_hn = dalloc<float>((size_t) MAXT * D);
-        b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
-        b.mtp_R = dalloc<float>((size_t) MAXT * D);
+        b.mtp_src = dalloc<float>(resources_, (size_t) MAXT * D);
+        b.mtp_hn = dalloc<float>(resources_, (size_t) MAXT * D);
+        b.mtp_h2 = dalloc<float>(resources_, (size_t) MAXT * D);
+        b.mtp_R = dalloc<float>(resources_, (size_t) MAXT * D);
         b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
-        b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
+        b.lanes[0].mtp_ring = dalloc<uint16_t>(resources_, (size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;
         b.mtp_qsa_pooled = b.mtp_kc + 2 * kvp_rows_halves(c, kv_q8());
-        b.mtp_logits = dalloc<float>((size_t) MAXT * std::max(1, mc.dv1 - mc.dv0));
-        b.mtp_bv = dalloc<float>(MAXT);
-        b.mtp_bi = dalloc<int>(MAXT);
-        b.mtp_ctl = dalloc<int>(2);
-        b.mtp_lctl = dalloc<int>(2 * MAXT);
-        b.mtp_row_pos = dalloc<int>(MAXT);
-        b.mtp_lane_rows = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
-        b.mtp_pen_l = dalloc<int>((size_t) MAXT * (1 + 2 * PEN_CAP));
-        b.mtp_pen_par_l = dalloc<float>((size_t) MAXT * 3);
-        b.mtp_tk_v_l = dalloc<float>((size_t) MAXT * TOPK_N);
-        b.mtp_tk_i_l = dalloc<int>((size_t) MAXT * TOPK_N);
-        b.mtp_tk_err_l = dalloc<unsigned>(MAXT);
-        b.mtp_pen = dalloc<int>(1 + 2 * PEN_CAP);
-        b.mtp_pen_par = dalloc<float>(3);
-        b.mtp_tk_v = dalloc<float>(TOPK_N);
-        b.mtp_tk_i = dalloc<int>(TOPK_N);
-        b.mtp_tk_err = dalloc<unsigned>(1);
-        b.mtp_zero = dalloc<int>(1);
+        b.mtp_logits = dalloc<float>(resources_, (size_t) MAXT * std::max(1, mc.dv1 - mc.dv0));
+        b.mtp_bv = dalloc<float>(resources_, MAXT);
+        b.mtp_bi = dalloc<int>(resources_, MAXT);
+        b.mtp_ctl = dalloc<int>(resources_, 2);
+        b.mtp_lctl = dalloc<int>(resources_, 2 * MAXT);
+        b.mtp_row_pos = dalloc<int>(resources_, MAXT);
+        b.mtp_lane_rows = dalloc<const int*>(resources_, (size_t) LANE_ROW_COLS * MAXT);
+        b.mtp_pen_l = dalloc<int>(resources_, (size_t) MAXT * (1 + 2 * PEN_CAP));
+        b.mtp_pen_par_l = dalloc<float>(resources_, (size_t) MAXT * 3);
+        b.mtp_tk_v_l = dalloc<float>(resources_, (size_t) MAXT * TOPK_N);
+        b.mtp_tk_i_l = dalloc<int>(resources_, (size_t) MAXT * TOPK_N);
+        b.mtp_tk_err_l = dalloc<unsigned>(resources_, MAXT);
+        b.mtp_pen = dalloc<int>(resources_, 1 + 2 * PEN_CAP);
+        b.mtp_pen_par = dalloc<float>(resources_, 3);
+        b.mtp_tk_v = dalloc<float>(resources_, TOPK_N);
+        b.mtp_tk_i = dalloc<int>(resources_, TOPK_N);
+        b.mtp_tk_err = dalloc<unsigned>(resources_, 1);
+        b.mtp_zero = dalloc<int>(resources_, 1);
         ck(cudaMemset(b.mtp_zero, 0, 4), "mtp zero");
     }
     if (!h_.mtp_emb) {
-        h_.mtp_emb = halloc<float>((size_t) MAXT * N);
-        h_.mtp_ctl = halloc<int>(2);
-        h_.mtp_lctl = halloc<int>(2 * MAXT);
-        h_.mtp_row_pos = halloc<int>(MAXT);
-        h_.mtp_pen_l = halloc<int>((size_t) MAXT * NCARD * (1 + 2 * PEN_CAP));
-        h_.mtp_pen_par_l = halloc<float>((size_t) MAXT * 3);
-        h_.mtp_tk_v_l = halloc<float>((size_t) MAXT * NCARD * TOPK_N);
-        h_.mtp_tk_i_l = halloc<int>((size_t) MAXT * NCARD * TOPK_N);
-        h_.mtp_tk_err_l = halloc<unsigned>((size_t) MAXT * NCARD);
-        h_.mtp_pen = halloc<int>((size_t) NCARD * (1 + 2 * PEN_CAP));
-        h_.mtp_pen_par = halloc<float>(3);
-        h_.mtp_tk_v = halloc<float>((size_t) NCARD * TOPK_N);
-        h_.mtp_tk_i = halloc<int>((size_t) NCARD * TOPK_N);
-        h_.mtp_tk_err = halloc<unsigned>(NCARD);
+        h_.mtp_emb = halloc<float>(resources_, (size_t) MAXT * N);
+        h_.mtp_ctl = halloc<int>(resources_, 2);
+        h_.mtp_lctl = halloc<int>(resources_, 2 * MAXT);
+        h_.mtp_row_pos = halloc<int>(resources_, MAXT);
+        h_.mtp_pen_l = halloc<int>(resources_, (size_t) MAXT * NCARD * (1 + 2 * PEN_CAP));
+        h_.mtp_pen_par_l = halloc<float>(resources_, (size_t) MAXT * 3);
+        h_.mtp_tk_v_l = halloc<float>(resources_, (size_t) MAXT * NCARD * TOPK_N);
+        h_.mtp_tk_i_l = halloc<int>(resources_, (size_t) MAXT * NCARD * TOPK_N);
+        h_.mtp_tk_err_l = halloc<unsigned>(resources_, (size_t) MAXT * NCARD);
+        h_.mtp_pen = halloc<int>(resources_, (size_t) NCARD * (1 + 2 * PEN_CAP));
+        h_.mtp_pen_par = halloc<float>(resources_, 3);
+        h_.mtp_tk_v = halloc<float>(resources_, (size_t) NCARD * TOPK_N);
+        h_.mtp_tk_i = halloc<int>(resources_, (size_t) NCARD * TOPK_N);
+        h_.mtp_tk_err = halloc<unsigned>(resources_, NCARD);
     }
     draft_index_.assign((size_t) m_.vocab, -1);
     for (size_t i = 0; i < mtp.vocab.size(); ++i) draft_index_[(size_t) mtp.vocab[i]] = (int) i;
     if (!h_.bv) {
-        h_.bv = halloc<float>(NCARD * MAXT);
-        h_.bi = halloc<int>(NCARD * MAXT);
-        h_.err = halloc<unsigned>(NCARD);
+        h_.bv = halloc<float>(resources_, NCARD * MAXT);
+        h_.bi = halloc<int>(resources_, NCARD * MAXT);
+        h_.err = halloc<unsigned>(resources_, NCARD);
     }
 }
 

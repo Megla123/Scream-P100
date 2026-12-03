@@ -10,7 +10,6 @@
 
 #include "kernels.hpp"
 #include "model.hpp"
-#include "owned.hpp"
 
 namespace fnx {
 
@@ -31,6 +30,7 @@ struct CardBuf {
     int dev;
     cudaStream_t st;
     cudaStream_t st2;                 // the shared expert, beside the routed ones
+    const P100MoeTables* p100_tables = nullptr;
     cudaEvent_t fork, join;
     cudaStream_t st3 = nullptr;       // FNX_P100_OVERLAP: the missing experts' copy, beside the row kernels
     void* dma = nullptr;              // FNX_P100_DMA: the copy engine's thread for them instead (p100_dma.cuh)

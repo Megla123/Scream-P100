@@ -7,6 +7,8 @@
 #error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
 #endif
 
+#include "gguf_container.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -49,18 +51,17 @@ struct Tensor {
 class Gguf {
 public:
     explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
-    ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
     // metadata of the first shard: integers, floats, strings, and integer arrays
     bool has(const std::string& key) const;
     // any key of the first shard, whatever its type (has() answers only for the types read above)
-    bool has_key(const std::string& key) const { return keys_.count(key) != 0; }
+    bool has_key(const std::string& key) const { return metadata_.keys.count(key) != 0; }
     int64_t i(const std::string& key) const;
     double f(const std::string& key) const;
     const std::string& s(const std::string& key) const;   // a string key
     // a number key, integer or float, as GGUF writers differ on which
-    double num(const std::string& key) const { return ints_.count(key) ? (double) i(key) : f(key); }
+    double num(const std::string& key) const { return metadata_.integers.count(key) ? (double) i(key) : f(key); }
     std::vector<int64_t> ia(const std::string& key) const;
 #if FNX_27B
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
@@ -69,22 +70,14 @@ public:
     int shards() const { return (int) maps_.size(); }
     int converted() const { return converted_; }
     bool latent() const { return latent_; }   // FNX_LATENT (edge0_patch.py): Edge0's latent experts beside its skeleton GGUF   // tensors re-quantized at load (0 for every file the engine reads as it is)
-    const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
-    size_t shard_size(int s) const { return maps_[(size_t) s].size; }
-    const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].base; }
+    const std::string& shard_path(int s) const { return maps_[(size_t) s].path(); }
+    size_t shard_size(int s) const { return maps_[(size_t) s].size(); }
+    const uint8_t* shard_base(int s) const { return maps_[(size_t) s].base(); }
 
 private:
-    struct Map { void* base = nullptr; size_t size = 0; int fd = -1; std::string path; };
-    std::vector<Map> maps_;
+    std::vector<scream::gguf::Mapping> maps_;
     std::map<std::string, Tensor> tensors_;
-    std::map<std::string, int64_t> ints_;
-    std::map<std::string, double> floats_;
-    std::map<std::string, std::vector<int64_t>> int_arrays_;
-    std::map<std::string, std::string> strs_;
-#if FNX_27B
-    std::map<std::string, std::vector<std::string>> str_arrays_;
-#endif
-    std::set<std::string> keys_;
+    scream::gguf::Metadata metadata_;
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
     int converted_ = 0;
     void load_shard(const std::string& path, bool meta);

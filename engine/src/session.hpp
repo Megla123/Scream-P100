@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "../core/request_lifecycle.hpp"
 
 namespace fnx {
 
@@ -24,8 +25,8 @@ struct Sampling {
     std::shared_ptr<const Bias> bias;   // the request's logit_bias (make_bias), null: none; greedy too (the best biased logit)
 };
 
-enum class Finish { stop, length, cancel };
-const char* finish_name(Finish f);
+using scream::Finish;
+using scream::finish_name;
 
 // the sampler outside a Session (batched rows): the penalty row for a pick that follows seq (its last pen_last_n
 // tokens), whether s penalizes at all, and a token drawn from a row's candidates (Engine::top_tokens) as Strata's sampler

@@ -6,6 +6,8 @@
 #   CUDA=/usr/local/cuda-12.4 JOBS=8 bash build.sh   # a toolkit root and the parallel jobs
 #   PF_JOB=64 bash build.sh                         # the default until 17 Nov 2026: prompt-path jobs of 64 rows
 #   bash build.sh --32g                             # the low-RAM engine (32 GB and 64 GB modes), build-32g/split/strata-split-2
+#   bash build.sh --unified                         # unified native worker and its modules, build-unified/scream-p100
+#   bash build.sh --unified --32g                   # unified worker with SSD-backed split support, build-unified-32g/scream-p100
 #
 # --32g: a fresh copy of engine/ in build-32g/engine-32g with engine-32g/'s patches applied (FNX_SSD_EXPERTS: the experts the
 # cards do not hold come from the model's files through a RAM tier; the fast UD-Q4_K_XL's 32 GB mode and the exact
@@ -20,7 +22,7 @@
 #   HOSTCXX   host C++ compiler for nvcc and the link; default g++-13, else g++. CUDA 12.4 accepts gcc up to 13.
 #   JOBS      parallel compile jobs (default 8). Each nvcc job takes 1-2 GB of RAM; never build beside a loaded engine
 #             on a box whose RAM the engine fills (it pins most of it).
-#   B         build directory (default ./build, with --32g ./build-32g; another one needs profile/fill_profile.py --exe)
+#   B         override the build directory (for standalone profiles, use profile/fill_profile.py --exe)
 #   GG        llama.cpp checkout (default ./third_party/llama.cpp); fetched at the pinned commit when missing.
 #
 # Steps: fetch and check the pinned llama.cpp headers (only headers are used; ggml is not built), regenerate
@@ -29,12 +31,23 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 V32=0
-case "${1:-}" in
-  --32g) V32=1 ;;
-  "") ;;
-  *) echo "build.sh: unknown option $1 (the only one is --32g)" >&2; exit 1 ;;
-esac
-if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; else B=${B:-$HERE/build}; fi
+UNIFIED=OFF
+for option in "$@"; do
+  case "$option" in
+    --32g) V32=1 ;;
+    --unified) UNIFIED=ON ;;
+    *) echo "build.sh: unknown option $option" >&2; exit 1 ;;
+  esac
+done
+if [ "$UNIFIED" = ON ] && [ "$V32" = 1 ]; then
+  B=${B:-$HERE/build-unified-32g}
+elif [ "$UNIFIED" = ON ]; then
+  B=${B:-$HERE/build-unified}
+elif [ "$V32" = 1 ]; then
+  B=${B:-$HERE/build-32g}
+else
+  B=${B:-$HERE/build}
+fi
 JOBS=${JOBS:-8}
 PF_JOB=${PF_JOB:-96}
 GG=${GG:-$HERE/third_party/llama.cpp}
@@ -85,7 +98,19 @@ fi
 cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSCREAM_ENGINE_DIR="$ENGINE" \
   -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_CXX_COMPILER="$HOSTCXX" \
   -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_PF_JOB="$PF_JOB" \
-  -DSTRATA_GGML_DIR="$GG" ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"}
+  -DSTRATA_GGML_DIR="$GG" -DSCREAM_BUILD_UNIFIED="$UNIFIED" \
+  ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"} ${SCREAM_STRATA_SOURCE:+-DSCREAM_STRATA_SOURCE="$SCREAM_STRATA_SOURCE"}
+if [ "$UNIFIED" = ON ]; then
+  nice -n 10 cmake --build "$B" --target scream-p100 -j "$JOBS"
+  peers=$(nm -u "$B/split/libstrata-split-2.a" | grep -E ' U (cuda|cu)[A-Za-z0-9_]*Peer' || true)
+  if [ -n "$peers" ]; then
+    echo "$peers" >&2
+    die "the P100 split path must exchange through host memory"
+  fi
+  "$B/scream-p100" --list-backends
+  sha256sum "$B"/native/*.so "$B/scream-p100"
+  exit
+fi
 say "building with $JOBS jobs, prompt-path jobs of $PF_JOB rows (a full build took about 20 minutes on 2 x Xeon Bronze 3106; kernels_p2.cu alone about 17)"
 nice -n 10 cmake --build "$B" --target strata-split-2 -j "$JOBS"
 

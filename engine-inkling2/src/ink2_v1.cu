@@ -12,9 +12,25 @@
 #include "ink2_dspark.cuh"
 #include "ink2_dflash2.cuh"   // p74
 #include "gguf_min.hpp"
+#include "../../shared/image_embeddings.hpp"
+#include "../../shared/integer_list.hpp"
+#include "../../shared/inkling_geometry.hpp"
+#include "../../shared/inkling_lookup.hpp"
+#include "../../shared/inkling_repetition.hpp"
+#include "../../shared/inkling_sampling.hpp"
+#include "../../shared/packed_q8.hpp"
+#include "../../shared/speculative_window.hpp"
+#include "../../engine/core/cuda_resources.hpp"
+#include "../../engine/core/prompt_cache.hpp"
+#include "../../engine/core/prefill.hpp"
+#include "../../engine/core/request_lifecycle.hpp"
+#include "../../engine/core/command_scheduler.hpp"
+#include "../../engine/core/worker_lifecycle.hpp"
+#include "../../engine/core/native_line_framing.hpp"
 
 #include <cublas_v2.h>
 
+#include <optional>
 #include <poll.h>
 #include <pthread.h>   // p41
 #include <sched.h>
@@ -28,11 +44,16 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cerrno>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <csignal>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -41,8 +62,16 @@
 
 namespace ink2 {
 
-static FILE* g_rtrace = nullptr;   // p31: INK2_RTRACE
-static std::string g_draft_vocab;   // p13: --draft-vocab FILE (int32 count + token ids), "" = the whole vocabulary
+struct CloseFile {
+    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+};
+using FileHandle = std::unique_ptr<std::FILE, CloseFile>;
+
+static FileHandle append_trace(const char* setting) {
+    const char* path = std::getenv(setting);
+    return FileHandle(path ? std::fopen(path, "a") : nullptr);
+}
+
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 __global__ void k_f2h43(const float* x, __half* y, size_t n) {   // p43
@@ -151,7 +180,8 @@ struct Card {
     float* mx2 = nullptr;     // p76: [MAXT][2] the rows' largest logits of both cards (min-p)
     int* ami_r = nullptr;
     int dev = 0, c = 0;
-    cudaStream_t st;
+    cudaStream_t st = nullptr;
+    scream::CudaResources zip_resources;
     LW L[NPHYS];
     Mat out;
     const float *tok_norm, *out_norm, *out_rq;
@@ -190,7 +220,54 @@ struct Xch {
 
 struct PrefillCancelled {};
 
+struct TokenPicker {
+    SampleOpts settings;
+    std::optional<std::mt19937_64> rng;
+    std::vector<float> penalized;
+
+    TokenPicker(SampleOpts options, int prompt_size) : settings(options) {
+        settings.pen_from = prompt_size;
+        if (!settings.greedy() || settings.penalties()) {
+            rng.emplace(settings.seed ? settings.seed : 20261121ULL);
+        }
+    }
+
+    float* prepare_row(float* logits) {
+        if (settings.penalties()) {
+            penalized.assign(logits, logits + NVU);
+            return penalized.data();
+        }
+        return logits;
+    }
+
+    int pick(float* logits, const std::vector<int>& history, size_t end) {
+        return sample_logits(prepare_row(logits), NVU, settings, history, *rng, end);
+    }
+
+    InklingDraftToken verify(float* logits, const std::vector<int>& history, size_t end, int proposal) {
+        return verify_inkling_draft(prepare_row(logits), NVU, settings, history, *rng, proposal,
+                                    DraftVerification::rejection, end);
+    }
+};
+
 struct Engine {
+    using LayerStep = scream::inkling::LayerStep;
+    using DepthPass = scream::inkling::DepthPassState<int>;
+
+    static auto compile_layer_steps(const scream::inkling::LoopSchedule& schedule) {
+        const auto program = scream::inkling::compile_layer_program<NSLOT>(schedule, [&](auto visit) {
+            return schedule.physical_first_slot(visit);
+        });
+        if (program.count == 0)
+            throw std::invalid_argument("Inkling loop does not fit the compiled cache slots");
+        return program;
+    }
+
+    scream::CudaResources resources;
+    scream::CudaResources zip_inputs;
+    const scream::inkling::LoopSchedule schedule;
+    const scream::inkling::LayerProgram<NSLOT> layer_steps;
+    const int active_slots;
     GgufMin g;
     Card cards[NC];
     Xch X;
@@ -223,6 +300,8 @@ struct Engine {
     bool ckspare = getenv("INK2_CKSPARE") ? atoi(getenv("INK2_CKSPARE")) != 0 : true;   // p55: a spare checkpoint buffer made between requests
     const int att_w = getenv("INK2_ATT_W") ? atoi(getenv("INK2_ATT_W")) : 1;   // p61: a window's rows in one block of k_attn_decw (full layers)
     const int att_w_min = getenv("INK2_ATT_W_MIN") ? atoi(getenv("INK2_ATT_W_MIN")) : 64;   // p61: from so many parts (64 = 4k; kodachat -0.3 % below)
+    const bool att_rows = !getenv("INK2_ATT_ROWS") || atoi(getenv("INK2_ATT_ROWS")) != 0;
+    const bool att_pv = !getenv("INK2_ATT_PV") || atoi(getenv("INK2_ATT_PV")) != 0;   // p70: int8 parts' V from shared memory
     int comb2 = getenv("INK2_COMB2") ? atoi(getenv("INK2_COMB2")) : 3;   // p57: 1 k_attn_comb2 (the parts' max and weights in parallel); p59: 3 k_attn_comb4 / comb5 from INK2_COMB4_MIN parts
     const int comb4_min = getenv("INK2_COMB4_MIN") ? atoi(getenv("INK2_COMB4_MIN")) : 48;   // p59
     int xsplit = getenv("INK2_XSPLIT") ? std::max(1, std::min(PFB::XS_MAX, atoi(getenv("INK2_XSPLIT")))) : 4;   // p19d: slices of an exchange (1: xch_pf; 22. 11.: 2 / 3 / 4 = 14k 876 / 896 / 914)   // p19b: one block a tile of 64 / 32 / 16 tokens (0: k_fp4_gemm)
@@ -319,6 +398,10 @@ struct Engine {
     std::vector<Ckpt> ckpts;     // by position; all of them describe a prefix of `processed`
     std::vector<Ckpt> ck_pool;   // buffers not in use
     bool ck_on = getenv("INK2_CKPT") ? atoi(getenv("INK2_CKPT")) != 0 : true;
+    const bool snap = !getenv("INK2_SNAP") || atoi(getenv("INK2_SNAP")) != 0;   // p8
+    const int ng_min = getenv("INK2_NG_MIN") ? atoi(getenv("INK2_NG_MIN")) : 6;   // p7: n-gram match that beats the drafter
+    FileHandle routing_trace = append_trace("INK2_RTRACE");
+    FileHandle draft_trace = append_trace("INK2_DS_LOG");
     int ck_max = 0, ck_made = 0;   // INK2_CKPT_MB of RAM (16384) by both cards' buffers
     int ck_gap = getenv("INK2_CKPT_GAP") ? atoi(getenv("INK2_CKPT_GAP")) : 4096;        // hinted checkpoints this far apart (the last hint always)
     int ck_every = getenv("INK2_CKPT_EVERY") ? atoi(getenv("INK2_CKPT_EVERY")) : 16384;   // one at least every so many tokens of a long read
@@ -353,21 +436,35 @@ struct Engine {
 
     std::map<std::string, size_t> vtag[NC];   // p18: VRAM by part (INK2_VRAM_LOG=1 prints it after loading)
     std::string vt[2] = {"other", "other"};
-    void* alloc(Card& K, size_t bytes) {
+    void* alloc(Card& K, size_t bytes, scream::CudaResources* owner = nullptr) {
         void* p = nullptr;
         CK(cudaSetDevice(K.dev));
         CK(cudaMalloc(&p, bytes));
+        (owner ? *owner : resources).device_buffer(p, K.dev);
         K.vram += bytes;
         vtag[K.c][vt[K.c]] += bytes;
         if (K.pf_rec) K.pf_regions.push_back({(uint8_t*) p, bytes});   // p63
         return p;
     }
-    float* dev(Card& K, size_t floats) {
-        float* p = (float*) alloc(K, floats * 4);
+    float* dev(Card& K, size_t floats, scream::CudaResources* owner = nullptr) {
+        float* p = (float*) alloc(K, floats * 4, owner);
         CK(cudaMemset(p, 0, floats * 4));
         return p;
     }
-    GgufMin* dsg = nullptr;   // p6: the drafter's file (--mtp)
+    template <typename T>
+    void alloc_pinned(T*& pointer, size_t bytes, unsigned flags, scream::CudaResources* owner = nullptr) {
+        CK(cudaHostAlloc((void**) &pointer, bytes, flags));
+        (owner ? *owner : resources).pinned_buffer(pointer);
+    }
+    void create_stream(Card& K, cudaStream_t& stream) {
+        CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        resources.stream(stream, K.dev);
+    }
+    void create_event(Card& K, cudaEvent_t& event, scream::CudaResources* owner = nullptr) {
+        CK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        (owner ? *owner : resources).event(event, K.dev);
+    }
+    std::unique_ptr<GgufMin> dsg;   // p6: the drafter's file (--mtp)
     bool ds_on = false;
     bool d2_on = false;   // p74: the DFlash 2 drafter (--mtp with dflash.selector_rank)
     int d2_from = 0;      // p74: the reading path's first row the rings keep after this feed()
@@ -669,7 +766,7 @@ struct Engine {
         uint8_t *hblk = nullptr, *hdev = nullptr;
         if (nres < NE) {
             CK(cudaSetDevice(K.dev));
-            CK(cudaHostAlloc((void**) &hblk, (size_t) (NE - nres) * eb, cudaHostAllocMapped | cudaHostAllocPortable));
+            alloc_pinned(hblk, (size_t) (NE - nres) * eb, cudaHostAllocMapped | cudaHostAllocPortable);
             CK(cudaHostGetDevicePointer((void**) &hdev, hblk, 0));
             host_exp_bytes[K.c] += (size_t) (NE - nres) * eb;
         }
@@ -864,14 +961,19 @@ struct Engine {
             f(0);
             return;
         }
-        std::thread t([&]() { f(NC - 1); });
-        f(0);
+        std::exception_ptr first, second;
+        std::thread t([&]() {
+            try { f(NC - 1); } catch (...) { second = std::current_exception(); }
+        });
+        try { f(0); } catch (...) { first = std::current_exception(); }
         t.join();
+        if (first) std::rethrow_exception(first);
+        if (second) std::rethrow_exception(second);
     }
 
     void load_card(Card& K) {
         CK(cudaSetDevice(K.dev));
-        CK(cudaStreamCreateWithFlags(&K.st, cudaStreamNonBlocking));
+        create_stream(K, K.st);
         const int c = K.c, h0 = c * NH_C, kv0 = c * NKV_C;
         vt[c] = "output";
         K.tok_norm = f32(K, "token_embd_norm.weight");
@@ -948,8 +1050,8 @@ struct Engine {
             }
         }
         // caches and states
-        for (int s = 0; s < NSLOT; ++s) {
-            const int p = s < NPHYS ? s : LS + (s - NPHYS) % NCORE;
+        for (int s = 0; s < active_slots; ++s) {
+            const int p = schedule.layer_for_physical_first_slot(s);
             const size_t rows = K.L[p].full ? (size_t) ctx : (size_t) RING;
             vt[c] = K.L[p].full ? "kv-full" : "kv-window";
             if (kv8 && K.L[p].full) {   // p18: rows below f0 in f16, the rest in int8
@@ -973,10 +1075,10 @@ struct Engine {
             }
             vt[c] = "scratch";
             if (s == 0) {   // p5a: all slots' convolution states in one buffer (a draft window's snapshot is one copy)
-                K.stbuf = dev(K, (size_t) NSLOT * SLOTST);
-                K.stbak = dev(K, (size_t) NSLOT * SLOTST);
-                K.stsnap = dev(K, (size_t) NSLOT * SLOTST);
-                K.hist = dev(K, (size_t) NSLOT * HISTS);
+                K.stbuf = dev(K, (size_t) active_slots * SLOTST);
+                K.stbak = dev(K, (size_t) active_slots * SLOTST);
+                K.stsnap = dev(K, (size_t) active_slots * SLOTST);
+                K.hist = dev(K, (size_t) active_slots * HISTS);
             }
             K.sk[s] = K.stbuf + (size_t) s * SLOTST;
             K.sv[s] = K.sk[s] + 3 * KVC;
@@ -1040,7 +1142,10 @@ struct Engine {
         CK(cudaMemset(K.dtok, 0, 4));
     }
 
-    Engine(const std::string& path, int ctx_, const std::string& mtp = "") : g(path), ctx(ctx_) {
+    Engine(const std::string& path, int ctx_, const std::string& mtp = "", int passes = NPASS,
+           const std::string& draft_vocab = "")
+        : schedule{NPHYS, LS, LE, passes}, layer_steps(compile_layer_steps(schedule)),
+          active_slots(layer_steps.count), g(path), ctx(ctx_) {
         ds_ring = getenv("INK2_DS_RING") ? atoi(getenv("INK2_DS_RING")) != 0 : (NC == 1 || ctx > 65536);   // p14 (p33: always with one card)
         kv8 = getenv("INK2_KV8") ? atoi(getenv("INK2_KV8")) != 0 : ctx > 262144;   // p18
         if (getenv("INK2_KV8_F16")) kv8_f16 = std::max(0, atoi(getenv("INK2_KV8_F16")));
@@ -1051,23 +1156,28 @@ struct Engine {
             const double mb = getenv("INK2_PF_SMB") ? atof(getenv("INK2_PF_SMB")) : NC == 1 ? 100.0 : (ctx <= 98304 ? 1100.0 : ctx <= 196608 ? 450.0 : 220.0);   // p31
             while (pf_qs_full > 64 && 3.0 * pf_qs_full * (ctx + pf_qs_full) * 4 > mb * 1048576.0) pf_qs_full /= 2;
         }
-        const std::string a = "inkling2_loop.";
-        if (g.s("general.architecture") != "inkling2_loop" || g.i(a + "block_count") != NPHYS || g.i(a + "embedding_length") != N ||
-            g.i(a + "expert_count") != NE || g.i(a + "expert_used_count") != TOPK || g.i(a + "expert_feed_forward_length") != FF ||
-            g.i(a + "loop.start") != LS || g.i(a + "loop.end") != LE || g.i(a + "loop.count") != NPASS || g.i(a + "vocab_size") != NV ||
-            g.i(a + "vocab_size_unpadded") != NVU || g.i(a + "attention.sliding_window") != SWA ||
-            g.i(a + "attention.relative_extent") != EXT || g.i(a + "attention.relative_length") != NREL ||
-            g.i(a + "attn_res.block_size") != BLK || g.i(a + "shortconv.l_cache") != NCONV || g.i(a + "loop.gate_rank") != RANK)
+        const auto model = scream::inkling::read_gguf_geometry(g.s("general.architecture"),
+            scream::inkling::GgufFields::v1, false, std::nullopt,
+            [&](const std::string& key, bool integral) -> std::optional<double> {
+                if (!g.has(key)) return std::nullopt;
+                return integral ? static_cast<double>(g.i(key)) : g.f(key);
+            });
+        if (model.loop.physical_layers != NPHYS || model.hidden != N || model.experts != NE ||
+            model.experts_per_token != TOPK || model.expert_width != FF || model.loop.core_begin != LS ||
+            model.loop.core_end != LE || model.loop.passes != NPASS || model.padded_vocabulary != NV ||
+            model.vocabulary != NVU || model.sliding_window != SWA || model.relative_extent != EXT ||
+            model.relative_width != NREL || model.residual_block_layers != BLK ||
+            model.convolution_width != NCONV || model.gate_rank != RANK)
             throw std::runtime_error("geometry differs from v1's constants");
-        eps = (float) g.f(a + "attention.layer_norm_rms_epsilon");
-        qk_clip = (float) g.f(a + "attention.qk_clip");
-        rel_clip_thr = (float) g.f(a + "attention.relative_clip");
-        log_alpha = (float) g.f(a + "attention.log_scale_alpha");
-        log_floor = (float) g.i(a + "attention.log_scale_floor");
-        situ_b = (float) g.f(a + "activation.situ_beta");
-        situ_lb = (float) g.f(a + "activation.situ_linear_beta");
-        wscale = (float) g.f(a + "expert_weights_scale");
-        softcap = (float) g.f(a + "final_logit_softcapping");
+        eps = model.rms_epsilon;
+        qk_clip = model.qk_clip;
+        rel_clip_thr = model.relative_clip;
+        log_alpha = model.log_scale_alpha;
+        log_floor = static_cast<float>(model.log_scale_floor);
+        situ_b = model.gate_softcap;
+        situ_lb = model.up_softcap;
+        wscale = model.route_scale;
+        softcap = model.logit_softcap;
         tok = &g.t("token_embd.weight");
         if (tok->type != G_Q8_0) throw std::runtime_error("token_embd is not Q8_0");
         int ndev = 0;
@@ -1077,22 +1187,24 @@ struct Engine {
             cards[c].dev = c;
             cards[c].c = c;
         }
+        const auto cleanup = [](Engine* engine) { engine->release_resources(); };
+        std::unique_ptr<Engine, decltype(cleanup)> rollback(this, cleanup);
         const double t0 = now_s();
         each_card([&](int c) { load_card(cards[c]); });
         for (int c = 0; c < NC; ++c) {
-            for (int p = 0; p < 2; ++p) CK(cudaHostAlloc((void**) &X.buf[c][p], (size_t) MAXT * N * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            for (int p = 0; p < 2; ++p) alloc_pinned(X.buf[c][p], (size_t) MAXT * N * 4, cudaHostAllocMapped | cudaHostAllocPortable);
             unsigned* f = nullptr;
-            CK(cudaHostAlloc((void**) &f, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+            alloc_pinned(f, 64, cudaHostAllocMapped | cudaHostAllocPortable);
             *f = 0;
             X.flag[c] = f;
             for (int p = 0; p < 2; ++p) {   // p52
-                CK(cudaHostAlloc((void**) &X.ll[c][p], (size_t) MAXT * N * 8, cudaHostAllocMapped | cudaHostAllocPortable));
+                alloc_pinned(X.ll[c][p], (size_t) MAXT * N * 8, cudaHostAllocMapped | cudaHostAllocPortable);
                 std::memset(X.ll[c][p], 0, (size_t) MAXT * N * 8);
             }
         }
-        CK(cudaHostAlloc((void**) &h_logits, (size_t) MAXT * NV * 4, cudaHostAllocPortable));
-        CK(cudaHostAlloc((void**) &h_amv2, (size_t) NC * MAXT * 4, cudaHostAllocPortable));   // p47
-        CK(cudaHostAlloc((void**) &h_ami2, (size_t) NC * MAXT * 4, cudaHostAllocPortable));
+        alloc_pinned(h_logits, (size_t) MAXT * NV * 4, cudaHostAllocPortable);
+        alloc_pinned(h_amv2, (size_t) NC * MAXT * 4, cudaHostAllocPortable);   // p47
+        alloc_pinned(h_ami2, (size_t) NC * MAXT * 4, cudaHostAllocPortable);
         each_card([&](int c) {
             CK(cudaSetDevice(cards[c].dev));
             cards[c].amv_r = (float*) alloc(cards[c], MAXT * 4);
@@ -1105,9 +1217,9 @@ struct Engine {
         if (getenv("INK2_PF_OFF")) pf_min = 1 << 30;
         if (!ilv && (pf_deq || stare || rows2 || getenv("INK2_ROWS3")))
             throw std::runtime_error("INK2_PF_DEQ / INK2_STARE / INK2_ROWS2 / INK2_ROWS3 read interleaved experts: add INK2_FP4_ILV=1");
-        CK(cudaHostAlloc((void**) &h_x0, (size_t) std::max(MAXT, pfc) * N * 4, cudaHostAllocPortable));
-        CK(cudaHostAlloc((void**) &h_pos, (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
-        CK(cudaHostAlloc((void**) &h_tau, (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
+        alloc_pinned(h_x0, (size_t) std::max(MAXT, pfc) * N * 4, cudaHostAllocPortable);
+        alloc_pinned(h_pos, (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable);
+        alloc_pinned(h_tau, (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable);
         for (int c = 0; c < NC; ++c) pf_rec[c] = 0;
         for (int z = 0; z < Card::ZMAX; ++z)
             for (int c = 0; c < NC; ++c) zrec[z][c] = 0;
@@ -1120,36 +1232,35 @@ struct Engine {
             each_card([&](int c) { alloc_pf(cards[c]); });
         }
         if (!mtp.empty()) {   // p6
-            dsg = new GgufMin(mtp);
+            dsg = std::make_unique<GgufMin>(mtp);
             if (dsg->has("dflash.selector_rank")) {   // p74: DFlash 2
-                d2_init();
+                d2_init(!draft_vocab.empty());
             } else {
             if (dsg->s("general.architecture") != "dflash" || dsg->i("dflash.block_size") != DBLK || dsg->i("dflash.block_count") != DSL)
                 throw std::runtime_error("the drafter is not Inkling 2's DSpark");
-            if (!g_draft_vocab.empty()) {   // p13: card c takes the c-th half of the (sorted) draft vocabulary
-                FILE* f = std::fopen(g_draft_vocab.c_str(), "rb");
+            if (!draft_vocab.empty()) {   // p13: card c takes the c-th half of the (sorted) draft vocabulary
+                FileHandle f(std::fopen(draft_vocab.c_str(), "rb"));
                 int32_t n = 0;
-                if (!f || std::fread(&n, 4, 1, f) != 1 || n <= 1) throw std::runtime_error("draft vocab: " + g_draft_vocab);
+                if (!f || std::fread(&n, 4, 1, f.get()) != 1 || n <= 1) throw std::runtime_error("draft vocab: " + draft_vocab);
                 std::vector<int> ids(n);
-                if (std::fread(ids.data(), 4, n, f) != (size_t) n) throw std::runtime_error("draft vocab: " + g_draft_vocab);
-                std::fclose(f);
+                if (std::fread(ids.data(), 4, n, f.get()) != (size_t) n) throw std::runtime_error("draft vocab: " + draft_vocab);
                 std::sort(ids.begin(), ids.end());
                 for (int c = 0; c < NC; ++c) dvmap[c].assign(ids.begin() + (size_t) c * n / NC, ids.begin() + (size_t) (c + 1) * n / NC);
             }
             each_card([&](int c) { ds_load(cards[c]); });
-            if (!g_draft_vocab.empty()) {
+            if (!draft_vocab.empty()) {
                 auto pick = [&](int c) {   // own threads: both() needs card 1's worker, which starts after the constructor
                     CK(cudaSetDevice(cards[c].dev));
                     vt[c] = "drafter-vocab";
                     cards[c].D.dvout = q8_pick(cards[c], "output.weight", dvmap[c]);
                 };
                 each_card(pick);
-                std::fprintf(stderr, "ink2_v1: drafter vocabulary %zu + %zu tokens (%s)\n", dvmap[0].size(), NC > 1 ? dvmap[NC - 1].size() : 0, g_draft_vocab.c_str());
+                std::fprintf(stderr, "ink2_v1: drafter vocabulary %zu + %zu tokens (%s)\n", dvmap[0].size(), NC > 1 ? dvmap[NC - 1].size() : 0, draft_vocab.c_str());
             }
-            CK(cudaHostAlloc((void**) &h_amv_pinned, NC * 4, cudaHostAllocPortable));
-            CK(cudaHostAlloc((void**) &h_ams_pinned, NC * 4, cudaHostAllocPortable));
-            CK(cudaHostAlloc((void**) &h_ami_pinned, NC * 4, cudaHostAllocPortable));
-            CK(cudaHostAlloc((void**) &h_prev_pinned, NC * 4, cudaHostAllocPortable));
+            alloc_pinned(h_amv_pinned, NC * 4, cudaHostAllocPortable);
+            alloc_pinned(h_ams_pinned, NC * 4, cudaHostAllocPortable);
+            alloc_pinned(h_ami_pinned, NC * 4, cudaHostAllocPortable);
+            alloc_pinned(h_prev_pinned, NC * 4, cudaHostAllocPortable);
             ds_on = true;
             }
         }
@@ -1164,9 +1275,9 @@ struct Engine {
                 zip = 0;
             } else {
                 for (int z = 1; z < zip; ++z) {
-                    CK(cudaHostAlloc((void**) &h_x0z[z], (size_t) std::max(MAXT, pfc) * N * 4, cudaHostAllocPortable));
-                    CK(cudaHostAlloc((void**) &h_posz[z], (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
-                    CK(cudaHostAlloc((void**) &h_tauz[z], (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
+                    alloc_pinned(h_x0z[z], (size_t) std::max(MAXT, pfc) * N * 4, cudaHostAllocPortable);
+                    alloc_pinned(h_posz[z], (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable);
+                    alloc_pinned(h_tauz[z], (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable);
                     h_rawz[z].assign((size_t) 1 << 16, 0);
                 }
                 each_card([&](int c) { zip_alloc(cards[c]); });
@@ -1175,6 +1286,7 @@ struct Engine {
                 for (int c = 1; c < NC; ++c) left = std::min(left, spare[c]);
                 if (left < 0) {
                     each_card([&](int c) { zip_free(cards[c]); });
+                    zip_inputs.clear();
                     std::fprintf(stderr, "ink2_v1: INK2_PF_ZIP off: its buffers took more than the %lld MiB to spare beside the experts\n", sp >> 20);
                     zip = 0;
                 } else {
@@ -1197,7 +1309,7 @@ struct Engine {
         if (rd_any()) {   // p84
             std::string ks;
             for (int i = 0; i < NPASS; ++i) ks += (i ? "," : "") + std::to_string(rd_k[i]);
-            std::fprintf(stderr, "ink2_v1: lighter reading (INK2_READ_EXPERTS, lossy): experts a loop pass %s, the prompt's last %d tokens in full\n",
+            std::fprintf(stderr, "ink2_v1: lighter reading (INK2_READ_EXPERTS, lossy): experts a loop pass %s, new rows in the prompt's last %d positions in full\n",
                          ks.c_str(), rd_exact);
         }
         std::fprintf(stderr, "ink2_v1: loaded in %.1f s, VRAM %.2f / %.2f GiB, ctx %d, reading chunk %d\n", now_s() - t0,
@@ -1213,11 +1325,23 @@ struct Engine {
                 done.fetch_add(1, std::memory_order_release);
             }
         });
+        rollback.release();
     }
     ~Engine() {
         quit = true;
         go.fetch_add(1);
         if (w1.joinable()) w1.join();
+        release_resources();
+    }
+    void release_resources() noexcept {
+        const int previous_device = scream::current_cuda_device();
+        for (Card& card : cards) {
+            if (card.st && cudaSetDevice(card.dev) == cudaSuccess) cudaDeviceSynchronize();
+        }
+        for (Card& card : cards) card.zip_resources.clear();
+        zip_inputs.clear();
+        resources.clear();
+        if (previous_device >= 0) cudaSetDevice(previous_device);
     }
     void both(std::function<void(int)> f) {   // f(0) here and f(1) on card 1's thread, at the same time
         if (NC == 1) {   // p30
@@ -1594,8 +1718,6 @@ struct Engine {
             // p18: the parts wholly below f0 (f16 rows) by the f16 kernel, as in the 256k profile; the int8 one only from there
             const int kcb = big ? 128 : KC2, npf = !q8k ? np : (q8.k || q8.v) ? std::min(np, q8.f0 / kcb) : np;
             // p38: a window's rows side by side in grid x (they read the same keys at the same time: L2); INK2_ATT_ROWS=0 the old grid
-            static const bool att_rows = !getenv("INK2_ATT_ROWS") || atoi(getenv("INK2_ATT_ROWS")) != 0;
-            static const bool att_pv = !getenv("INK2_ATT_PV") || atoi(getenv("INK2_ATT_PV")) != 0;   // p70: int8 parts' V from shared memory
             const int nt = att_rows ? T : 1;
             const dim3 g16(npf * nt, NKV_C, T / nt), g8((np - npf) * nt, NKV_C, T / nt);
             if (att_w && L.full && T >= 2 && np >= att_w_min) {   // p61: 2 or 4 rows of the window a block, K and V read once
@@ -1648,27 +1770,26 @@ struct Engine {
         if (T == 1 && !stare) gemv8_t1(K, L.wo, K.ao, segs({{N, K.ab}}));
         else if (fzT) gemv8_t1T(K, L.wo, K.ao, QC, segs1(N, K.ab), T);   // p6c
         else gemv8(K, L.wo, K.ao, QC, K.ab, N, T);
-        const int ip = slot < NPHYS ? slot : LS + (slot - NPHYS) % NCORE;
         if (fz) {   // p4e: the exchange, the post-convolution and the residual (or the block push) in one block
             const unsigned xi = K.xidx++;
             const int par = xi & 1;
             if (T > 1)
                 k_xchg_convT<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi,
                                                    c, K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
-                                                   ip % BLK == 0 ? K.B[K.nb++] : nullptr, hk ? hk + (size_t) 2 * MAXT * KVC : nullptr, T, K.F2);
+                                                   p % BLK == 0 ? K.B[K.nb++] : nullptr, hk ? hk + (size_t) 2 * MAXT * KVC : nullptr, T, K.F2);
             else if (xll && NC > 1)   // p52
                 k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.ll[c][par], X.ll[oc][par], K.dtok, xi, c, K.sa[slot], L.a_pconv,
-                                                     1.0f / sqrtf(NCONV + 1.0f), K.cur, ip % BLK == 0 ? K.B[K.nb++] : nullptr);
+                                                     1.0f / sqrtf(NCONV + 1.0f), K.cur, p % BLK == 0 ? K.B[K.nb++] : nullptr);
             else
             k_xchg_conv<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi, c,
                                               K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
-                                              ip % BLK == 0 ? K.B[K.nb++] : nullptr);
+                                              p % BLK == 0 ? K.B[K.nb++] : nullptr);
         } else {
         xch(K, K.ab, T_N);
         if (K.keep_hist)
             CK(cudaMemcpyAsync(K.hist + (size_t) slot * HISTS + (size_t) 2 * MAXT * KVC, K.ab, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, K.st));
         k_conv<<<(N + 127) / 128, 128, 0, K.st>>>(K.ab, N, K.sa[slot], L.a_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), K.A, T);
-        if (ip % BLK == 0) {
+        if (p % BLK == 0) {
             copy(K, K.B[K.nb++], K.cur, T);
             copy(K, K.cur, K.A, T);
         } else {
@@ -1683,11 +1804,17 @@ struct Engine {
             f = K.F2;
         }
         rms(K, f, L.ffn_norm, K.FN, T, eps);
+        const bool cache_in_router = NC == 1 && T == 1 && fz && !(f2 & 8) && L.ec.nfill;
         const bool f2r = (f2 & 8) && fz;   // p22: the router's rows and the routing in one launch
         if (f2r) k_route2<<<NE, 256, 0, K.st>>>(L.gate_inp, K.FN, K.lg, T, L.probs_b, wscale, K.topi, K.topw, K.jobs);
         else if (stare) gemv32(K, L.gate_inp, NE, N, K.FN, N, K.lg, NE, T);
         else k_gemv32_rows<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);
         if (f2r) {
+#if INK2_NC == 1
+        } else if (cache_in_router) {
+            k_route_jobs_cached<<<1, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw, K.jobs,
+                                                   L.ec, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
+#endif
         } else if (fz) {
             k_route_jobs<<<T, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw, K.jobs);
         } else {
@@ -1701,16 +1828,17 @@ struct Engine {
         }
         const int nj = T * TOPK;
         if (L.ec.nfill) {   // p32: picked RAM experts into the layer's cache (the tables then point there; p34: or the scratch)
-            k_cache_assign<<<1, 32, 0, K.st>>>(L.ec, K.topi, nj, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
+            if (!cache_in_router)
+                k_cache_assign<<<1, 32, 0, K.st>>>(L.ec, K.topi, nj, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
             k_cache_fill<<<dim3(32, nj), 256, 0, K.st>>>(L.ec);
         }
-        if (g_rtrace) {   // p31: the writing path's routing, a line a slot: slot T e e e ...
+        if (std::FILE* trace = routing_trace.get()) {   // p31: the writing path's routing, a line a slot: slot T e e e ...
             CK(cudaStreamSynchronize(K.st));
             int ti[MAXT * TOPK];
             CK(cudaMemcpy(ti, K.topi, (size_t) nj * 4, cudaMemcpyDeviceToHost));
-            std::fprintf(g_rtrace, "%d %d", slot, T);
-            for (int i = 0; i < nj; ++i) std::fprintf(g_rtrace, " %d", ti[i]);
-            std::fprintf(g_rtrace, "\n");
+            std::fprintf(trace, "%d %d", slot, T);
+            for (int i = 0; i < nj; ++i) std::fprintf(trace, " %d", ti[i]);
+            std::fprintf(trace, "\n");
         }
         const int* perm = nullptr;
         if (T > 1 && fz && perm_on) {   // p11: a window's jobs in the kernels' block order by expert
@@ -1808,7 +1936,7 @@ struct Engine {
         CK(cudaSetDevice(K.dev));
         vt[K.c] = "drafter";
         DSW& D = K.D;
-        GgufMin* G = dsg;
+        GgufMin* G = dsg.get();
         for (int il = 0; il < DSL; ++il) {
             const std::string b = "blk." + std::to_string(il) + ".";
             D.wq[il] = q8(K, b + "attn_q.weight", 0, -1, 0, -1, G);
@@ -1912,7 +2040,7 @@ struct Engine {
         int hp[DBLK];
         for (int i = 0; i < DBLK; ++i) hp[i] = P + i;
         CK(cudaMemcpyAsync(D.bpos, hp, R * sizeof(int), cudaMemcpyHostToDevice, K.st));
-        CK(cudaMemcpyAsync(K.x0, h_x0, (size_t) N * 4, cudaMemcpyHostToDevice, K.st));   // the anchor's embedding row (embed(0, a))
+        CK(cudaMemcpyAsync(K.x0, h_x0, (size_t) N * 4, cudaMemcpyHostToDevice, K.st));   // the anchor's embedding row
         k_rms<<<1, 256, 0, K.st>>>(K.x0, N, K.tok_norm, D.x, N, N, eps);
         for (int i = 1; i < R; ++i) CK(cudaMemcpyAsync(D.x + (size_t) i * N, D.mask, N * 4, cudaMemcpyDeviceToDevice, K.st));
         for (int il = 0; il < DSL; ++il) {
@@ -1971,6 +2099,7 @@ struct Engine {
     std::vector<int> dvmap[NC];      // p13: the draft vocabulary's ids of each card's head rows (empty = the whole vocabulary)
     // p12: drafts stop at the first one whose probability is below this (FNX_DRAFT_MIN_P in Flash-Next); 0 = off
     float ds_pmin = getenv("INK2_DS_PMIN") ? (float) atof(getenv("INK2_DS_PMIN")) : 0.7f;   // 21. 11.: 0.7 best of 0 / 0.3 / 0.5 / 0.7
+    const int ds_rows = getenv("INK2_DS_ROWS") ? atoi(getenv("INK2_DS_ROWS")) : 1;   // p10: minimum rows, or the full block when zero
     int* h_ami_pinned = nullptr;
     int* h_prev_pinned = nullptr;
     // up to k drafts after the anchor (the pending token at position P = n_past)
@@ -1978,10 +2107,9 @@ struct Engine {
         std::vector<int> d;
         if (!ds_on || k <= 0 || n_past + DBLK > ctx) return d;
         k = std::min(k, DBLK - 1);
-        (void) embed(0, anchor);
+        (void) embed_row(h_x0, anchor);
         const int P = n_past;
-        static const int rows_env = getenv("INK2_DS_ROWS") ? atoi(getenv("INK2_DS_ROWS")) : 1;   // p10: k + 1 rows (21. 11.: drafter 4.9 -> 3.2 ms a round, same acceptance); 0 = the block of DBLK
-        const int R = rows_env > 0 ? std::min(DBLK, std::max(k + 1, rows_env)) : DBLK;
+        const int R = ds_rows > 0 ? std::min(DBLK, std::max(k + 1, ds_rows)) : DBLK;
         both([&](int c) { ds_block(c, 0, P, R); });
         int prev = anchor;
         for (int i = 1; i <= k; ++i) {
@@ -2003,8 +2131,8 @@ struct Engine {
     }
 
     // ------------------------------------------------------------------------------------------------ p74: the DFlash 2 drafter
-    void d2_init() {   // the file's geometry, both cards, the mask token's row, the host's buffers
-        GgufMin* G = dsg;
+    void d2_init(bool has_draft_vocab) {   // the file's geometry, both cards, the mask token's row, the host's buffers
+        GgufMin* G = dsg.get();
         auto need = [](bool ok, const char* what) {
             if (!ok) throw std::runtime_error(std::string("DFlash 2: ") + what);
         };
@@ -2026,9 +2154,9 @@ struct Engine {
              "the codebooks are not BF16 [vocabulary][256]");
         d2_A = (const uint16_t*) a.data;
         d2_B = (const uint16_t*) b.data;
-        if (!g_draft_vocab.empty()) std::fprintf(stderr, "ink2_v1: --draft-vocab is for DSpark only (DFlash 2 reads the whole vocabulary)\n");
+        if (has_draft_vocab) std::fprintf(stderr, "ink2_v1: --draft-vocab is for DSpark only (DFlash 2 reads the whole vocabulary)\n");
         each_card([&](int c) { d2_load(cards[c]); });
-        (void) embed(0, d2_mask);   // rms(tok_embd[mask]) * tok_norm, as the anchor's row (fix 3)
+        (void) embed_row(h_x0, d2_mask);   // rms(tok_embd[mask]) * tok_norm, as the anchor's row (fix 3)
         each_card([&](int c) {
             Card& K = cards[c];
             CK(cudaSetDevice(K.dev));
@@ -2036,9 +2164,9 @@ struct Engine {
             k_rms<<<1, 256, 0, K.st>>>(K.D2.mrow, N, K.tok_norm, K.D2.mrow, N, N, eps);
             CK(cudaStreamSynchronize(K.st));
         });
-        CK(cudaHostAlloc((void**) &h_d2v, (size_t) NC * DBLK * D2K * 4, cudaHostAllocPortable));
-        CK(cudaHostAlloc((void**) &h_d2i, (size_t) NC * DBLK * D2K * 4, cudaHostAllocPortable));
-        CK(cudaHostAlloc((void**) &h_d2g, (size_t) DBLK * D2R * 4, cudaHostAllocPortable));
+        alloc_pinned(h_d2v, (size_t) NC * DBLK * D2K * 4, cudaHostAllocPortable);
+        alloc_pinned(h_d2i, (size_t) NC * DBLK * D2K * 4, cudaHostAllocPortable);
+        alloc_pinned(h_d2g, (size_t) DBLK * D2R * 4, cudaHostAllocPortable);
         d2_on = true;
         std::fprintf(stderr, "ink2_v1: drafter DFlash 2, %d rows a block, q threshold %.2f\n", d2_rows, d2_qmin);
     }
@@ -2046,7 +2174,7 @@ struct Engine {
         CK(cudaSetDevice(K.dev));
         vt[K.c] = "drafter";
         D2W& D = K.D2;
-        GgufMin* G = dsg;
+        GgufMin* G = dsg.get();
         if (pf_min < (1 << 30) && K.L[5].cat.rows < N) throw std::runtime_error("DFlash 2: P.Wf holds no 2304 x 2304 block of fc");
         D.fc = q8(K, "fc.weight", 0, -1, 0, -1, G);
         D.selh = q8(K, "selector_hidden.weight", 0, -1, 0, -1, G);
@@ -2243,7 +2371,7 @@ struct Engine {
         std::vector<int> d;
         if (!d2_on || k <= 0 || n_past + DBLK > ctx) return d;
         k = std::min(k, DBLK - 1);
-        (void) embed(0, anchor);
+        (void) embed_row(h_x0, anchor);
         const int P = n_past, R = std::max(k + 1, d2_rows);
         both([&](int c) { d2_block(c, P, R); });
         int prev = anchor;
@@ -2338,6 +2466,7 @@ struct Engine {
         const size_t C = pfc, CN = C * N;
         P.C = pfc;
         if (cublasCreate(&P.cb) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasCreate");
+        resources.own_on_device(K.dev, [handle = P.cb] { cublasDestroy(handle); });
         cublasSetStream(P.cb, K.st);
         P.x0 = dev(K, CN);
         P.cur = dev(K, CN);
@@ -2448,28 +2577,28 @@ struct Engine {
             const int want = numa == 0 ? -1 : card_node(numa == 2 && NC == 2 ? cards[NC - 1 - K.c].dev : K.dev);
             NodeBind nb(want);
             for (int i = 0; i < 2; ++i) {
-                CK(cudaHostAlloc((void**) &P.hbuf[i], CN * 4, cudaHostAllocPortable));
-                CK(cudaEventCreateWithFlags(&P.ev[i], cudaEventDisableTiming));
-                for (int j = 0; j < PFB::XS_MAX; ++j) CK(cudaEventCreateWithFlags(&P.evd[i][j], cudaEventDisableTiming));
+                alloc_pinned(P.hbuf[i], CN * 4, cudaHostAllocPortable);
+                create_event(K, P.ev[i]);
+                for (int j = 0; j < PFB::XS_MAX; ++j) create_event(K, P.evd[i][j]);
             }
             if (NC == 2)
                 std::fprintf(stderr, "ink2_v1: card %d (node %d): its reading exchange buffers on nodes %d %d (INK2_NUMA %d)\n", K.c,
                              card_node(K.dev), page_node(P.hbuf[0]), page_node(P.hbuf[1]), numa);
         }
-        for (int j = 0; j < PFB::XS_MAX; ++j) CK(cudaEventCreateWithFlags(&P.evp[j], cudaEventDisableTiming));
-        CK(cudaEventCreateWithFlags(&P.evh, cudaEventDisableTiming));
-        CK(cudaStreamCreateWithFlags(&P.sd, cudaStreamNonBlocking));   // p19d
-        CK(cudaStreamCreateWithFlags(&P.sh, cudaStreamNonBlocking));
+        for (int j = 0; j < PFB::XS_MAX; ++j) create_event(K, P.evp[j]);
+        create_event(K, P.evh);
+        create_stream(K, P.sd);   // p19d
+        create_stream(K, P.sh);
         if (NC == 1) {   // p31: the RAM experts' staging (both buffers at least one Q8 gate_up half)
             P.stg_bytes = (size_t) (getenv("INK2_1C_STAGE_MB") ? atoll(getenv("INK2_1C_STAGE_MB")) : 64LL) << 20;
             P.stg_bytes = std::max(P.stg_bytes, (size_t) 2 * FF_C * N + (size_t) 2 * FF_C * (N / 32) * 2);
             for (int i = 0; i < 2; ++i) {
                 P.stg[i] = (uint8_t*) alloc(K, P.stg_bytes);
-                CK(cudaEventCreateWithFlags(&P.evS[i], cudaEventDisableTiming));
-                CK(cudaEventCreateWithFlags(&P.evU[i], cudaEventDisableTiming));
+                create_event(K, P.evS[i]);
+                create_event(K, P.evU[i]);
             }
             P.d_stab = (const uint8_t**) alloc(K, (size_t) 2 * NE * NE * sizeof(void*));
-            CK(cudaHostAlloc((void**) &P.h_stab, (size_t) 2 * NE * NE * sizeof(void*), cudaHostAllocPortable));
+            alloc_pinned(P.h_stab, (size_t) 2 * NE * NE * sizeof(void*), cudaHostAllocPortable);
         }
         P.h_cnt.resize(NE);
         P.h_offs.resize(NE + 1);
@@ -2565,25 +2694,31 @@ struct Engine {
         A.tau = P.tau; A.pos = P.pos; A.pfeat = K.D.pfeat;
         for (int i = 0; i < MAXB; ++i) A.B[i] = P.B[i];
         for (int i = 0; i < 2; ++i) A.hbuf[i] = P.hbuf[i];
+        auto* owner = &K.zip_resources;
         for (int z = 1; z < zip; ++z) {
             ZCtx& B = K.Z[z];
-            B.cur = dev(K, CN); B.prel = dev(K, CN); B.bankS = dev(K, CN); B.bankO = dev(K, CN); B.ms3 = dev(K, CN);
-            B.ab = B.MO = dev(K, CN);   // one buffer: ab is used up (the convolution) before the experts' sum is made
-            B.tau = dev(K, C); B.pos = (int*) alloc(K, C * 4);
-            B.pfeat = K.D.pfeat ? dev(K, 4 * CN) : nullptr;
-            for (int i = 0; i < MAXB; ++i) B.B[i] = dev(K, CN);
+            B.cur = dev(K, CN, owner);
+            B.prel = dev(K, CN, owner);
+            B.bankS = dev(K, CN, owner);
+            B.bankO = dev(K, CN, owner);
+            B.ms3 = dev(K, CN, owner);
+            B.ab = B.MO = dev(K, CN, owner);   // one buffer: ab is used up (the convolution) before the experts' sum is made
+            B.tau = dev(K, C, owner);
+            B.pos = static_cast<int*>(alloc(K, C * sizeof(int), owner));
+            B.pfeat = K.D.pfeat ? dev(K, 4 * CN, owner) : nullptr;
+            for (int i = 0; i < MAXB; ++i) B.B[i] = dev(K, CN, owner);
             const int numa = getenv("INK2_NUMA") ? atoi(getenv("INK2_NUMA")) : 1;   // p41's placement for these exchange buffers too
             NodeBind nb(numa == 0 ? -1 : card_node(numa == 2 && NC == 2 ? cards[NC - 1 - K.c].dev : K.dev));
-            for (int i = 0; i < 2; ++i) CK(cudaHostAlloc((void**) &B.hbuf[i], CN * 4, cudaHostAllocPortable));
+            for (int i = 0; i < 2; ++i) alloc_pinned(B.hbuf[i], CN * 4, cudaHostAllocPortable, owner);
         }
         for (int z = 0; z < zip; ++z) {
             ZCtx& Z = K.Z[z];
             for (int j = 0; j < PFB::XS_MAX; ++j) {
-                CK(cudaEventCreateWithFlags(&Z.evp[j], cudaEventDisableTiming));
-                for (int i = 0; i < 2; ++i) CK(cudaEventCreateWithFlags(&Z.evd[i][j], cudaEventDisableTiming));
+                create_event(K, Z.evp[j], owner);
+                for (int i = 0; i < 2; ++i) create_event(K, Z.evd[i][j], owner);
             }
-            CK(cudaEventCreateWithFlags(&Z.evh, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&Z.evb, cudaEventDisableTiming));
+            create_event(K, Z.evh, owner);
+            create_event(K, Z.evb, owner);
         }
         vt[K.c] = "other";
     }
@@ -2592,15 +2727,11 @@ struct Engine {
         const size_t C = pfc, CN = C * N;
         for (int z = 1; z < zip; ++z) {
             ZCtx& B = K.Z[z];
-            for (float* q : {B.cur, B.prel, B.bankS, B.bankO, B.ms3, B.ab, B.tau, B.pfeat})
-                if (q) CK(cudaFree(q));
-            CK(cudaFree(B.pos));
-            for (int i = 0; i < MAXB; ++i) CK(cudaFree(B.B[i]));
-            for (int i = 0; i < 2; ++i) CK(cudaFreeHost(B.hbuf[i]));
             const size_t b = ((B.pfeat ? 14 : 10) * CN + 2 * C) * 4;
             K.vram -= b;
             vtag[K.c]["reading-zip"] -= b;
         }
+        K.zip_resources.clear();
     }
     void zip_load(Card& K, int id) {   // P points at chunk id's buffers
         PFB& P = K.P;
@@ -3083,8 +3214,7 @@ struct Engine {
         if (part == 1) zx_add(K);
         if (part < 0 || part == 1) {
         conv_pf(K, P.ab, N, K.sa[slot], L.a_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), P.A, C);
-        const int ip = slot < NPHYS ? slot : LS + (slot - NPHYS) % NCORE;
-        if (ip % BLK == 0) {
+        if (p % BLK == 0) {
             CK(cudaMemcpyAsync(P.B[K.nb++], P.cur, CN * 4, cudaMemcpyDeviceToDevice, K.st));
             CK(cudaMemcpyAsync(P.cur, P.A, CN * 4, cudaMemcpyDeviceToDevice, K.st));
         } else {
@@ -3125,32 +3255,34 @@ struct Engine {
     // first chunk's step, the next chunk's same step, ... then everyone's next step. A later chunk's layer k comes after the
     // earlier chunks' layer k (their cache rows and convolution states), and each chunk's own steps keep pf_card's order, so
     // every value is the one pf_card gives chunk after chunk
-    struct PfRun { int C, p0; bool last; int nprel; const float* hx0; const int* hpos; const float* htau; const char* hraw; };
-    static constexpr int NLAY = LS + NPASS * NCORE + (NPHYS - LE);   // a chunk's layers in order (= NSLOT)
-    static void pf_layer_of(int k, int& p, int& slot, bool& loop) {
-        if (k < LS) {
-            p = slot = k;
-            loop = false;
-        } else if (k < LS + NPASS * NCORE) {
-            const int pass = (k - LS) / NCORE, ip = LS + (k - LS) % NCORE;
-            p = ip;
-            slot = pass == 0 ? ip : NPHYS + (pass - 1) * NCORE + (ip - LS);
-            loop = pass > 0;
-        } else {
-            p = slot = LE + (k - LS - NPASS * NCORE);
-            loop = false;
-        }
+    struct PfRun { int C, p0; bool last; DepthPass depth; const float* hx0; const int* hpos; const float* htau; const char* hraw; };
+    template <typename State, typename Copy>
+    static void begin_layer_pass(State& state, bool repeated, int& blocks, DepthPass& depth, Copy&& copy_rows) {
+        depth.begin(repeated, blocks, [&](int) {
+            copy_rows(state.prel, state.cur);
+        }, [&](auto bank) {
+            // The compiled Mini residual geometry has one bank block per pass.
+            copy_rows(state.bankS, state.B[bank.begin]);
+            copy_rows(state.bankO, state.cur);
+        }, [&](int prelude_blocks) {
+            copy_rows(state.cur, state.prel);
+            blocks = prelude_blocks;
+        });
     }
-    void pf_step(int c, PfRun& R, int i) {   // step i of 0 .. 2 NLAY
+    static void begin_prefill_pass(Card& K, bool repeated, int C, DepthPass& depth) {
+        const size_t bytes = (size_t) C * N * sizeof(float);
+        begin_layer_pass(K.P, repeated, K.nb, depth, [&](float* dst, const float* src) {
+            CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, K.st));
+        });
+    }
+    void pf_step(int c, PfRun& R, int i) {   // step i of 0 .. 2 * active_slots
         Card& K = cards[c];
         PFB& P = K.P;
         const int C = R.C;
-        const size_t CN = (size_t) C * N;
-        int p, slot;
-        bool loop;
+        const int k = i / 2;
         if (i % 2 == 1) {
-            pf_layer_of(i / 2, p, slot, loop);
-            layer_pf(K, p, slot, loop, R.p0, C, 1);
+            const LayerStep& step = layer_steps[k];
+            layer_pf(K, step.layer, step.slot, step.repeated, R.p0, C, 1);
             return;
         }
         if (i == 0) {   // pf_card's start
@@ -3162,25 +3294,16 @@ struct Engine {
             raw_rows(K, P.x0, P.cur, C, R.hraw);
             K.nb = 0;
         } else {
-            pf_layer_of(i / 2 - 1, p, slot, loop);
-            layer_pf(K, p, slot, loop, R.p0, C, 2);
+            const LayerStep& previous = layer_steps[k - 1];
+            layer_pf(K, previous.layer, previous.slot, previous.repeated, R.p0, C, 2);
         }
-        const int k = i / 2;
-        if (k == NLAY) {
+        if (k == active_slots) {
             pf_tail(c, C, R.p0, R.last);
             return;
         }
-        if (k == LS) {   // pf_card's copies between the layers
-            CK(cudaMemcpyAsync(P.prel, P.cur, CN * 4, cudaMemcpyDeviceToDevice, K.st));
-            R.nprel = K.nb;
-        } else if (k > LS && k < LS + NPASS * NCORE && (k - LS) % NCORE == 0) {
-            CK(cudaMemcpyAsync(P.bankS, P.B[R.nprel + 1], CN * 4, cudaMemcpyDeviceToDevice, K.st));
-            CK(cudaMemcpyAsync(P.bankO, P.cur, CN * 4, cudaMemcpyDeviceToDevice, K.st));
-            CK(cudaMemcpyAsync(P.cur, P.prel, CN * 4, cudaMemcpyDeviceToDevice, K.st));
-            K.nb = R.nprel;
-        }
-        pf_layer_of(k, p, slot, loop);
-        layer_pf(K, p, slot, loop, R.p0, C, 0);
+        const LayerStep& step = layer_steps[k];
+        if (step.starts_pass) begin_prefill_pass(K, step.repeated, C, R.depth);
+        layer_pf(K, step.layer, step.slot, step.repeated, R.p0, C, 0);
     }
     void pf_multi(int c, int n, const int* Cs, int p0, bool last) {   // n chunks of Cs[j] tokens from position p0 on
         Card& K = cards[c];
@@ -3188,9 +3311,9 @@ struct Engine {
         PfRun R[Card::ZMAX];
         K.zn = n;
         for (int j = 0, p = p0; j < n; p += Cs[j], ++j)
-            R[j] = PfRun{Cs[j], p, last && j == n - 1, 0, j ? h_x0z[j] : h_x0, j ? h_posz[j] : h_pos, j ? h_tauz[j] : h_tau,
+            R[j] = PfRun{Cs[j], p, last && j == n - 1, {}, j ? h_x0z[j] : h_x0, j ? h_posz[j] : h_pos, j ? h_tauz[j] : h_tau,
                          j ? h_rawz[j].data() : nullptr};
-        for (int i = 0; i <= 2 * NLAY; ++i)
+        for (int i = 0; i <= 2 * active_slots; ++i)
             for (int j = 0; j < n; ++j) {
                 zip_load(K, j);
                 pf_step(c, R[j], i);
@@ -3209,20 +3332,10 @@ struct Engine {
         k_rms<<<C, 256, 0, K.st>>>(P.x0, N, K.tok_norm, P.cur, N, N, eps);
         raw_rows(K, P.x0, P.cur, C);   // p17
         K.nb = 0;
-        const size_t CN = (size_t) C * N;
-        for (int p = 0; p < LS; ++p) layer_pf(K, p, p, false, p0, C);
-        CK(cudaMemcpyAsync(P.prel, P.cur, CN * 4, cudaMemcpyDeviceToDevice, K.st));
-        const int nprel = K.nb;
-        for (int pass = 0; pass < NPASS; ++pass) {
-            if (pass > 0) {
-                CK(cudaMemcpyAsync(P.bankS, P.B[nprel + 1], CN * 4, cudaMemcpyDeviceToDevice, K.st));
-                CK(cudaMemcpyAsync(P.bankO, P.cur, CN * 4, cudaMemcpyDeviceToDevice, K.st));
-                CK(cudaMemcpyAsync(P.cur, P.prel, CN * 4, cudaMemcpyDeviceToDevice, K.st));
-                K.nb = nprel;
-            }
-            for (int ip = LS; ip < LE; ++ip) layer_pf(K, ip, pass == 0 ? ip : NPHYS + (pass - 1) * NCORE + (ip - LS), pass > 0, p0, C);
-        }
-        for (int p = LE; p < NPHYS; ++p) layer_pf(K, p, p, false, p0, C);
+        DepthPass depth;
+        layer_steps.run([&](bool repeated) { begin_prefill_pass(K, repeated, C, depth); }, [&](const LayerStep& step) {
+            layer_pf(K, step.layer, step.slot, step.repeated, p0, C);
+        });
         pf_tail(c, C, p0, last);
         CK(cudaStreamSynchronize(K.st));
     }
@@ -3242,8 +3355,9 @@ struct Engine {
                 const size_t nv = (size_t) C * 4 * N;
                 if (!fd_dev) {
                     CK(cudaMalloc((void**) &fd_dev, (size_t) pfc * 4 * N * 2));
-                    CK(cudaHostAlloc((void**) &fd_host, (size_t) pfc * 4 * N * 2, cudaHostAllocPortable));
+                    resources.device_buffer(fd_dev, K.dev);
                 }
+                if (!fd_host) alloc_pinned(fd_host, (size_t) pfc * 4 * N * 2, cudaHostAllocPortable);
                 k_f2h43<<<(unsigned) ((nv + 255) / 256), 256, 0, K.st>>>(K.D.pfeat, fd_dev, nv);
                 CK(cudaMemcpyAsync(fd_host, fd_dev, nv * 2, cudaMemcpyDeviceToHost, K.st));
                 CK(cudaStreamSynchronize(K.st));
@@ -3269,7 +3383,9 @@ struct Engine {
     void forward_card(int c, int T, int nparts, bool all_rows) {
         Card& K = cards[c];
         CK(cudaSetDevice(K.dev));
-        if (T == 1 && !all_rows && !dumping && graf) {   // p4c: replay (or first capture) this parts bucket's graph
+        // A graph keyed by the number of parts cannot also capture the per-request trim decision.
+        if (T == 1 && !all_rows && !dumping && graf &&
+            !(rd_read && (long long) n_past + T <= rd_tail_from && rd_any())) {   // p4c: replay (or first capture) this parts bucket's graph
             auto it = K.graphs.find(nparts);
             if (it == K.graphs.end()) {
                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
@@ -3277,8 +3393,11 @@ struct Engine {
                 cudaGraph_t gr;
                 CK(cudaStreamEndCapture(K.st, &gr));
                 cudaGraphExec_t ex;
-                CK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
-                CK(cudaGraphDestroy(gr));
+                const cudaError_t instantiated = cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0);
+                const cudaError_t destroyed = cudaGraphDestroy(gr);
+                CK(instantiated);
+                resources.graph(ex, K.dev);
+                CK(destroyed);
                 it = K.graphs.emplace(nparts, ex).first;
             }
             CK(cudaGraphLaunch(it->second, K.st));
@@ -3300,22 +3419,14 @@ struct Engine {
         rms(K, K.x0, K.tok_norm, K.cur, T, eps);
         raw_rows(K, K.x0, K.cur, T);   // p17
         K.nb = 0;
-        for (int p = 0; p < LS; ++p) layer(K, p, p, false, T, nparts);
-        copy(K, K.prel, K.cur, T);
-        const int nprel = K.nb;
-        for (int pass = 0; pass < NPASS; ++pass) {
-            if (pass > 0) {
-                copy(K, K.bankS, K.B[nprel + 1], T);
-                copy(K, K.bankO, K.cur, T);
-                copy(K, K.cur, K.prel, T);
-                K.nb = nprel;
-            }
-            for (int ip = LS; ip < LE; ++ip) {
-                const int slot = pass == 0 ? ip : NPHYS + (pass - 1) * NCORE + (ip - LS);
-                layer(K, ip, slot, pass > 0, T, nparts);
-            }
-        }
-        for (int p = LE; p < NPHYS; ++p) layer(K, p, p, false, T, nparts);
+        DepthPass depth;
+        layer_steps.run([&](bool repeated) {
+            begin_layer_pass(K, repeated, K.nb, depth, [&](float* dst, const float* src) {
+                copy(K, dst, src, T);
+            });
+        }, [&](const LayerStep& step) {
+            layer(K, step.layer, step.slot, step.repeated, T, nparts);
+        });
         mix(K, states(K, K.cur), K.out_rq, 1, K.F, T);
         rms(K, K.F, K.out_norm, K.hx, T, eps);
         if (ds_on) {   // p6: the final hidden is feature 3; the drafter's caches get every row
@@ -3367,11 +3478,11 @@ struct Engine {
             t = e;
         }
     }
-    bool embed(int t, int id) {
+    bool embed_row(float* output, int id) {
         if (id >= IMG_BASE) {
             for (const auto& m : img_map)
-                if (id >= m[0] && id < m[0] + m[1]) {
-                    std::memcpy(h_x0 + (size_t) t * N, img_rows.data() + ((size_t) m[2] + (id - m[0])) * N, (size_t) N * 4);
+                if (id >= m[0] && id - m[0] < m[1]) {
+                    std::memcpy(output, img_rows.data() + ((size_t) m[2] + (id - m[0])) * N, (size_t) N * 4);
                     return true;
                 }
             throw std::runtime_error("image row without data (id " + std::to_string(id) + ")");
@@ -3379,16 +3490,22 @@ struct Engine {
         if (id < 0 || id >= NV) throw std::runtime_error("token id out of range: " + std::to_string(id));
         const size_t rb = tok->row_bytes();
         const uint8_t* row = tok->data + (size_t) id * rb;
-        for (int b = 0; b < N / 32; ++b) {
-            const uint8_t* blk = row + (size_t) b * 34;
-            uint16_t hb;
-            std::memcpy(&hb, blk, 2);
-            __half_raw hr;
-            hr.x = hb;
-            const float d = __half2float(__half(hr));
-            for (int j = 0; j < 32; ++j) h_x0[(size_t) t * N + b * 32 + j] = d * (float) (int8_t) blk[2 + j];
-        }
+        scream::decode_q8_0(row, output, N, [](uint16_t bits) {
+            __half_raw half;
+            half.x = bits;
+            return __half2float(__half(half));
+        });
         return false;
+    }
+
+    void prepare_input_rows(scream::PrefillSpan<int> rows, int position, const int* ids,
+                            float* embeddings, char* raw, int* positions, float* tau) {
+        for (int t = 0; t < rows.size(); ++t) {
+            raw[t] = embed_row(embeddings + (size_t) t * N, ids[rows.begin + t]);
+            const int P = position + t;
+            positions[t] = P;
+            tau[t] = logf(fmaxf(((float) P + 1.0f) * (1.0f / log_floor), 1.0f)) * log_alpha + 1.0f;
+        }
     }
     // feeds tokens (windows of MAXT); returns the logits rows of the last window (all its rows when all_rows)
     int feed(const int* ids, int n, bool all_rows, const std::function<bool()>* cancelled = nullptr) {
@@ -3407,58 +3524,43 @@ struct Engine {
                         if (K.L[lp].ec.S > K.L[lp].ec.S0)
                             k_cache_drop<<<1, 64, 0, K.st>>>(K.L[lp].ec, (const uint8_t**) K.L[lp].gu_t, (const uint8_t**) K.L[lp].dn_t);
                 }
-                T = std::min(pfc, n - i);
-                if (n_past + T > ctx) throw std::runtime_error("context full");
-                for (int t = 0; t < T; ++t) {
-                    h_raw[t] = embed(t, ids[i + t]);
-                    const int P = n_past + t;
-                    h_pos[t] = P;
-                    h_tau[t] = logf(fmaxf(((float) P + 1.0f) * (1.0f / log_floor), 1.0f)) * log_alpha + 1.0f;
-                }
-                const bool last = i + T >= n;
                 const int p0 = n_past;
-                int Cs[Card::ZMAX] = {T}, nz = 1, tot = T;   // zip: the next chunks, as this loop would cut them
-                while (nz < zip && Cs[nz - 1] == pfc && n - i - tot >= pf_min) {
-                    const int Tz = std::min(pfc, n - i - tot);
-                    if (n_past + tot + Tz > ctx) break;   // the loop throws "context full" when it comes to this chunk, as ever
-                    bool ok = true;
-                    std::swap(h_x0, h_x0z[nz]);   // embed() writes h_x0
-                    try {
-                        for (int t = 0; t < Tz; ++t) {
-                            h_rawz[nz][t] = embed(t, ids[i + tot + t]);
-                            const int P = n_past + tot + t;
-                            h_posz[nz][t] = P;
-                            h_tauz[nz][t] = logf(fmaxf(((float) P + 1.0f) * (1.0f / log_floor), 1.0f)) * log_alpha + 1.0f;
+                int Cs[Card::ZMAX] = {}, nz = 0;
+                const auto group = scream::prepare_prefill_chunks(scream::PrefillSpan<int>{i, n}, pfc,
+                    std::max(1, zip), pf_min, [&](int chunk, scream::PrefillSpan<int> rows) {
+                        // Leave a rejected lookahead chunk pending so the main loop reports its error.
+                        if (rows.end - i > ctx - p0) {
+                            if (chunk == 0) throw std::runtime_error("context full");
+                            return false;
                         }
-                    } catch (const std::exception&) {
-                        ok = false;   // a token embed() refuses: the loop meets it again when it comes to this chunk
-                    }
-                    std::swap(h_x0, h_x0z[nz]);
-                    if (!ok) break;
-                    Cs[nz++] = Tz;
-                    tot += Tz;
-                }
+                        if (chunk == 0) {
+                            prepare_input_rows(rows, p0, ids, h_x0, h_raw.data(), h_pos, h_tau);
+                        } else {
+                            try {
+                                prepare_input_rows(rows, p0 + (rows.begin - i), ids, h_x0z[chunk],
+                                                   h_rawz[chunk].data(), h_posz[chunk], h_tauz[chunk]);
+                            } catch (const std::exception&) {
+                                return false;
+                            }
+                        }
+                        Cs[nz++] = rows.size();
+                        return true;
+                    });
+                T = group.size();
+                if (T == 0) throw std::runtime_error("prefill: no chunk fits the pass");
+                const bool last = group.end == n;
                 if (nz > 1) {
-                    const bool lastz = i + tot >= n;
-                    both([&](int c) { pf_multi(c, nz, Cs, p0, lastz); });
-                    T = tot;
-                    n_past += T;
-                    processed.insert(processed.end(), ids + i, ids + i + T);
-                    continue;
+                    both([&](int c) { pf_multi(c, nz, Cs, p0, last); });
+                } else {
+                    both([&](int c) { pf_card(c, T, p0, last); });
                 }
-                both([&](int c) { pf_card(c, T, p0, last); });
                 n_past += T;
                 processed.insert(processed.end(), ids + i, ids + i + T);
                 continue;
             }
             T = std::min(all_rows ? MAXT : feed_t, n - i);   // p23b: a draft window (verify, --logits-all) is ONE window of up to MAXT rows; feed_t is for reading short pieces only
             if (n_past + T > ctx) throw std::runtime_error("context full");
-            for (int t = 0; t < T; ++t) {
-                h_raw[t] = embed(t, ids[i + t]);
-                const int P = n_past + t;
-                h_pos[t] = P;
-                h_tau[t] = logf(fmaxf(((float) P + 1.0f) * (1.0f / log_floor), 1.0f)) * log_alpha + 1.0f;
-            }
+            prepare_input_rows({i, i + T}, n_past, ids, h_x0, h_raw.data(), h_pos, h_tau);
             int nparts = (n_past + T + KC - 1) / KC + 1;
             if (T == 1 && graf) {   // p4c: graphs by buckets of parts (empty parts return at once)
                 int b = 4;
@@ -3479,7 +3581,7 @@ struct Engine {
         both([&](int c) {
             Card& K = cards[c];
             CK(cudaSetDevice(K.dev));
-            CK(cudaMemcpyAsync(K.stsnap, K.stbuf, (size_t) NSLOT * SLOTST * 4, cudaMemcpyDeviceToDevice, K.st));
+            CK(cudaMemcpyAsync(K.stsnap, K.stbuf, (size_t) active_slots * SLOTST * 4, cudaMemcpyDeviceToDevice, K.st));
             CK(cudaStreamSynchronize(K.st));
         });
         snap_n = n_past;
@@ -3489,7 +3591,7 @@ struct Engine {
         both([&](int c) {
             Card& K = cards[c];
             CK(cudaSetDevice(K.dev));
-            CK(cudaMemcpyAsync(K.stbuf, K.stsnap, (size_t) NSLOT * SLOTST * 4, cudaMemcpyDeviceToDevice, K.st));
+            CK(cudaMemcpyAsync(K.stbuf, K.stsnap, (size_t) active_slots * SLOTST * 4, cudaMemcpyDeviceToDevice, K.st));
             CK(cudaStreamSynchronize(K.st));
         });
         n_past = snap_n;
@@ -3499,8 +3601,8 @@ struct Engine {
     // p21: the checkpoints
     bool win_slot(int s) const { return !cards[0].L[s < NPHYS ? s : LS + (s - NPHYS) % NCORE].full; }
     size_t ck_bytes() const {
-        size_t b = (size_t) NSLOT * SLOTST * 4;
-        for (int s = 0; s < NSLOT; ++s)
+        size_t b = (size_t) active_slots * SLOTST * 4;
+        for (int s = 0; s < active_slots; ++s)
             if (win_slot(s)) b += (size_t) 2 * SWA * KVC * 2;
         if (ds_on && ds_ring) b += (size_t) (2 * DS_TAIL + DS_WIN1) * NKVD * 2 * 2;
         if (d2_on) b += (size_t) D2L * 2 * D2WIN * NKVD * 2;   // p74
@@ -3522,9 +3624,9 @@ struct Engine {
             }
             h += (size_t) W * rb;
         };
-        mv(K.stbuf, h, (size_t) NSLOT * SLOTST * 4);
-        h += (size_t) NSLOT * SLOTST * 4;
-        for (int s = 0; s < NSLOT; ++s)
+        mv(K.stbuf, h, (size_t) active_slots * SLOTST * 4);
+        h += (size_t) active_slots * SLOTST * 4;
+        for (int s = 0; s < active_slots; ++s)
             if (win_slot(s)) {
                 rows(K.kc[s], SWA, RING, (size_t) KVC * 2);
                 rows(K.vc[s], SWA, RING, (size_t) KVC * 2);
@@ -3546,7 +3648,7 @@ struct Engine {
     void ck_spare() {
         if (!ckspare || !ck_on || ck_max <= 0 || !ck_pool.empty() || ck_made >= ck_max) return;
         Ckpt cp;
-        for (int c = 0; c < NC; ++c) CK(cudaHostAlloc((void**) &cp.buf[c], ck_bytes(), cudaHostAllocPortable));
+        for (int c = 0; c < NC; ++c) alloc_pinned(cp.buf[c], ck_bytes(), cudaHostAllocPortable);
         ++ck_made;
         ck_pool.push_back(cp);
     }
@@ -3564,7 +3666,7 @@ struct Engine {
             cp = ck_pool.back();
             ck_pool.pop_back();
         } else if (ck_made < ck_max) {
-            for (int c = 0; c < NC; ++c) CK(cudaHostAlloc((void**) &cp.buf[c], ck_bytes(), cudaHostAllocPortable));
+            for (int c = 0; c < NC; ++c) alloc_pinned(cp.buf[c], ck_bytes(), cudaHostAllocPortable);
             ++ck_made;
         } else if (!parks.empty()) {   // p21b: the least recently used parked conversation gives one up (its last one last)
             const size_t i = park_lru();
@@ -3609,19 +3711,12 @@ struct Engine {
         processed.resize((size_t) cp.pos);
         return cp.pos;
     }
-    // p21b: parked conversations
-    static int ck_at(const std::vector<Ckpt>& v, int limit) {   // the latest checkpoint's position at or before limit; 0: none
-        int u = 0;
-        for (const Ckpt& k : v)
-            if (k.pos <= limit) u = std::max(u, k.pos);
-        return u;
-    }
     // the arrays with card c's rows that are kept by position: the full slots' caches (f16; in the int8 mode rows from f0 on in
     // int8 with their scales) and the drafter's caches when they are no rings
     std::vector<KvArr> kv_arrays(int c) {
         Card& K = cards[c];
         std::vector<KvArr> a;
-        for (int s = 0; s < NSLOT; ++s) {
+        for (int s = 0; s < active_slots; ++s) {
             if (win_slot(s)) continue;
             const KV8& q = K.q8[s];
             const int fk = q.k ? q.f0 : ctx, fv = q.v ? q.f0 : ctx;
@@ -3739,25 +3834,42 @@ struct Engine {
         both([&](int c) {
             Card& K = cards[c];
             CK(cudaSetDevice(K.dev));
-            CK(cudaMemsetAsync(K.stbuf, 0, (size_t) NSLOT * SLOTST * 4, K.st));
+            CK(cudaMemsetAsync(K.stbuf, 0, (size_t) active_slots * SLOTST * 4, K.st));
             CK(cudaStreamSynchronize(K.st));
         });
     }
     // p5a: tokens win[0..T) through the writing path with every row's logits; win[0] is the pending token, win[1..] drafts. Returns
     // how many drafts were right (row i's argmax == win[i + 1]); the caches then hold win[0..keep] (keep = right + 1) and the
     // convolutions' states are set back to that point. out_next = the argmax after the last kept token
-    int verify(const int* win, int T, int& out_next) {
+    template<class KeepDraft>
+    int verify(const int* win, int T, int& out_next, TokenPicker& picker, DraftVerification method, KeepDraft&& keep_draft) {
         both([&](int c) {
             Card& K = cards[c];
             CK(cudaSetDevice(K.dev));
-            CK(cudaMemcpyAsync(K.stbak, K.stbuf, (size_t) NSLOT * SLOTST * 4, cudaMemcpyDeviceToDevice, K.st));
+            CK(cudaMemcpyAsync(K.stbak, K.stbuf, (size_t) active_slots * SLOTST * 4, cudaMemcpyDeviceToDevice, K.st));
             K.keep_hist = true;
         });
         feed(win, T, true);
-        int right = 0;
-        while (right + 1 < T && amax_row(right) == win[right + 1]) ++right;
-        out_next = amax_row(right);
-        const int keep = right + 1;
+        const size_t before = processed.size() - T;
+        const auto pick = [&](int row) {
+            return picker.rng ? picker.pick(h_logits + (size_t) row * NV, processed, before + row + 1) : amax_row(row);
+        };
+        int keep;
+        if (method == DraftVerification::rejection && picker.rng && !picker.settings.greedy()) {
+            keep = scream::verify_speculative_window(T, [&](int row, bool has_draft) {
+                if (!has_draft) {
+                    out_next = pick(row);
+                    return false;
+                }
+                const auto result = picker.verify(h_logits + (size_t) row * NV, processed, before + row + 1, win[row + 1]);
+                out_next = result.token;
+                return result.accepted && keep_draft(row + 1);
+            });
+        } else {
+            keep = scream::sample_draft_prefix(win, T, out_next, pick, keep_draft);
+        }
+        const scream::SpeculativePrefix prefix{T, keep};
+        const int right = prefix.last_row();
         if (ds_on && !dev_amax)   // p6: the drafter's context is the last kept row's f_rnn (the rejected rows' caches are rewritten later)
             both([&](int c) {
                 Card& K = cards[c];
@@ -3771,14 +3883,14 @@ struct Engine {
             if (ds_on && dev_amax)   // p47: the same copy, in the closing call (one sync instead of two)
                 CK(cudaMemcpyAsync(K.D.ctxv, K.D.frnn + (size_t) right * N, N * 4, cudaMemcpyDeviceToDevice, K.st));
             K.keep_hist = false;
-            if (keep < T) {
-                const size_t n = (size_t) NSLOT * SLOTST;
-                k_conv_roll<<<(unsigned) ((n + 255) / 256), 256, 0, K.st>>>(K.stbuf, K.stbak, K.hist, keep);
-            }
+            prefix.settle([&](int rows) {
+                const size_t n = (size_t) active_slots * SLOTST;
+                k_conv_roll<<<(unsigned) ((n + 255) / 256), 256, 0, K.st>>>(K.stbuf, K.stbak, K.hist, rows);
+            }, [] {});
             CK(cudaStreamSynchronize(K.st));
         });
-        n_past -= T - keep;
-        processed.resize(processed.size() - (T - keep));
+        n_past -= prefix.discarded();
+        processed.resize(processed.size() - prefix.discarded());
         return right;
     }
     static int argmax(const float* l) {
@@ -3831,22 +3943,25 @@ static void write_dump(const std::string& path, const std::vector<float>& v, int
 
 // --serve SOCKET: one JSON line a connection, {"tokens": [...], "max": N, "stop": [...], "noeos": 0} -> {"tokens": [...], "prompt_n", "cached",
 // "read_s", "write_s"}. A prompt that continues exactly the tokens already processed reads only the rest; anything else starts over
-static std::vector<long long> json_ints(const std::string& j, const std::string& key) {
-    std::vector<long long> v;
-    const size_t k = j.find("\"" + key + "\"");
-    if (k == std::string::npos) return v;
-    size_t p = j.find('[', k), e = j.find(']', p);
-    if (p == std::string::npos || e == std::string::npos) return v;
-    const char* c = j.c_str() + p + 1;
-    const char* end = j.c_str() + e;
-    while (c < end) {
-        char* nx;
-        const long long x = std::strtoll(c, &nx, 10);
-        if (nx == c) { ++c; continue; }
-        v.push_back(x);
-        c = nx;
+template <typename Integer>
+static std::vector<Integer> json_ints(const std::string& j, const std::string& key) {
+    std::vector<Integer> values;
+    const std::string name = "\"" + key + "\"";
+    size_t colon = 0;
+    for (size_t at = j.find(name);; at = j.find(name, at + name.size())) {
+        if (at == std::string::npos) return values;
+        colon = j.find_first_not_of(" \t\r\n", at + name.size());
+        if (colon != std::string::npos && j[colon] == ':') break;
     }
-    return v;
+    const size_t begin = j.find_first_not_of(" \t\r\n", colon + 1);
+    const size_t end = begin == std::string::npos ? begin : j.find(']', begin + 1);
+    if (begin == std::string::npos || j[begin] != '[' || end == std::string::npos)
+        throw std::runtime_error("invalid integer array for " + key);
+    const auto field = std::string_view(j).substr(begin + 1, end - begin - 1);
+    const auto result = scream::read_integer_list<scream::IntegerListFormat::csv>(field, values);
+    if (result.error != scream::IntegerListError::none && result.error != scream::IntegerListError::empty)
+        throw std::runtime_error("invalid integer array for " + key);
+    return values;
 }
 static std::string json_str(const std::string& j, const std::string& key) {   // p17: a plain string value (no escapes)
     const size_t k = j.find("\"" + key + "\"");
@@ -3864,40 +3979,15 @@ static long long json_int(const std::string& j, const std::string& key, long lon
 
 struct Gen {
     std::vector<int> out;
+    scream::Finish finish = scream::Finish::length;
     int cached = 0, drafted = 0, accepted = 0, rounds = 0;
     double read_s = 0, write_s = 0, draft_s = 0, verify_s = 0;   // p6: time in the drafter and in the target's windows
     int park = 0;    // p21b: the request started from a parked conversation
     int back = -1;   // p21: the checkpoint the request went back to (-1: none), the time taking new ones, a hash of the first logits
     double ck_s = 0;
-    unsigned long long lh = 0, lh2 = 1469598103934665603ULL;   // p22b: lh2 over every step's logits (g_lhall)
+    unsigned long long lh = 0, lh2 = 1469598103934665603ULL;   // p22b: lh2 over every step's logits on request
 };
-// p5a: draft tokens from the history: the latest earlier place where the last 3 tokens (then 2) occurred, and what followed it
-// p7: the longest suffix of the history (3..NG_MAX tokens) that occurred before, at its most recent place, and the tokens that
-// followed it there (p5a took the latest 3-token match: in code that is often a common trigram elsewhere). *len = match length
-static constexpr int NG_MAX = 16;
-static std::vector<int> ngram_draft(const std::vector<int>& h, int D, int* len = nullptr) {
-    std::vector<int> d;
-    if (len) *len = 0;
-    const int n = (int) h.size();
-    if (D <= 0 || n < 4) return d;
-    int best = 0, at = -1;
-    for (int p = n - 2; p >= 0 && best < NG_MAX; --p) {
-        if (h[p] != h[n - 1]) continue;
-        int l = 1;
-        while (l < NG_MAX && p - l >= 0 && h[p - l] == h[n - 1 - l]) ++l;
-        if (l > best) {
-            best = l;
-            at = p;
-        }
-    }
-    if (best < 3) return d;
-    if (len) *len = best;
-    for (int i = at + 1; i < n && (int) d.size() < D && h[i] < NVU; ++i) d.push_back(h[i]);   // p17: not image rows
-    return d;
-}
 // p15: on_out(new tokens) after each step when given (the server streams them); false stops the generation (the client left)
-static bool g_lhall = false;   // p22b (tests): hash the logits of every step
-static std::vector<int> g_ban;   // p79: the request's "ban": what the reply's first token may not be
 static unsigned long long fnv_row(unsigned long long h, const float* row) {
     const unsigned* w = (const unsigned*) row;
     for (int i = 0; i < NVU; ++i) h = (h ^ w[i]) * 1099511628211ULL;
@@ -3905,8 +3995,12 @@ static unsigned long long fnv_row(unsigned long long h, const float* row) {
 }
 static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::vector<int>& stop, int eos, int lookup = 0, int mtp = 0,
                     const std::function<bool(const int*, int)>* on_out = nullptr, const std::vector<int>* hints = nullptr,
-                    const std::function<bool()>* cancelled = nullptr) {
+                    const std::function<bool()>* cancelled = nullptr, SampleOpts sampling = {}, bool repetition_guard = false,
+                    bool hash_logits = false, DraftVerification draft_verification = DraftVerification::target,
+                    const std::vector<long long>& first_token_bans = {}) {
     Gen g;
+    scream::RequestState request;
+    request.admit(max);
     e.want_logits = true;   // p47
     size_t sent = 0;
     auto flush = [&]() {
@@ -3915,38 +4009,32 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         sent = g.out.size();
         return ok;
     };
-    static const bool snap = getenv("INK2_SNAP") ? atoi(getenv("INK2_SNAP")) != 0 : true;   // p8
-    size_t same = 0;
-    while (same < tok.size() && same < e.processed.size() && tok[same] == e.processed[same]) ++same;
+    size_t same = scream::common_token_prefix(tok, e.processed, tok.size());
     const double t0 = now_s();
     const int n = (int) tok.size();
     if (same != e.processed.size() || same == tok.size()) {   // not a continuation (or nothing new to read)
         if (e.ck_on) {   // p21: back to the latest checkpoint the prompt still shares (one token is always read), or start over
-            const int lim = (int) std::min(same, tok.size() - 1), u_live = Engine::ck_at(e.ckpts, lim);
+            const size_t resume_limit = tok.size() - 1;
+            const int lim = (int) std::min(same, resume_limit);
+            const auto rows = [](const Engine::Ckpt& ckpt) { return (size_t) ckpt.pos; };
+            const auto plan = [&](size_t matched, size_t cached, const std::vector<Engine::Ckpt>& ckpts) {
+                return scream::reuse_cached_prefix(matched, cached, resume_limit, ckpts, rows, scream::ResumePolicy::checkpoint);
+            };
+            const int u_live = (int) plan(same, e.processed.size(), e.ckpts).rows;
             const int last = e.ckpts.empty() ? 0 : e.ckpts.back().pos;
-            int best = -1, u_best = u_live;
-            size_t same_best = 0;
-            for (size_t i = 0; i < e.parks.size(); ++i) {   // p21b: a parked conversation that shares more
-                const std::vector<int>& pt = e.parks[i].tok;
-                size_t sp = 0;
-                while (sp < tok.size() && sp < pt.size() && tok[sp] == pt[sp]) ++sp;
-                const int u = Engine::ck_at(e.parks[i].cks, (int) std::min(sp, tok.size() - 1));
-                if (u > u_best) {
-                    u_best = u;
-                    best = (int) i;
-                    same_best = sp;
-                }
-            }
-            if (best >= 0) {
-                const std::vector<int> want = e.parks[(size_t) best].tok;   // park_live may drop others, never the newest... find it again
-                e.parks[(size_t) best].use = ++e.use_no;
+            const auto parked = scream::choose_parked_prefix(e.parks, (size_t) u_live, [&](const Engine::Park& entry) {
+                return plan(scream::common_token_prefix(tok, entry.tok, tok.size()), entry.tok.size(), entry.cks);
+            });
+            if (parked) {
+                const std::vector<int> want = e.parks[parked->index].tok;   // park_live can shift the entry's index
+                e.parks[parked->index].use = ++e.use_no;
                 e.park_live(0);
                 size_t at = e.parks.size();
                 for (size_t i = 0; i < e.parks.size(); ++i)
                     if (e.parks[i].tok == want) at = i;
                 if (at < e.parks.size()) {
-                    e.park_load(at, u_best, same_best + 64 >= want.size());
-                    g.back = u_best;
+                    g.back = (int) parked->reuse.rows;
+                    e.park_load(at, g.back, parked->reuse.matched + 64 >= want.size());
                     g.park = 1;
                 } else {
                     e.reset();
@@ -3958,7 +4046,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
             }
             same = (size_t) std::max(g.back, 0);
         } else {
-            if (!(snap && e.restore(same))) {   // p8: back to the last prompt's snapshot, or start over
+            if (!(e.snap && e.restore(same))) {   // p8: back to the last prompt's snapshot, or start over
                 e.reset();
                 same = 0;
             }
@@ -3987,16 +4075,14 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
             while (h - at > e.ck_every) stops.push_back(at += e.ck_every);
             if (h > at && (i + 1 >= cand.size() || h - at >= e.ck_gap)) stops.push_back(at = h);   // the last hint and n - 1 always
         }
-        at = (int) same;
-        for (int st : stops) {
-            e.feed(tok.data() + at, st - at, false, cancelled);
-            at = st;
+        scream::prefill_with_checkpoints((int) same, n, stops, [&](scream::PrefillSpan<int> span) {
+            e.feed(tok.data() + span.begin, span.size(), false, cancelled);
+        }, [&](int) {
             const double tc = now_s();
             e.ck_take();
             g.ck_s += now_s() - tc;
-        }
-        e.feed(tok.data() + at, n - at, false, cancelled);
-    } else if (snap && n - (int) same >= 2) {   // p8: all but the last token, the snapshot, then the last token
+        });
+    } else if (e.snap && n - (int) same >= 2) {   // p8: all but the last token, the snapshot, then the last token
         e.feed(tok.data() + same, n - 1 - (int) same, false, cancelled);
         e.snapshot();
         e.feed(tok.data() + n - 1, 1, false, cancelled);
@@ -4013,58 +4099,67 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         g.lh = h;
     }
     const double t1 = now_s();
-    for (int b : g_ban)   // p79: the server's bans on the reply's first token (after the row's hash)
-        if (b >= 0 && b < NVU) e.h_logits[b] = -INFINITY;
-    int next = e.row_raw ? e.sample_row(e.h_logits, e.n_past) : Engine::argmax(e.h_logits);   // p76: the reading path's raw row
-    e.want_logits = !e.dev_amax || g_lhall;   // p47
+    for (long long token : first_token_bans)
+        if (token >= 0 && token < NVU) e.h_logits[token] = -INFINITY;
+    TokenPicker picker(sampling, n);
+    int next = picker.rng ? picker.pick(e.h_logits, e.processed, e.processed.size()) :
+               e.row_raw ? e.sample_row(e.h_logits, e.n_past) : Engine::argmax(e.h_logits);   // p76: the reading path's raw row
+    if (!first_token_bans.empty() &&
+        std::find(first_token_bans.begin(), first_token_bans.end(), next) != first_token_bans.end())
+        throw std::runtime_error("first-token ban leaves no selectable token");
+    e.want_logits = !e.dev_amax || hash_logits || picker.rng.has_value();   // p47
     auto ends = [&](int t) { return t == eos || std::find(stop.begin(), stop.end(), t) != stop.end(); };
+    auto& output = request.output;
     int dcur = std::min(lookup, 4), cool = 0;   // p5a: the draft length follows the last window; after a miss no drafts for a while
-    static const int ng_min = getenv("INK2_NG_MIN") ? atoi(getenv("INK2_NG_MIN")) : 6;   // p7: n-gram match that beats the drafter
-    while ((int) g.out.size() < max) {
+    const auto decoded = scream::decode_request(request, [&] {
         g.out.push_back(next);
-        if (!flush()) break;
-        if (ends(next) || (int) g.out.size() >= max || e.n_past >= e.ctx) break;
+        output.record();
+        if (!flush()) return scream::Finish::cancel;
+        const auto finish = scream::finish_after_token(ends(next), output.exhausted() || e.n_past >= e.ctx, false, false, [&] {
+            return repetition_guard && scream::inkling::detect_repetition_loop(g.out);
+        });
+        if (finish != scream::Finish::running) return finish;
         std::vector<int> hist = e.processed;
         hist.push_back(next);
         std::vector<int> d;
         if (lookup > 0) {   // n-grams first (p6d: with mtp too, where the history has a match; p7: with mtp only a match of ng_min)
             int ml = 0;
             if (cool > 0) --cool;
-            else d = ngram_draft(hist, std::min(dcur, std::min(MAXT - 1, max - (int) g.out.size())), &ml);
-            if (mtp > 0 && ml < ng_min) d.clear();
+            else d = scream::inkling::prompt_lookup(hist, std::min({dcur, MAXT - 1, output.remaining()}), NVU, &ml);
+            if (mtp > 0 && ml < e.ng_min) d.clear();
         }
         bool mtpd = false;
         const int p43_at = e.n_past;   // p43: the anchor's position
         if (d.empty() && mtp > 0) {   // p6: the DSpark drafter
             mtpd = true;
             const double td = now_s();
-            d = e.d2_on ? e.d2_draft(next, std::min(mtp, max - (int) g.out.size())) : e.ds_draft(next, std::min(mtp, max - (int) g.out.size()));   // p74
+            d = e.d2_on ? e.d2_draft(next, std::min(mtp, output.remaining())) : e.ds_draft(next, std::min(mtp, output.remaining()));   // p74
             g.draft_s += now_s() - td;
         }
         if ((int) d.size() > e.ctx - e.n_past - 1) d.resize(std::max(0, e.ctx - e.n_past - 1));
         if (d.empty()) {
             e.feed(&next, 1, false);
-            next = e.amax_row(0);   // p47 (= Engine::argmax(e.h_logits) without INK2_AMAX)
-            if (g_lhall) g.lh2 = fnv_row(g.lh2, e.h_logits);
-            continue;
+            next = picker.rng ? picker.pick(e.h_logits, e.processed, e.processed.size()) : e.amax_row(0);   // p47 (= Engine::argmax(e.h_logits) without INK2_AMAX)
+            if (hash_logits) g.lh2 = fnv_row(g.lh2, e.h_logits);
+            return scream::Finish::running;
         }
         std::vector<int> win{next};
         win.insert(win.end(), d.begin(), d.end());
         int nn = 0;
         const double tv = now_s();
-        const int right = e.verify(win.data(), (int) win.size(), nn);
-        if (g_lhall)
+        const auto method = mtpd ? draft_verification : DraftVerification::target;
+        const int right = e.verify(win.data(), (int) win.size(), nn, picker, method, [&](int count) {
+            return !repetition_guard || !scream::inkling::detect_repetition_loop(g.out, d.data(), count);
+        });
+        if (hash_logits)
             for (int i = 0; i <= right; ++i) g.lh2 = fnv_row(g.lh2, e.h_logits + (size_t) i * NV);
         g.verify_s += now_s() - tv;
         ++g.rounds;
-        if (mtpd) {   // p43: INK2_DS_LOG
-            static std::FILE* dsl = getenv("INK2_DS_LOG") ? std::fopen(getenv("INK2_DS_LOG"), "a") : nullptr;
-            if (dsl) {
-                std::fprintf(dsl, "%d %d :", p43_at, win[0]);
-                for (int t : d) std::fprintf(dsl, " %d", t);
-                std::fprintf(dsl, " : %d\n", right);
-                std::fflush(dsl);
-            }
+        if (std::FILE* trace = e.draft_trace.get(); mtpd && trace) {   // p43: INK2_DS_LOG
+            std::fprintf(trace, "%d %d :", p43_at, win[0]);
+            for (int t : d) std::fprintf(trace, " %d", t);
+            std::fprintf(trace, " : %d\n", right);
+            std::fflush(trace);
         }
         g.drafted += (int) d.size();
         g.accepted += right;
@@ -4073,15 +4168,15 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
             else dcur = std::max(2, right + 1);
             if (right == 0 && mtp == 0) cool = 4;
         }
-        bool stop_now = false;
-        for (int i = 0; i < right && (int) g.out.size() < max; ++i) {
-            g.out.push_back(d[i]);
-            if (ends(d[i])) { stop_now = true; break; }
-        }
-        if (!flush()) break;
-        if (stop_now || (int) g.out.size() >= max) break;
+        const auto emitted = scream::emit_verified_window(output, d.data(), right,
+            [&](int, int token) { g.out.push_back(token); },
+            [&](int, int token) { return ends(token) ? scream::Finish::stop : scream::Finish::running; });
+        if (!flush()) return scream::Finish::cancel;
+        if (emitted.finish != scream::Finish::running) return emitted.finish;
         next = nn;
-    }
+        return scream::Finish::running;
+    });
+    g.finish = decoded.finish;
     g.write_s = now_s() - t1;
     e.want_logits = true;   // p47
     return g;
@@ -4092,233 +4187,364 @@ static bool peer_gone(int fd) {
     return poll(&peer, 1, 0) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL));
 }
 
-static int serve(Engine& e, const std::string& path, int eos) {
-    const int s = socket(AF_UNIX, SOCK_STREAM, 0);
+class SocketFd {
+public:
+    explicit SocketFd(int fd = -1) : fd_(fd) {}
+    SocketFd(const SocketFd&) = delete;
+    SocketFd& operator=(const SocketFd&) = delete;
+    ~SocketFd() { reset(); }
+
+    int get() const { return fd_; }
+    void reset(int fd = -1) {
+        if (fd_ >= 0) close(fd_);
+        fd_ = fd;
+    }
+
+private:
+    int fd_;
+};
+
+static std::string read_socket_request(int client) {
+    std::string req;
+    scream::read_native_lines([&](char* buffer, std::size_t capacity) {
+        ssize_t count;
+        do {
+            count = read(client, buffer, capacity);
+        } while (count < 0 && errno == EINTR);
+        return count > 0 ? count : 0;
+    }, [&](std::string line) {
+        req = std::move(line);
+        return false;
+    });
+    return req;
+}
+
+static void run_socket_request(Engine& e, SocketFd& connection, const std::string& req, int eos,
+                               bool shared_sampler, const SampleOpts& default_sampling, bool repetition_guard,
+                               DraftVerification draft_verification) {
+    const int c = connection.get();
+    const std::function<bool()> cancelled = [c] { return peer_gone(c); };
+    // Requests canceled in the socket backlog can still contain a whole prompt.
+    if (cancelled()) {
+        connection.reset();
+        return;
+    }
+    std::string rep;
+    try {
+        const auto tok = json_ints<int>(req, "tokens");
+        const auto stop = json_ints<int>(req, "stop");
+        const auto hints = json_ints<int>(req, "ckpt");   // p21: where the prompt's messages start
+        {   // p17: the pictures' rows of this request
+            const auto im = json_ints<long long>(req, "img");
+            e.img_map.clear();
+            e.img_rows.clear();
+            size_t rows = 0;
+            if (im.size() % 3 != 0) throw std::runtime_error("incomplete image row map");
+            for (size_t i = 0; i < im.size(); i += 3) {
+                const long long base = im[i], count = im[i + 1], offset = im[i + 2];
+                if (base < Engine::IMG_BASE || base > INT_MAX || count < 0 || count > (long long) INT_MAX + 1 - base ||
+                    offset < 0 || offset > e.ctx || count > e.ctx - offset)
+                    throw std::runtime_error("invalid image row map");
+                e.img_map.push_back({(int) base, (int) count, (int) offset});
+                rows = std::max(rows, (size_t) (count + offset));
+            }
+            if (rows) {
+                const std::string path = json_str(req, "embd");
+                const auto status = scream::read_raw_embeddings(path, rows, N, e.img_rows);
+                if (status == scream::EmbeddingRead::open_failed) throw std::runtime_error("cannot read the image rows " + path);
+                if (status != scream::EmbeddingRead::complete) throw std::runtime_error("short image rows file " + path);
+            }
+        }
+        if (tok.empty()) throw std::runtime_error("no tokens");
+        if (!json_str(req, "featdump").empty()) {   // p43: every row's drafter features from position 0, nothing kept after
+            if (!e.ds_on && !e.d2_on) throw std::runtime_error("featdump: no drafter loaded");
+            if (!scream::plan_request(tok.size(), 0, e.ctx, 0, scream::ContextBudget::check_prompt))
+                throw std::runtime_error("featdump: longer than the context");
+            const std::string path = json_str(req, "featdump");
+            e.reset();
+            while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
+            e.fdump = std::fopen(path.c_str(), "wb");
+            if (!e.fdump) throw std::runtime_error("featdump: cannot write " + path);
+            e.force_pf = true;
+            try {
+                e.feed(tok.data(), (int) tok.size(), false);
+            } catch (...) {
+                e.force_pf = false;
+                std::fclose(e.fdump);
+                e.fdump = nullptr;
+                throw;
+            }
+            e.force_pf = false;
+            std::fclose(e.fdump);
+            e.fdump = nullptr;
+            e.reset();
+            rep = "{\"featdump\": " + std::to_string(tok.size()) + "}\n";
+            (void) !write(c, rep.data(), rep.size());
+            connection.reset();
+            return;
+        }
+        const auto admission = scream::plan_request(tok.size(), json_int(req, "max", 256), e.ctx, 0,
+                                                    scream::ContextBudget::clip_output);
+        if (!admission) throw std::runtime_error(admission.error == scream::AdmissionError::negative_output ?
+                                                 "bad max" : "context full");
+        const int max = static_cast<int>(admission.max_new);
+        // p15: "stream": 1 sends {"t": [ids]} lines as the tokens come; a failed write (the client left) stops the generation
+        const std::function<bool(const int*, int)> out_line = [&](const int* t, int n) {
+            std::string l = "{\"t\": [";
+            for (int i = 0; i < n; ++i) l += (i ? ", " : "") + std::to_string(t[i]);
+            l += "]}\n";
+            return write(c, l.data(), l.size()) == (ssize_t) l.size();
+        };
+        const bool streaming = json_int(req, "stream", 0) != 0;
+        if (json_int(req, "forget", 0)) {   // p21b (tests): no conversation on the cards or in RAM
+            e.reset();
+            while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
+        }
+        const bool hash_logits = json_int(req, "lhall", 0) != 0;
+        {   // p36: sampling (temp_milli 0 = greedy)
+            const long long tm = shared_sampler ? 0 : json_int(req, "temp_milli", 0);
+            e.s_invT = tm > 0 ? 1000.0f / (float) tm : 0.0f;
+            e.s_seed = (unsigned long long) json_int(req, "seed", 0);
+            const long long mp = json_int(req, "minp_milli", 0);   // p76
+            e.s_lnminp = tm > 0 && mp > 0 && mp < 1000 ? logf((float) mp / 1000.0f) : 0.0f;
+        }
+        const std::string fields = shared_sampler ? json_str(req, "sampling") : "";
+        const SampleOpts sampling = fields.empty() ? default_sampling : parse_sampling_fields(fields, 64);
+        Gen g = generate(e, tok, max, stop, json_int(req, "noeos", 0) ? -1 : eos, (int) json_int(req, "lookup", 0),
+                         (int) json_int(req, "mtp", 0), streaming ? &out_line : nullptr, &hints, &cancelled, sampling,
+                         repetition_guard, hash_logits, draft_verification, json_ints<long long>(req, "ban"));
+        rep = "{\"tokens\": [";
+        for (size_t i = 0; i < g.out.size(); ++i) rep += (i ? ", " : "") + std::to_string(g.out[i]);
+        char hd[640];
+        std::snprintf(hd, sizeof hd,
+                      "], \"prompt_n\": %zu, \"cached\": %d, \"read_s\": %.4f, \"write_s\": %.4f, \"drafted\": %d, \"accepted\": %d, "
+                      "\"rounds\": %d, \"draft_s\": %.4f, \"verify_s\": %.4f, \"back\": %d, \"ckpts\": %zu, \"ck_s\": %.4f, "
+                      "\"park\": %d, \"parks\": %zu, \"park_mb\": %zu, \"lh\": \"%016llx\", \"lh2\": \"%016llx\"%s}\n",
+                      tok.size(), g.cached, g.read_s, g.write_s, g.drafted, g.accepted, g.rounds, g.draft_s, g.verify_s, g.back,
+                      e.ckpts.size(), g.ck_s, g.park, e.parks.size(), e.park_bytes >> 20, g.lh, g.lh2,
+                      g.finish == scream::Finish::loop ? ", \"loop_stop\": true" : "");
+        rep += hd;
+    } catch (const PrefillCancelled&) {
+        // DFlash retains only the drafter rows close to the planned end of prefill.
+        // A canceled prefill may have skipped rows needed by the next request.
+        if (e.d2_on) e.reset();
+        connection.reset();
+        return;
+    } catch (const std::exception& ex) {
+        e.reset();
+        rep = std::string("{\"error\": \"") + ex.what() + "\"}\n";
+    }
+    (void) !write(c, rep.data(), rep.size());
+    connection.reset();
+    e.ck_spare();   // p55: the client has its reply
+}
+
+static int serve(Engine& e, const std::string& path, int eos, bool shared_sampler,
+                 const SampleOpts& default_sampling, bool repetition_guard, DraftVerification draft_verification) {
+    SocketFd listener(socket(AF_UNIX, SOCK_STREAM, 0));
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
     std::snprintf(a.sun_path, sizeof a.sun_path, "%s", path.c_str());
     unlink(path.c_str());
-    if (bind(s, (sockaddr*) &a, sizeof a) || listen(s, 4)) {
+    if (bind(listener.get(), (sockaddr*) &a, sizeof a) || listen(listener.get(), 4)) {
         std::perror("bind");
         return 1;
     }
     std::fprintf(stderr, "ink2_v1: listening on %s\n", path.c_str());
     e.ck_spare();   // p55
-    for (;;) {
-        const int c = accept(s, nullptr, nullptr);
-        if (c < 0) continue;
-        const std::function<bool()> cancelled = [c] { return peer_gone(c); };
-        std::string req;
-        char buf[1 << 16];
-        for (;;) {
-            const ssize_t n = read(c, buf, sizeof buf);
-            if (n <= 0) break;
-            req.append(buf, (size_t) n);
-            if (req.find('\n') != std::string::npos) break;
+    SocketFd client;
+    std::optional<std::string> pending;
+    const int result = scream::run_native_scheduler(scream::CommandIntake::single, [] {
+        return scream::SchedulerStatus{false, true};
+    }, [&](bool) {
+        client.reset(accept(listener.get(), nullptr, nullptr));
+        return client.get() < 0 ? scream::CommandRead::empty : scream::CommandRead::message;
+    }, [&] {
+        pending.emplace(read_socket_request(client.get()));
+        if (json_int(*pending, "exit", 0)) {
+            client.reset();
+            return scream::CommandDispatch::stopped;
         }
-        if (json_int(req, "exit", 0)) {
-            close(c);
-            break;
+        return scream::CommandDispatch::yield;
+    }, [&] {
+        if (pending) {
+            run_socket_request(e, client, *pending, eos, shared_sampler, default_sampling, repetition_guard, draft_verification);
+            pending.reset();
         }
-        // Requests canceled in the socket backlog can still contain a whole prompt.
-        if (cancelled()) {
-            close(c);
-            continue;
-        }
-        std::string rep;
-        try {
-            std::vector<int> tok, stop;
-            for (long long x : json_ints(req, "tokens")) tok.push_back((int) x);
-            for (long long x : json_ints(req, "stop")) stop.push_back((int) x);
-            {   // p17: the pictures' rows of this request
-                const std::vector<long long> im = json_ints(req, "img");
-                e.img_map.clear();
-                e.img_rows.clear();
-                size_t rows = 0;
-                for (size_t i = 0; i + 2 < im.size(); i += 3) {
-                    e.img_map.push_back({(int) im[i], (int) im[i + 1], (int) im[i + 2]});
-                    rows = std::max(rows, (size_t) (im[i + 1] + im[i + 2]));
-                }
-                if (rows) {
-                    const std::string path = json_str(req, "embd");
-                    FILE* f = std::fopen(path.c_str(), "rb");
-                    if (!f) throw std::runtime_error("cannot read the image rows " + path);
-                    e.img_rows.resize(rows * N);
-                    const size_t got = std::fread(e.img_rows.data(), 4, rows * N, f);
-                    std::fclose(f);
-                    if (got != rows * N) throw std::runtime_error("short image rows file " + path);
-                }
-            }
-            if (tok.empty()) throw std::runtime_error("no tokens");
-            if (!json_str(req, "featdump").empty()) {   // p43: every row's drafter features from position 0, nothing kept after
-                if (!e.ds_on && !e.d2_on) throw std::runtime_error("featdump: no drafter loaded");
-                if ((long long) tok.size() > e.ctx) throw std::runtime_error("featdump: longer than the context");
-                const std::string path = json_str(req, "featdump");
-                e.reset();
-                while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
-                e.fdump = std::fopen(path.c_str(), "wb");
-                if (!e.fdump) throw std::runtime_error("featdump: cannot write " + path);
-                e.force_pf = true;
-                try {
-                    e.feed(tok.data(), (int) tok.size(), false);
-                } catch (...) {
-                    e.force_pf = false;
-                    std::fclose(e.fdump);
-                    e.fdump = nullptr;
-                    throw;
-                }
-                e.force_pf = false;
-                std::fclose(e.fdump);
-                e.fdump = nullptr;
-                e.reset();
-                rep = "{\"featdump\": " + std::to_string(tok.size()) + "}\n";
-                (void) !write(c, rep.data(), rep.size());
-                close(c);
-                continue;
-            }
-            const int max = (int) std::min<long long>(json_int(req, "max", 256), std::max<long long>(1, (long long) e.ctx - (long long) tok.size()));
-            // p15: "stream": 1 sends {"t": [ids]} lines as the tokens come; a failed write (the client left) stops the generation
-            const std::function<bool(const int*, int)> out_line = [&](const int* t, int n) {
-                std::string l = "{\"t\": [";
-                for (int i = 0; i < n; ++i) l += (i ? ", " : "") + std::to_string(t[i]);
-                l += "]}\n";
-                return write(c, l.data(), l.size()) == (ssize_t) l.size();
-            };
-            const bool streaming = json_int(req, "stream", 0) != 0;
-            if (json_int(req, "forget", 0)) {   // p21b (tests): no conversation on the cards or in RAM
-                e.reset();
-                while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
-            }
-            g_lhall = json_int(req, "lhall", 0) != 0;
-            g_ban.clear();   // p79
-            for (long long x : json_ints(req, "ban")) g_ban.push_back((int) x);
-            {   // p36: sampling (temp_milli 0 = greedy)
-                const long long tm = json_int(req, "temp_milli", 0);
-                e.s_invT = tm > 0 ? 1000.0f / (float) tm : 0.0f;
-                e.s_seed = (unsigned long long) json_int(req, "seed", 0);
-                const long long mp = json_int(req, "minp_milli", 0);   // p76
-                e.s_lnminp = tm > 0 && mp > 0 && mp < 1000 ? logf((float) mp / 1000.0f) : 0.0f;
-            }
-            std::vector<int> hints;   // p21: where the prompt's messages start
-            for (long long x : json_ints(req, "ckpt")) hints.push_back((int) x);
-            Gen g = generate(e, tok, max, stop, json_int(req, "noeos", 0) ? -1 : eos, (int) json_int(req, "lookup", 0),
-                             (int) json_int(req, "mtp", 0), streaming ? &out_line : nullptr, &hints, &cancelled);   // noeos: a fixed length
-            rep = "{\"tokens\": [";
-            for (size_t i = 0; i < g.out.size(); ++i) rep += (i ? ", " : "") + std::to_string(g.out[i]);
-            char hd[640];
-            std::snprintf(hd, sizeof hd,
-                          "], \"prompt_n\": %zu, \"cached\": %d, \"read_s\": %.4f, \"write_s\": %.4f, \"drafted\": %d, \"accepted\": %d, "
-                          "\"rounds\": %d, \"draft_s\": %.4f, \"verify_s\": %.4f, \"back\": %d, \"ckpts\": %zu, \"ck_s\": %.4f, "
-                          "\"park\": %d, \"parks\": %zu, \"park_mb\": %zu, \"lh\": \"%016llx\", \"lh2\": \"%016llx\"}\n",
-                          tok.size(), g.cached, g.read_s, g.write_s, g.drafted, g.accepted, g.rounds, g.draft_s, g.verify_s, g.back,
-                          e.ckpts.size(), g.ck_s, g.park, e.parks.size(), e.park_bytes >> 20, g.lh, g.lh2);
-            rep += hd;
-        } catch (const PrefillCancelled&) {
-            // DFlash retains only the drafter rows close to the planned end of prefill.
-            // A canceled prefill may have skipped rows needed by the next request.
-            if (e.d2_on) e.reset();
-            close(c);
-            continue;
-        } catch (const std::exception& ex) {
-            e.reset();
-            rep = std::string("{\"error\": \"") + ex.what() + "\"}\n";
-        }
-        (void) !write(c, rep.data(), rep.size());
-        close(c);
-        e.ck_spare();   // p55: the client has its reply
-    }
-    close(s);
+        return scream::ComputeStep::again;
+    });
+    listener.reset();
     unlink(path.c_str());
-    return 0;
+    return result;
 }
+
+class MeglaModelWorker {
+public:
+    MeglaModelWorker(int argc_, char** argv_) : argc(argc_), argv(argv_) {}
+
+    int configure() {
+        setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+        signal(SIGPIPE, SIG_IGN);   // p15: a client that left makes write() fail instead of ending the server   // lazy loading can sync a context on a kernel's first launch (a cross-card wait deadlocks)
+        const char* sampler_env = std::getenv("INK2_STRATA_SAMPLER");
+        shared_sampler = sampler_env && std::strcmp(sampler_env, "1") == 0;
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            auto nx = [&]() -> std::string {
+                if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+                return argv[++i];
+            };
+            if (a == "--model") model = nx();
+            else if (a == "--tokens") tokens = nx();
+            else if (a == "--gen") gen = std::stoi(nx());
+            else if (a == "--dump") dump = nx();
+            else if (a == "--ctx") ctx = std::stoi(nx());
+            else if (a == "--sampler") {
+                const auto value = nx();
+                if (value != "native" && value != "strata-inkling") {
+                    throw std::runtime_error("--sampler must be native or strata-inkling");
+                }
+                shared_sampler = value == "strata-inkling";
+            } else if (a == "--sampling") sampling_fields = nx();
+            else if (a == "--inkling-draft-verification") draft_verification = parse_draft_verification(nx(), DraftVerification::target);
+            else if (a == "--repetition-guard") {
+                const auto value = nx();
+                if (value != "on" && value != "off") throw std::runtime_error("--repetition-guard requires on or off");
+                repetition_guard = value == "on";
+            }
+            else if (a == "--num-passes") {
+                const auto value = nx();
+                size_t parsed = 0;
+                try {
+                    num_passes = std::stoi(value, &parsed);
+                } catch (const std::logic_error&) {
+                    num_passes = 0;
+                }
+                if (parsed != value.size() || num_passes < 1 || num_passes > NPASS) {
+                    throw std::runtime_error("--num-passes must be between 1 and " + std::to_string(NPASS));
+                }
+            }
+            else if (a == "--serve") sock = nx();
+            else if (a == "--logits") logits_out = nx();
+            else if (a == "--logits-all") { logits_out = nx(); logits_all = true; }   // every row of the last window (writing path)
+            else if (a == "--mtp") mtp = nx();
+            else if (a == "--draft-vocab") draft_vocab = nx();
+            else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
+        }
+        if (sampling_fields && !shared_sampler) throw std::runtime_error("--sampling requires --sampler strata-inkling");
+        if (draft_verification == DraftVerification::rejection && !shared_sampler)
+            throw std::runtime_error("rejection draft verification requires --sampler strata-inkling");
+        default_sampling = sampling_fields ? parse_sampling_fields(*sampling_fields, 64) : SampleOpts{};
+        if (model.empty()) {
+            std::fprintf(stderr, "usage: ink2_v1 --model M.gguf (--tokens zetoni.bin [--gen N] [--dump DIR] | --serve SOCK)\n"
+                                 "              [--ctx C] [--num-passes N] [--sampler native|strata-inkling] [--sampling FIELDS]\n"
+                                 "              [--repetition-guard on|off] [--inkling-draft-verification native|target|rejection]\n");
+            return 1;
+        }
+        if (num_passes != NPASS && (!mtp.empty() || !dump.empty())) {
+            throw std::runtime_error("reduced pass counts require disabling the model drafter and layer dumps");
+        }
+        return 0;
+    }
+
+    int load() {
+        engine.emplace(model, ctx, mtp, num_passes, draft_vocab);
+        return 0;
+    }
+
+    int execute(scream::WorkerClock::time_point) {
+        Engine& e = *engine;
+        const int eos = (int) e.g.i("tokenizer.ggml.eos_token_id");
+        if (!sock.empty()) return serve(e, sock, eos, shared_sampler, default_sampling, repetition_guard, draft_verification);
+        FILE* f = std::fopen(tokens.c_str(), "rb");
+        if (!f) { std::fprintf(stderr, "cannot read %s\n", tokens.c_str()); return 1; }
+        int32_t n = 0;
+        if (std::fread(&n, 4, 1, f) != 1) return 1;
+        std::vector<int> ids(n);
+        if (std::fread(ids.data(), 4, n, f) != (size_t) n) return 1;
+        std::fclose(f);
+        if (!dump.empty()) {
+            e.dumping = true;
+            e.d_lout.resize(NSLOT);
+            e.d_aout.resize(NSLOT);
+            e.d_fout.resize(NSLOT);
+        }
+        const double t0 = now_s();
+        const int nr = e.feed(ids.data(), n, !dump.empty() || logits_all);
+        const double t1 = now_s();
+        std::printf("poziv %d zetonov v %.3f s (%.1f tok/s)\n", n, t1 - t0, n / (t1 - t0));
+        if (!dump.empty()) {
+            for (int s = 0; s < e.active_slots; ++s) {
+                write_dump(dump + "/l_out-" + std::to_string(s) + ".bin", e.d_lout[s], N);
+                write_dump(dump + "/attn_out-" + std::to_string(s) + ".bin", e.d_aout[s], N);
+                write_dump(dump + "/ffn_out-" + std::to_string(s) + ".bin", e.d_fout[s], N);
+            }
+            FILE* lf = std::fopen((dump + "/logiti.bin").c_str(), "wb");
+            const int32_t first = n - nr, nv = NVU;
+            std::fwrite(&n, 4, 1, lf);
+            std::fwrite(&nv, 4, 1, lf);
+            std::fwrite(&first, 4, 1, lf);
+            for (int r = 0; r < nr; ++r) std::fwrite(e.h_logits + (size_t) r * NV, 4, NVU, lf);
+            std::fclose(lf);
+            e.dumping = false;
+        }
+        if (!logits_out.empty()) {
+            FILE* lf = std::fopen(logits_out.c_str(), "wb");
+            const int32_t first = logits_all ? n - nr : n - 1, nv = NVU;
+            std::fwrite(&n, 4, 1, lf);
+            std::fwrite(&nv, 4, 1, lf);
+            std::fwrite(&first, 4, 1, lf);
+            for (int r = logits_all ? 0 : nr - 1; r < nr; ++r) std::fwrite(e.h_logits + (size_t) r * NV, 4, NVU, lf);
+            std::fclose(lf);
+        }
+        TokenPicker picker(default_sampling, n);
+        auto pick = [&](float* logits) {
+            return picker.rng ? picker.pick(logits, e.processed, e.processed.size()) : Engine::argmax(logits);
+        };
+        int next = pick(e.h_logits + (size_t) (nr - 1) * NV);
+        std::printf("prvi %d\n", next);
+        if (gen > 0) {
+            std::vector<int> out{next};
+            const double t2 = now_s();
+            for (int i = 1; i < gen && next != eos; ++i) {
+                e.feed(&next, 1, false);
+                if (repetition_guard && scream::inkling::detect_repetition_loop(out)) break;
+                next = pick(e.h_logits);
+                out.push_back(next);
+            }
+            const double t3 = now_s();
+            std::printf("pisanje %zu zetonov v %.3f s (%.2f tok/s):", out.size(), t3 - t2, (out.size() - 1) / std::max(1e-9, t3 - t2));
+            for (int x : out) std::printf(" %d", x);
+            std::printf("\n");
+        }
+        return 0;
+    }
+
+    int on_error(scream::WorkerPhase, const std::exception& error) {
+        std::fprintf(stderr, "ink2_v1: %s\n", error.what());
+        return 2;
+    }
+
+private:
+    int argc;
+    char** argv;
+    std::string model, tokens, dump, sock, logits_out, mtp, draft_vocab;
+    std::optional<std::string> sampling_fields;
+    int gen = 0, ctx = 32768, num_passes = NPASS;
+    bool logits_all = false, repetition_guard = false, shared_sampler = false;
+    DraftVerification draft_verification = DraftVerification::target;
+    SampleOpts default_sampling;
+    std::optional<Engine> engine;
+};
 
 }  // namespace ink2
 
-int main(int argc, char** argv) {
-    using namespace ink2;
-    setenv("CUDA_MODULE_LOADING", "EAGER", 1);
-    if (getenv("INK2_RTRACE")) g_rtrace = std::fopen(getenv("INK2_RTRACE"), "a");   // p31
-    signal(SIGPIPE, SIG_IGN);   // p15: a client that left makes write() fail instead of ending the server   // lazy loading can sync a context on a kernel's first launch (a cross-card wait deadlocks)
-    std::string model, tokens, dump, sock, logits_out, mtp;   // --mtp F: the DSpark drafter (dspark-Inkling-2-Mini-Q8_0.gguf)   // --logits F: the last row's logits after the prompt (logiti.bin format)
-    int gen = 0, ctx = 32768;
-    bool logits_all = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto nx = [&]() -> std::string {
-            if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
-            return argv[++i];
-        };
-        if (a == "--model") model = nx();
-        else if (a == "--tokens") tokens = nx();
-        else if (a == "--gen") gen = std::stoi(nx());
-        else if (a == "--dump") dump = nx();
-        else if (a == "--ctx") ctx = std::stoi(nx());
-        else if (a == "--serve") sock = nx();
-        else if (a == "--logits") logits_out = nx();
-        else if (a == "--logits-all") { logits_out = nx(); logits_all = true; }   // every row of the last window (writing path)
-        else if (a == "--mtp") mtp = nx();
-        else if (a == "--draft-vocab") g_draft_vocab = nx();
-        else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
-    }
-    if (model.empty()) { std::fprintf(stderr, "usage: ink2_v1 --model M.gguf (--tokens tokens.bin [--gen N] [--dump DIR] | --serve SOCK) [--ctx C]\n"); return 1; }
-    Engine e(model, ctx, mtp);
-    const int eos = (int) e.g.i("tokenizer.ggml.eos_token_id");
-    if (!sock.empty()) return serve(e, sock, eos);
-    FILE* f = std::fopen(tokens.c_str(), "rb");
-    if (!f) { std::fprintf(stderr, "cannot read %s\n", tokens.c_str()); return 1; }
-    int32_t n = 0;
-    if (std::fread(&n, 4, 1, f) != 1) return 1;
-    std::vector<int> ids(n);
-    if (std::fread(ids.data(), 4, n, f) != (size_t) n) return 1;
-    std::fclose(f);
-    if (!dump.empty()) {
-        e.dumping = true;
-        e.d_lout.resize(NSLOT);
-        e.d_aout.resize(NSLOT);
-        e.d_fout.resize(NSLOT);
-    }
-    const double t0 = now_s();
-    const int nr = e.feed(ids.data(), n, !dump.empty() || logits_all);
-    const double t1 = now_s();
-    std::printf("prompt %d tokens in %.3f s (%.1f tok/s)\n", n, t1 - t0, n / (t1 - t0));
-    if (!dump.empty()) {
-        for (int s = 0; s < NSLOT; ++s) {
-            write_dump(dump + "/l_out-" + std::to_string(s) + ".bin", e.d_lout[s], N);
-            write_dump(dump + "/attn_out-" + std::to_string(s) + ".bin", e.d_aout[s], N);
-            write_dump(dump + "/ffn_out-" + std::to_string(s) + ".bin", e.d_fout[s], N);
-        }
-        FILE* lf = std::fopen((dump + "/logiti.bin").c_str(), "wb");
-        const int32_t first = n - nr, nv = NVU;
-        std::fwrite(&n, 4, 1, lf);
-        std::fwrite(&nv, 4, 1, lf);
-        std::fwrite(&first, 4, 1, lf);
-        for (int r = 0; r < nr; ++r) std::fwrite(e.h_logits + (size_t) r * NV, 4, NVU, lf);
-        std::fclose(lf);
-        e.dumping = false;
-    }
-    if (!logits_out.empty()) {
-        FILE* lf = std::fopen(logits_out.c_str(), "wb");
-        const int32_t first = logits_all ? n - nr : n - 1, nv = NVU;
-        std::fwrite(&n, 4, 1, lf);
-        std::fwrite(&nv, 4, 1, lf);
-        std::fwrite(&first, 4, 1, lf);
-        for (int r = logits_all ? 0 : nr - 1; r < nr; ++r) std::fwrite(e.h_logits + (size_t) r * NV, 4, NVU, lf);
-        std::fclose(lf);
-    }
-    int next = Engine::argmax(e.h_logits + (size_t) (nr - 1) * NV);
-    std::printf("first %d\n", next);
-    if (gen > 0) {
-        std::vector<int> out{next};
-        const double t2 = now_s();
-        for (int i = 1; i < gen && next != eos; ++i) {
-            e.feed(&next, 1, false);
-            next = Engine::argmax(e.h_logits);
-            out.push_back(next);
-        }
-        const double t3 = now_s();
-        std::printf("writing %zu tokens in %.3f s (%.2f tok/s):", out.size(), t3 - t2, (out.size() - 1) / std::max(1e-9, t3 - t2));
-        for (int x : out) std::printf(" %d", x);
-        std::printf("\n");
-    }
-    return 0;
+#if defined(SCREAM_UNIFIED_NATIVE) && INK2_NC == 1
+int scream_ink2_one_card_main(int argc, char** argv)
+#elif defined(SCREAM_UNIFIED_NATIVE)
+int scream_ink2_v1_main(int argc, char** argv)
+#else
+int main(int argc, char** argv)
+#endif
+{
+    return scream::run_model_worker<ink2::MeglaModelWorker>(argc, argv);
 }

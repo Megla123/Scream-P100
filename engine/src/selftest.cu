@@ -22,6 +22,7 @@
 #include "kernels.hpp"
 #include "model.hpp"
 #include "selftest.hpp"
+#include "../core/cuda_resources.hpp"
 
 namespace fnx {
 namespace {
@@ -174,11 +175,13 @@ std::string test_expert() {
     A.n_out = nrows;
     A.row_bytes = row_bytes;
     try {
-        moe_gate_up_mma(A, w.size(), dj.p, dn.p, 2, dx.p, dout.p, nullptr);
+        scream::CudaResources table_owner;
+        const auto* tables = FNX_ARCH < 70 ? make_p100_moe_tables(table_owner, nullptr) : nullptr;
+        moe_gate_up_mma(tables, A, w.size(), dj.p, dn.p, 2, dx.p, dout.p, nullptr);
+        if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "expert tile");
     } catch (const std::exception& ex) {
         return std::string("expert tile: ") + ex.what();
     }
-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "expert tile");
     const std::vector<float> out = dout.down();
     int bad = 0;
     for (int t = 0; t < ntok; ++t)

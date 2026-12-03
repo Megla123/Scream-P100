@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "gguf.hpp"
+#include "packed_iq4_nl.hpp"
+#include "packed_q8.hpp"
 
 namespace fnx {
 namespace conv {
@@ -55,10 +57,6 @@ inline float bf2f(uint16_t b) {
     return f;
 }
 
-inline const int8_t* kvalues_iq4nl() {
-    static const int8_t k[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-    return k;
-}
 // IQ3_S's grid (ggml-common.h iq3s_grid): 4 magnitudes a row, one byte each
 inline const uint32_t* iq3s_grid() {
     static const uint32_t g[512] = {
@@ -149,15 +147,7 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
     case T_BF16:
         for (size_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, src + 2 * i, 2); y[i] = bf2f(h); }
         return;
-    case T_Q8_0:
-        for (size_t b = 0; b < n / 32; ++b) {
-            const uint8_t* p = src + b * 34;
-            uint16_t dh;
-            std::memcpy(&dh, p, 2);
-            const float d = h2f(dh);
-            for (int j = 0; j < 32; ++j) y[b * 32 + j] = d * (float) (int8_t) p[2 + j];
-        }
-        return;
+    case T_Q8_0: scream::decode_q8_0(src, y, n, h2f); return;
     case T_Q4_0:
         for (size_t b = 0; b < n / 32; ++b) {
             const uint8_t* p = src + b * 18;
@@ -179,18 +169,7 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
             for (int j = 0; j < 64; ++j) y[b * 64 + j] = d * (float) ((int) ((p[2 + j / 4] >> (2 * (j % 4))) & 3) - 1);
         }
         return;
-    case T_IQ4_NL:
-        for (size_t b = 0; b < n / 32; ++b) {
-            const uint8_t* p = src + b * 18;
-            uint16_t dh;
-            std::memcpy(&dh, p, 2);
-            const float d = h2f(dh);
-            for (int j = 0; j < 16; ++j) {
-                y[b * 32 + j] = d * (float) kvalues_iq4nl()[p[2 + j] & 0xF];
-                y[b * 32 + j + 16] = d * (float) kvalues_iq4nl()[p[2 + j] >> 4];
-            }
-        }
-        return;
+    case T_IQ4_NL: scream::decode_iq4_nl(src, y, n, h2f); return;
     case T_IQ4_XS:
         for (size_t b = 0; b < n / 256; ++b) {
             const uint8_t* p = src + b * 136;
@@ -205,8 +184,8 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
                 const int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
                 const float dl = d * (float) (ls - 32);
                 for (int j = 0; j < 16; ++j) {
-                    o[j] = dl * (float) kvalues_iq4nl()[qs[j] & 0xF];
-                    o[j + 16] = dl * (float) kvalues_iq4nl()[qs[j] >> 4];
+                    o[j] = dl * (float) scream::iq4_nl_codes[qs[j] & 0xF];
+                    o[j + 16] = dl * (float) scream::iq4_nl_codes[qs[j] >> 4];
                 }
                 o += 32;
                 qs += 16;

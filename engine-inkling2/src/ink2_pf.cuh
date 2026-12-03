@@ -68,29 +68,16 @@ __global__ void k_conv_par(const float* x, int C, const float* st, const float* 
     const int t = (int) (i / C), c = (int) (i % C);
     auto in = [&](int tt) { return tt >= 0 ? x[(size_t) tt * C + c] : st[(size_t) (3 + tt) * C + c]; };
     const float s0 = in(t - 3), s1 = in(t - 2), s2 = in(t - 1), xt = x[i];
-    float o = 0.0f;
-    o += s0 * w[c * 4 + 0];
-    o += s1 * w[c * 4 + 1];
-    o += s2 * w[c * 4 + 2];
-    o += xt * w[c * 4 + 3];
-    if (dyn) {
-        const float* dt = dyn + ((size_t) t * (C / hs) + c / hs) * NCONV;
-        o = o + dt[0] * xt;
-        o = o + dt[1] * s2;
-        o = o + dt[2] * s1;
-        o = o + dt[3] * s0;
-    }
-    y[i] = (xt + o) * k;
+    y[i] = scream::shortconv::step<scream::shortconv::Order::serial>(
+        make_float4(s0, s1, s2, xt), scream::shortconv::load_taps(w + c * 4), k, dyn != nullptr,
+        [&] { return scream::shortconv::load_taps(dyn + ((size_t) t * (C / hs) + c / hs) * NCONV); });
 }
 __global__ void k_conv_state(const float* x, int C, float* st, int T) {   // the state = the last 3 inputs (rows before 0 from the state)
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    float v[3];
-    for (int k = 0; k < 3; ++k) {
-        const int tt = T - 3 + k;
-        v[k] = tt >= 0 ? x[(size_t) tt * C + c] : st[(size_t) (3 + tt) * C + c];
-    }
-    for (int k = 0; k < 3; ++k) st[(size_t) k * C + c] = v[k];
+    scream::commit_shortconv_history(st + c, C, st + c, C, T, [&](int row) {
+        return x + (size_t) row * C + c;
+    });
 }
 // the expert lists of a chunk: counts per expert, then each (t, k) its row in the expert-sorted order (cursor by atomics: the order
 // within an expert does not change any row's result)

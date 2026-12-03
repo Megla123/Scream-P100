@@ -21,8 +21,7 @@
 #else
 #include "engine_impl.hpp"
 #endif
-#include "owned.hpp"
-#include "numa_ring.hpp"   // numa_ring_patch.py
+#include "numa_ring.hpp"
 
 namespace fnx {
 
@@ -54,7 +53,7 @@ long host_available_mib();
 
 // n zeroed values on the current card, released by ~Engine
 void dalloc_note(const char* file, int line, size_t bytes);
-template <typename T> T* dalloc(size_t n, const char* file_ = __builtin_FILE(), int line_ = __builtin_LINE()) {
+template <typename T> T* dalloc(scream::CudaResources& resources, size_t n, const char* file_ = __builtin_FILE(), int line_ = __builtin_LINE()) {
     void* p = nullptr;
     const cudaError_t e = cudaMalloc(&p, n * sizeof(T));
     if (e != cudaSuccess) {
@@ -66,14 +65,14 @@ template <typename T> T* dalloc(size_t n, const char* file_ = __builtin_FILE(), 
         throw std::runtime_error("cudaMalloc of " + std::to_string((n * sizeof(T)) >> 20) + " MiB on card " + std::to_string(dev) + ": " +
                                  cudaGetErrorString(e) + " (" + std::to_string(free_b >> 20) + " MiB free)");
     }
+    resources.device_buffer(p);
     ck(FNX_ZERO_DEV(p, n * sizeof(T)), "cudaMemset");
-    own_dev(p);
     dalloc_note(file_, line_, n * sizeof(T));
     return (T*) p;
 }
 
 // n page-locked values every card can reach, released by ~Engine
-template <typename T> T* halloc(size_t n) {
+template <typename T> T* halloc(scream::CudaResources& resources, size_t n) {
     void* p = nullptr;
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable);
     if (e != cudaSuccess) {
@@ -81,13 +80,13 @@ template <typename T> T* halloc(size_t n) {
         throw std::runtime_error("cudaHostAlloc of " + std::to_string((n * sizeof(T)) >> 20) + " MiB: " + cudaGetErrorString(e) + " (" +
                                  std::to_string(host_available_mib()) + " MiB available)");
     }
-    own_pinned(p);
+    resources.pinned_buffer(p);
     return (T*) p;
 }
 
 // FNX_HOSTRING: n zeroed values in page-locked, mapped, portable host memory that every card loads from and stores to
 // (the exchange buffers between the cards); released by ~Engine
-template <typename T> T* hxalloc(size_t n) {
+template <typename T> T* hxalloc(scream::CudaResources& resources, size_t n) {
     void* p = nullptr;
     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
@@ -97,7 +96,7 @@ template <typename T> T* hxalloc(size_t n) {
                                  cudaGetErrorString(e) + " (" + std::to_string(host_available_mib()) + " MiB available)");
     }
     std::memset(p, 0, n * sizeof(T));
-    own_pinned(p);
+    resources.pinned_buffer(p);
     return (T*) p;
 }
 

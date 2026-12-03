@@ -97,27 +97,29 @@ inline int batch_check(const fnx::Model& m, fnx::Engine& e, const fnx::Mtp& mtp,
     auto run = [&](std::vector<fnx::BatchLane>& bl, std::vector<std::vector<int>>& got, int& windows, int& rows, double& ms) {
         const int n = (int) bl.size();
         got.assign((size_t) n, {});
+        std::vector<scream::OutputBudget> outputs((size_t) n, {gen});
         std::vector<bool> ended((size_t) n, false);
         windows = rows = 0;
         ms = 0;
         for (;;) {
             std::vector<fnx::BatchLane*> ls;
-            std::vector<int> idx, limit;
+            std::vector<int> idx;
+            std::vector<fnx::BatchDecoder::LaneWindow> batch;
             for (int r = 0; r < n; ++r)
-                if (!ended[(size_t) r] && (int) got[(size_t) r].size() < gen) {
+                if (!ended[(size_t) r] && !outputs[(size_t) r].exhausted()) {
                     ls.push_back(&bl[(size_t) r]);
                     idx.push_back(r);
-                    limit.push_back(gen - (int) got[(size_t) r].size());
+                    batch.push_back({bl[(size_t) r], outputs[(size_t) r]});
                 }
             if (ls.empty()) break;
             fnx::BatchDecoder::fit(ls);
             const auto t0 = std::chrono::steady_clock::now();
-            const auto out = dec.window(ls, limit, [&](int i, int t) { got[(size_t) idx[(size_t) i]].push_back(t); });
+            const auto out = dec.window(batch, [&](int i, int t) { got[(size_t) idx[(size_t) i]].push_back(t); });
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++windows;
             rows += dec.last_rows;
             for (size_t i = 0; i < out.size(); ++i)
-                if (out[i].eos) ended[(size_t) idx[i]] = true;
+                if (out[i].finish == fnx::Finish::stop) ended[(size_t) idx[i]] = true;
         }
     };
     const char* mode = fnx::batch_drafts() == fnx::BatchDrafts::lookup ? "lookup drafts" : "lookup drafts and the draft layer's chain";

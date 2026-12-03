@@ -288,7 +288,7 @@ __device__ __forceinline__ bool rr_topk_fast(const float (&s)[NEXP / 32], const 
         int r = 0;
         for (int q = 0; q < n; ++q) {
             const float w = cs[q];
-            r += w > v || (w == v && ci[q] < id);
+            r += scream::moe::ranks_before(w, ci[q], v, id);
         }
         if (r < K) out[r] = id;
     }
@@ -437,6 +437,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
             }
             continue;
         }
+        // Keep the fallback reductions inline to preserve Pascal instruction scheduling.
         float vb[NEXP / 32];
         if (lam > 0.f) {
             unsigned tk = 0;

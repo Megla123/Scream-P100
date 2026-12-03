@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "../core/cuda_resources.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
 #include "rope_gguf.hpp"
@@ -36,6 +37,12 @@
 #include <mutex>
 
 namespace fnx {
+
+struct Model::Resources {
+    scream::CudaResources weights;
+    scream::CudaResources experts;
+};
+
 
 bool g_lat_split = false;   // edge0_patch6.py (FNX_LAT_SPLIT; outside the file's anonymous namespace: model.hpp declares it)
 
@@ -307,10 +314,26 @@ TypeInfo block32(const Tensor& t) {
 // what each line of the load uploads, over both cards (FNX_PROF)
 std::map<int, std::pair<size_t, long>> g_put_note;
 std::mutex g_put_mu;
+
+enum class Q8Layout { packed, split };
+
 struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
-    std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
+    scream::CudaResources* owner = nullptr;
+    std::vector<void*>* draft_allocations = nullptr;
+
+    void retain_device(void* pointer) {
+        if (owner) owner->device_buffer(pointer, c.dev);
+        else if (draft_allocations) {
+            try {
+                draft_allocations->push_back(pointer);
+            } catch (...) {
+                cudaFree(pointer);
+                throw;
+            }
+        }
+    }
     template <typename T> T* put(const void* host, size_t bytes, int line = __builtin_LINE()) {
         {
             std::lock_guard<std::mutex> g(g_put_mu);
@@ -320,8 +343,10 @@ struct Up {
         }
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
-        else ck(cudaMalloc(&d, bytes), "cudaMalloc");
-        if (track) track->push_back(d);
+        else {
+            ck(cudaMalloc(&d, bytes), "cudaMalloc");
+            retain_device(d);
+        }
         ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
         c.bytes += bytes;
         return (T*) d;
@@ -360,6 +385,7 @@ struct Up {
         if (err != cudaSuccess)
             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
                                      cudaGetErrorString(err));
+        if (!store && owner) owner->pinned_buffer(hp);
         c.host_bytes += bytes;
         return (uint8_t*) hp;
     }
@@ -390,8 +416,8 @@ struct Up {
         char* vp = nullptr;
         if (np) {
             ck(cudaMalloc((void**) &vp, pt.size()), "experts: the permanent ones' block");
+            retain_device(vp);
             ck(cudaMemcpy(vp, pt.data(), pt.size(), cudaMemcpyHostToDevice), "experts: the permanent ones' upload");
-            c.perm_mem.push_back(vp);
             c.perm_bytes += pt.size();
             c.bytes += pt.size();
         }
@@ -453,7 +479,7 @@ struct Up {
             ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
             if (p == ec.arena_pool) continue;
             ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
-            if (track) track->push_back(ec.pool[p]);
+            retain_device(ec.pool[p]);
             c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
         }
         ec.n_dyn = (int) owner.size();
@@ -554,27 +580,6 @@ struct Up {
         }
         return put<uint16_t>(h.data(), h.size() * 2);
     }
-    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are)
-    DW dense(DW w) {
-        if (w.type != T_Q8_0) return w;
-        const size_t bytes = (size_t) w.n_out * w.row_bytes, nblk = bytes / 34;
-        std::vector<uint8_t> h(bytes);
-        ck(cudaMemcpy(h.data(), w.p, bytes, cudaMemcpyDeviceToHost), "dense: download");
-        if (store) store->free_dev(c.dev, w.p, bytes);   // the upload just before: its room is used again
-        else ck(cudaFree(w.p), "dense: free");
-        if (track) track->erase(std::remove(track->begin(), track->end(), (void*) w.p), track->end());   // not freed twice
-        c.bytes -= bytes;
-        std::vector<int8_t> q(nblk * 32);
-        std::vector<uint16_t> d(nblk);
-        for (size_t b = 0; b < nblk; ++b) {
-            std::memcpy(&d[b], &h[b * 34], 2);
-            std::memcpy(&q[b * 32], &h[b * 34 + 2], 32);
-        }
-        w.p = nullptr;
-        w.s.q = put<int8_t>(q.data(), q.size());
-        w.s.d = put<uint16_t>(d.data(), d.size() * 2);
-        return w;
-    }
     // bf16 values [n] as the split int8 layout (per 32 values: d = amax / 127, ggml's rounding)
     Q8S q8split_bf16(const uint16_t* v, size_t n) {
         std::vector<int8_t> q(n);
@@ -595,24 +600,33 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // a whole Q8_0 tensor as int8 values and f16 scales
-    Q8S q8split(const Tensor& t) {
-        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split needs Q8_0");
-        const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
-        std::vector<int8_t> q(n);
-        std::vector<uint16_t> d(n / 32);
-        for (size_t b = 0; b < n / 32; ++b) {
-            const uint8_t* blk = t.data + b * 34;
+    // Split the values and FP16 scales before uploading a Q8_0 matrix.
+    Q8S q8split_bytes(const uint8_t* bytes, size_t blocks) {
+        std::vector<int8_t> q(blocks * 32);
+        std::vector<uint16_t> d(blocks);
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint8_t* blk = bytes + b * 34;
             std::memcpy(&d[b], blk, 2);
             std::memcpy(&q[b * 32], blk + 2, 32);
         }
-        Q8S s;
-        s.q = put<int8_t>(q.data(), q.size());
-        s.d = put<uint16_t>(d.data(), d.size() * 2);
-        return s;
+        Q8S result;
+        result.q = put<int8_t>(q.data(), q.size());
+        result.d = put<uint16_t>(d.data(), d.size() * sizeof(uint16_t));
+        return result;
+    }
+    Q8S q8split(const Tensor& tensor) {
+        if (tensor.type != T_Q8_0) throw std::runtime_error(tensor.name + ": q8split needs Q8_0");
+        const size_t n = (size_t) (tensor.ne[0] * tensor.ne[1] * tensor.ne[2] * tensor.ne[3]);
+        return q8split_bytes(tensor.data, n / 32);
+    }
+    void upload_matrix(DW& w, const std::vector<uint8_t>& bytes, Q8Layout layout) {
+        if (layout == Q8Layout::split && w.type == T_Q8_0)
+            w.s = q8split_bytes(bytes.data(), bytes.size() / 34);
+        else
+            w.p = put<uint8_t>(bytes.data(), bytes.size());
     }
     // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
-    DW rows(const Tensor& t, const std::vector<int>& rows) {
+    DW rows(const Tensor& t, const std::vector<int>& rows, Q8Layout layout = Q8Layout::packed) {
         DW w;
         w.type = t.type;
         w.n_in = (int) t.ne[0];
@@ -620,11 +634,11 @@ struct Up {
         w.row_bytes = t.row_bytes();
         std::vector<uint8_t> h(rows.size() * w.row_bytes);
         for (size_t i = 0; i < rows.size(); ++i) std::memcpy(&h[i * w.row_bytes], row_of(t, rows[i], w.row_bytes), w.row_bytes);
-        w.p = put<uint8_t>(h.data(), h.size());
+        upload_matrix(w, h, layout);
         return w;
     }
     // rows r1 of t1 then rows r2 of t2 (same type and row width), one matrix
-    DW rows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2) {
+    DW rows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2, Q8Layout layout = Q8Layout::packed) {
         if (t1.type != t2.type || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
         DW w;
         w.type = t1.type;
@@ -635,13 +649,13 @@ struct Up {
         size_t o = 0;
         for (int r : r1) { std::memcpy(&h[o], row_of(t1, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
         for (int r : r2) { std::memcpy(&h[o], row_of(t2, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
-        w.p = put<uint8_t>(h.data(), h.size());
+        upload_matrix(w, h, layout);
         return w;
     }
 #if FNX_27B
     // rows r1 of t1, r2 of t2, then r3 of t3, one matrix
     DW rows3(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2, const Tensor& t3,
-             const std::vector<int>& r3) {
+             const std::vector<int>& r3, Q8Layout layout = Q8Layout::packed) {
         for (const Tensor* t : {&t2, &t3})
             if (t1.type != t->type || t1.ne[0] != t->ne[0]) throw std::runtime_error(t1.name + " and " + t->name + " do not stack");
         DW w;
@@ -653,7 +667,7 @@ struct Up {
         size_t o = 0;
         for (const auto& [t, rs] : {std::pair{&t1, &r1}, std::pair{&t2, &r2}, std::pair{&t3, &r3}})
             for (int r : *rs) { std::memcpy(&h[o], row_of(*t, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
-        w.p = put<uint8_t>(h.data(), h.size());
+        upload_matrix(w, h, layout);
         return w;
     }
 #endif
@@ -685,7 +699,7 @@ struct Up {
         return put<float>(h.data(), h.size() * 4);
     }
     // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice
-    DW cols(const Tensor& t, const std::vector<int>& blocks) {
+    DW cols(const Tensor& t, const std::vector<int>& blocks, Q8Layout layout = Q8Layout::packed) {
         const TypeInfo ti = block32(t);
         DW w;
         w.type = t.type;
@@ -700,7 +714,7 @@ struct Up {
         for (int r = 0; r < w.n_out; ++r)
             for (size_t b = 0; b < blocks.size(); ++b)
                 std::memcpy(&h[(size_t) r * w.row_bytes + b * ti.bytes], t.data + (size_t) r * src_row + (size_t) blocks[b] * ti.bytes, ti.bytes);
-        w.p = put<uint8_t>(h.data(), h.size());
+        upload_matrix(w, h, layout);
         return w;
     }
     // per expert: rows [r0, r1) (gate / up), expert-major
@@ -852,25 +866,25 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
     };
     const int ffs = c.fd1 - c.fd0, qkv = c.nq * 2 * HD + 2 * c.nkv * HD;
     auto attn = [&](LayerW& w, auto&& T) {
-        w.wq = up.dense(up.rows3(T("attn_q.weight"), qrows, T("attn_k.weight"), kvrows, T("attn_v.weight"), kvrows));
-        w.wo = up.dense(up.cols(T("attn_output.weight"), woblocks));
+        w.wq = up.rows3(T("attn_q.weight"), qrows, T("attn_k.weight"), kvrows, T("attn_v.weight"), kvrows, Q8Layout::split);
+        w.wo = up.cols(T("attn_output.weight"), woblocks, Q8Layout::split);
         w.q_norm = up.f32(T("attn_q_norm.weight"), HD);
         w.k_norm = up.f32(T("attn_k_norm.weight"), HD);
     };
     auto ffn = [&](LayerW& w, auto&& T) {
         w.attn_norm = up.f32(T("attn_norm.weight"), N);
         w.ffn_norm = up.f32(T("post_attention_norm.weight"), N);
-        w.ffn_gu = up.dense(up.rows2(T("ffn_gate.weight"), range(c.fd0, c.fd1), T("ffn_up.weight"), range(c.fd0, c.fd1)));
-        w.ffn_down = up.dense(up.cols(T("ffn_down.weight"), range(c.fd0 / 32, c.fd1 / 32)));
+        w.ffn_gu = up.rows2(T("ffn_gate.weight"), range(c.fd0, c.fd1), T("ffn_up.weight"), range(c.fd0, c.fd1), Q8Layout::split);
+        w.ffn_down = up.cols(T("ffn_down.weight"), range(c.fd0 / 32, c.fd1 / 32), Q8Layout::split);
     };
     c.L.resize(NL);
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
         auto T = [&](const char* s) -> const Tensor& { return L(l, s); };
         if (!is_attn(l)) {
-            w.qkvz = up.dense(up.rows2(T("attn_qkv.weight"), conv_rows, T("attn_gate.weight"), zrows));
+            w.qkvz = up.rows2(T("attn_qkv.weight"), conv_rows, T("attn_gate.weight"), zrows, Q8Layout::split);
             w.ab = up.f32_rows2(T("ssm_alpha.weight"), T("ssm_beta.weight"), vheads, N);
-            w.ssm_out = up.dense(up.cols(T("ssm_out.weight"), vblocks));
+            w.ssm_out = up.cols(T("ssm_out.weight"), vblocks, Q8Layout::split);
             w.conv = up.f32_rows(T("ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -896,7 +910,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
         st.done(l);
     }
     c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
-    c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
+    c.out = up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1), Q8Layout::split);
     q8(c.out, "output.weight");
     shape(c.out, c.v1 - c.v0, N, "output.weight's rows");
     st.done(NL);
@@ -904,7 +918,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
         auto T = [&](const char* s) -> const Tensor& { return st.t(NL + 1, "blk." + std::to_string(NL) + "." + s); };
         attn(c.mtp, T);
         ffn(c.mtp, T);
-        c.mtp_eh = up.dense(up.rows(T("nextn.eh_proj.weight"), range(0, N)));   // every card the whole of it
+        c.mtp_eh = up.rows(T("nextn.eh_proj.weight"), range(0, N), Q8Layout::split);   // every card the whole of it
         c.mtp_enorm = up.f32(T("nextn.enorm.weight"), N);
         c.mtp_hnorm = up.f32(T("nextn.hnorm.weight"), N);
         c.mtp_head_norm = up.f32(T("nextn.shared_head_norm.weight"), N);
@@ -923,13 +937,12 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory.
 // perm (FNX_EXPERT_DYN_GIB): those experts to VRAM for good as their layer loads, with no host copy
-// FNX_LATENT (edge0_patch.py): Edge0's group labels [NL][NEXP], in the mapping (Model::Model sets it)
-const int32_t* g_lat_labels = nullptr;
-
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts, const std::vector<std::vector<char>>& perm = {}) {
+               scream::CudaResources& weights, scream::CudaResources& experts,
+               Store* store, bool host_experts, const int32_t* latent_labels,
+               const std::vector<std::vector<char>>& perm = {}) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
-    Up up{c, store};
+    Up up{c, store, &weights};
     if (!perm.empty()) {
         c.perm_gu.assign((size_t) NL * NEXP, nullptr);
         c.perm_dn.assign((size_t) NL * NEXP, nullptr);
@@ -998,9 +1011,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                      " gate rows and 1 shared row k_router_route reads");
         w.router = up.bf16_cat(gi, gs, N);
         if (!is_attn(l)) {
-            w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
+            w.qkvz = up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows, Q8Layout::split);
             w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
-            w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
+            w.ssm_out = up.cols(L(l, "ssm_out.weight"), vblocks, Q8Layout::split);
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -1011,10 +1024,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
-            w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
-            w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
-            w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
+            w.wq = up.rows(L(l, "attn_q.weight"), qrows_all, Q8Layout::split);
+            w.wk = up.rows(L(l, "attn_k.weight"), kvrows_all, Q8Layout::split);
+            w.wv = up.rows(L(l, "attn_v.weight"), kvrows_all, Q8Layout::split);
+            w.wo = up.cols(L(l, "attn_output.weight"), woblocks, Q8Layout::split);
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");
@@ -1030,7 +1043,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
         }
         const char* pr = perm.empty() ? nullptr : perm[(size_t) l].data();
-        if (g_lat_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales
+        if (latent_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales
             if (c.ff0 % 64 || c.ff1 % 64) throw std::runtime_error("FNX_LATENT: a card's ff range is not in NVFP4's 64-value blocks");
             const Tensor& lb = L(l, "lat_exps");
             w.gu_e = up.lat_rows2(lb, c.ff0, c.ff1, w.gu_e_stride, hg, pr, pr ? c.perm_gu.data() + (size_t) l * NEXP : nullptr);
@@ -1041,7 +1054,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 for (int k = 0; k < 3; ++k) esc[(size_t) e * 4 + k] *= NVFP4_PRE;
             }
             w.lat_esc = up.put<float>(esc.data(), esc.size() * 4);
-            w.lat_lab = up.put<int>(g_lat_labels + (size_t) l * NEXP, (size_t) NEXP * 4);
+            w.lat_lab = up.put<int>(latent_labels + (size_t) l * NEXP, (size_t) NEXP * 4);
             // edge0_patch6.py, FNX_LAT_SPLIT: this card's half of the groups only (h: its place by its ff range, as in Engine::ffn_half)
             const int h = g_lat_split ? c.ff0 / (c.ff1 - c.ff0) : 0, ng = g_lat_split ? LAT_GH : LAT_G, g0 = h * ng;
             Tensor td = L(l, "lat_d");
@@ -1070,8 +1083,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd, pr,
                                   pr ? c.perm_dn.data() + (size_t) l * NEXP : nullptr);
         }
-        w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
-        w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
+        w.sh_gu = up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1), Q8Layout::split);
+        w.sh_down = up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32), Q8Layout::split);
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
         if (l == PLE_LAYER) {
             const Tensor& pk = L(l, "ple_key.weight");
@@ -1083,8 +1096,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             if (pv.ne[0] != N || pv.ne[1] != N)
                 throw std::runtime_error("fnx: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
                                          ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
-            c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
-            c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
+            c.ple_key = up.rows(pk, range(0, (int) pk.ne[1]), Q8Layout::split);
+            c.ple_value = up.rows(pv, range(0, (int) pv.ne[1]), Q8Layout::split);
             c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
             c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
             c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
@@ -1099,11 +1112,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
-    c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
+    c.out = up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1), Q8Layout::split);
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
-        Up ue{c, store, &c.expert_mem};
+        Up ue{c, store, &experts};
         ue.expert_cache(resident, hgu, hdn, arena_score, perm);
         c.expert_bytes = c.bytes - before;
     } else if (host_experts) c.ec_host_gu = hgu, c.ec_host_dn = hdn;   // the holder: placed by a worker
@@ -1272,7 +1285,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
     CardW sink;   // Up counts bytes into a CardW
     sink.dev = c.dev;
     mc.dev = c.dev;
-    Up up{sink, nullptr, &mc.allocs};
+    Up up{sink, nullptr, nullptr, &mc.allocs};
     auto bf16_of = [&](const Tensor& t) {
         if (t.type != T_BF16) throw std::runtime_error("mtp: " + t.name + " is not bf16");
         return (const uint16_t*) t.data;
@@ -1312,33 +1325,33 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         std::memcpy(h.data() + (size_t) NEXP * N, bf16_of(sg), (size_t) N * 2);
         w.router = up.put<uint16_t>(h.data(), h.size() * 2);
     }
-    w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qrows_all));
-    w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], kvrows_all));
-    w.wv = up.dense(up.rows(f["self_attn.v_proj.weight"], kvrows_all));
-    w.wo = up.dense(up.cols(f["self_attn.o_proj.weight"], woblocks));
+    w.wq = up.rows(f["self_attn.q_proj.weight"], qrows_all, Q8Layout::split);
+    w.wk = up.rows(f["self_attn.k_proj.weight"], kvrows_all, Q8Layout::split);
+    w.wv = up.rows(f["self_attn.v_proj.weight"], kvrows_all, Q8Layout::split);
+    w.wo = up.cols(f["self_attn.o_proj.weight"], woblocks, Q8Layout::split);
     w.q_norm = up.f32(f["self_attn.q_norm.weight"], HD);
     w.k_norm = up.f32(f["self_attn.k_norm.weight"], HD);
     const Tensor& iqk = f["self_attn.indexer.index_qk_proj.weight"];
     if (iqk.ne[1] != (QSA_HEADS + 1) * QSA_KEY || iqk.ne[0] != N)
         throw std::runtime_error("mtp: " + iqk.name + " is " + std::to_string(iqk.ne[0]) + " by " + std::to_string(iqk.ne[1]) + ", not the " +
                                  std::to_string(N) + " by " + std::to_string((QSA_HEADS + 1) * QSA_KEY) + " (queries then key) it reads");
-    w.idx_qk = up.dense(up.rows(iqk, range(0, (QSA_HEADS + 1) * QSA_KEY)));
+    w.idx_qk = up.rows(iqk, range(0, (QSA_HEADS + 1) * QSA_KEY), Q8Layout::split);
     w.idx_qn = up.f32(f["self_attn.indexer.q_layernorm.weight"], QSA_KEY);
     w.idx_kn = up.f32(f["self_attn.indexer.k_layernorm.weight"], QSA_KEY);
     w.gu_e = up.expert_rows2(f.gate, f.up, c.ff0, c.ff1, w.gu_e_stride);
     w.down_e = up.expert_cols(f.down, c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
-    w.sh_gu = up.dense(up.rows2(f["mlp.shared_expert.gate_proj.weight"], range(c.ff0, c.ff1), f["mlp.shared_expert.up_proj.weight"],
-                                range(c.ff0, c.ff1)));
-    w.sh_down = up.dense(up.cols(f["mlp.shared_expert.down_proj.weight"], range(c.ff0 / 32, c.ff1 / 32)));
-    mc.fc_emb = up.dense(up.rows(f["fc_embedding.weight"], range(0, N)));
-    mc.fc_hid = up.dense(up.rows(f["fc_hidden.weight"], range(0, N)));
+    w.sh_gu = up.rows2(f["mlp.shared_expert.gate_proj.weight"], range(c.ff0, c.ff1), f["mlp.shared_expert.up_proj.weight"],
+                       range(c.ff0, c.ff1), Q8Layout::split);
+    w.sh_down = up.cols(f["mlp.shared_expert.down_proj.weight"], range(c.ff0 / 32, c.ff1 / 32), Q8Layout::split);
+    mc.fc_emb = up.rows(f["fc_embedding.weight"], range(0, N), Q8Layout::split);
+    mc.fc_hid = up.rows(f["fc_hidden.weight"], range(0, N), Q8Layout::split);
     mc.norm_emb = up.f32(f["pre_fc_norm_embedding.weight"], N);
     mc.norm_hid = up.f32(f["pre_fc_norm_hidden.weight"], D);
     mc.mix_norm = up.f32(f["hyper_connection_mixer.hc_norm.weight"], D);
     mc.mix_down = q8("hyper_connection_mixer.input_mix_weight_down.weight");
     mc.mix_up = q8("hyper_connection_mixer.input_mix_weight_up.weight");
     std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
-    mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
+    mc.head = up.rows(*m.g.find("output.weight"), rows, Q8Layout::split);
     for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
@@ -1383,8 +1396,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
                 ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
                 CardW sink;   // Up counts bytes into a CardW
                 sink.dev = mc.dev = m.cards[c].dev;
-                Up up{sink, nullptr, &mc.allocs};
-                mc.head = up.dense(up.rows(*m.g.find("output.weight"), std::vector<int>(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1)));
+                Up up{sink, nullptr, nullptr, &mc.allocs};
+                mc.head = up.rows(*m.g.find("output.weight"), std::vector<int>(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1), Q8Layout::split);
                 if (!mc.head.s.q) throw std::runtime_error("mtp: output.weight is not Q8_0");
             } catch (const std::exception& e) { errs[c] = e.what(); }
         });
@@ -1457,7 +1470,11 @@ static void check_supported(const Gguf& g) {
     }
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+Model::~Model() = default;
+
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image)
+    : g(path), resources_(std::make_unique<Resources>()) {
+    const int32_t* latent_labels = nullptr;
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1475,7 +1492,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const Tensor& lt = g.t("lat_labels");
         for (size_t i = 0; i < (size_t) NL * NEXP; ++i)
             if (((const int32_t*) lt.data)[i] < 0 || ((const int32_t*) lt.data)[i] >= LAT_G) throw std::runtime_error("FNX_LATENT: a group label out of 0..7");
-        g_lat_labels = (const int32_t*) lt.data;
+        latent_labels = reinterpret_cast<const int32_t*>(lt.data);
         if (const char* s = std::getenv("FNX_LAT_SPLIT")) g_lat_split = std::atoi(s) != 0;   // edge0_patch6.py
         if (g_lat_split && NCARD != 2) throw std::runtime_error("FNX_LAT_SPLIT: two cards");
         if (g_lat_split) std::fprintf(stderr, "fnx: FNX_LAT_SPLIT: D and U by group, four groups a card (two exchanges a layer more)\n");
@@ -1658,8 +1675,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty(), perm);
+                load_card(st, cards[c], resident, arena ? &score : nullptr, resources_->weights, resources_->experts,
+                          how == Load::HOLD ? store : nullptr,
+                          how == Load::HOLD || !resident.empty(), latent_labels, perm);
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -1971,7 +1989,7 @@ void Model::place_experts() {
     each_card(cards, [&](CardW& c) {
         if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
         const size_t before = c.bytes;
-        Up up{c, nullptr, &c.expert_mem};
+        Up up{c, nullptr, &resources_->experts};
         if (resident.empty()) {   // every expert in VRAM: each layer's host copy is one block
             for (int l = 0; l < NL; ++l) {
                 LayerW& L = c.L[(size_t) l];
@@ -1987,9 +2005,8 @@ void Model::place_experts() {
 }
 
 void Model::free_experts() {
-    each_card(cards, [&](CardW& c) {
-        for (void* p : c.expert_mem) ck(cudaFree(p), "free experts");
-        c.expert_mem.clear();
+    resources_->experts.clear();
+    for (CardW& c : cards) {
         c.bytes -= c.expert_bytes;
         c.expert_bytes = 0;
         c.ec = ExpertCache{};
@@ -1999,7 +2016,7 @@ void Model::free_experts() {
             L.gu_e.p = L.down_e.p = nullptr;
             L.gu_e.ep = L.down_e.ep = nullptr;
         }
-    });
+    }
 }
 
 // ---------------------------------------------------------------- the holder's tables for a worker
@@ -2035,8 +2052,8 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-// 1008: the permanent experts (perm_*, ExpertCache n_dyn; FNX_EXPERT_DYN_GIB) are not in card_fields: the holder never has them
-static_assert(sizeof(CardW) == 1008, "CardW changed: put what load_card stores in card_fields, then update this size");
+// Permanent expert placement is outside the holder's image.
+static_assert(sizeof(CardW) == 960, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

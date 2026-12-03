@@ -10,6 +10,8 @@
 //  - head: the target's output on rows 1..7, a top-16 per card; the host merges them and walks the selector's lattice (Engine::d2_draft)
 #pragma once
 #include "ink2_dspark.cuh"   // DBLK, k_ds_headrope, k_ds_vstore, k_ds_swiglu (and ink2_kern.cuh)
+#include "../../shared/attention_reduce.cuh"
+#include "../../shared/dflash_convolution.cuh"
 
 namespace ink2 {
 
@@ -22,10 +24,8 @@ static_assert(D2H / NKV == 4, "k_d2_attn: 4 query heads a KV head");
 __global__ void k_d2_conv(const float* __restrict__ y, const float* __restrict__ d, const float* __restrict__ b, int side, float* __restrict__ out) {
     const int t = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= N) return;
-    const float* dt = d + (size_t) t * D2DYN + side * 2 * D2NG;
-    float o = (b[e] + dt[e / D2G]) * y[(size_t) t * N + e];
-    if (t > 0) o += (b[N + e] + dt[D2NG + e / D2G]) * y[(size_t) (t - 1) * N + e];
-    out[(size_t) t * N + e] = o;
+    out[(size_t) t * N + e] = scream::dflash::convolution<scream::dflash::TapArithmetic::product>(
+        y, d + side * 2 * D2NG, b, t, e, N, D2G, D2DYN);
 }
 
 // the block's attention, a part of D2KC keys of one KV head for all R rows x 4 query heads at once (the keys and values are read once):
@@ -96,17 +96,18 @@ __global__ void __launch_bounds__(256) k_d2_attn(const float* __restrict__ q, co
 __global__ void __launch_bounds__(128) k_d2_comb(const float* part, int nparts, float* out) {   // out [R][D2H][HD]
     const int t = blockIdx.y, h = blockIdx.x;
     const float* p = part + ((size_t) t * D2H + h) * nparts * (HD + 2);
-    float M = -INFINITY;
-    for (int i = 0; i < nparts; ++i) M = fmaxf(M, p[(size_t) i * (HD + 2)]);
-    float L = 0.0f, acc = 0.0f;
+    using namespace scream::attention;
+    // The contiguous partials use the drafter's original two-pass loop scheduling.
+    float maximum = -INFINITY;
+    for (int i = 0; i < nparts; ++i) maximum = fmaxf(maximum, p[(size_t) i * (HD + 2)]);
+    float mass = 0.0f, value = 0.0f;
     for (int i = 0; i < nparts; ++i) {
         const float* pi = p + (size_t) i * (HD + 2);
         if (pi[1] == 0.0f) continue;
-        const float f = expf(pi[0] - M);
-        L += pi[1] * f;
-        acc += pi[2 + threadIdx.x] * f;
+        const float scale = weight<Exp::natural>(pi[0], maximum);
+        add_partial<Add::expression>(mass, value, pi[1], pi[2 + threadIdx.x], scale);
     }
-    out[((size_t) t * D2H + h) * HD + threadIdx.x] = acc / L;
+    out[((size_t) t * D2H + h) * HD + threadIdx.x] = value / mass;
 }
 
 // a top-16 (values descending, ties: the smaller id first) of the entries [p * span, min(n, (p + 1) * span)) of row r (r = blockIdx.x,

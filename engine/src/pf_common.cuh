@@ -15,8 +15,8 @@
 #include <string>
 
 #include "kernels.hpp"
-#include "owned.hpp"
-#include "numa_ring.hpp"   // numa_ring_patch.py
+#include "../core/cuda_resources.hpp"
+#include "numa_ring.hpp"
 #include "pf_ring_plan.hpp"
 
 #ifndef FNX_ZERO_DEV
@@ -46,7 +46,7 @@ inline size_t pf_card_bytes = 0;
 inline std::vector<std::pair<char*, size_t>>* pf_carve = nullptr;
 // a buffer of n T's, zeroed and owned. A failure names the card, what is free there and what the prompt path already
 // holds: which of the two this allocation died between is the whole question when the pool is sized from free VRAM
-template <typename T> T* palloc(size_t n) {
+template <typename T> T* palloc(scream::CudaResources& resources, size_t n) {
     void* p = nullptr;
     if (pf_carve) {
         const size_t want = n * sizeof(T);
@@ -73,20 +73,20 @@ template <typename T> T* palloc(size_t n) {
                                  std::to_string(pf_card_bytes >> 20) + " MiB there already)");
     }
     pf_card_bytes += n * sizeof(T);
+    resources.device_buffer(p);
     ckc(FNX_ZERO_DEV(p, n * sizeof(T)), "cudaMemset");
-    own_dev(p);
     return (T*) p;
 }
 
 // FNX_HOSTRING: n zeroed values of page-locked, mapped, portable host memory both cards reach (the prompt path's exchange
 // buffers and flags), released by ~Engine
-template <typename T> T* hpalloc(size_t n) {
+template <typename T> T* hpalloc(scream::CudaResources& resources, size_t n) {
     void* p = nullptr;
     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) throw std::runtime_error("prefill: cudaHostAlloc of " + std::to_string(n * sizeof(T) >> 20) + " MiB: " + cudaGetErrorString(e));
     std::memset(p, 0, n * sizeof(T));
-    own_pinned(p);
+    resources.pinned_buffer(p);
     return (T*) p;
 }
 

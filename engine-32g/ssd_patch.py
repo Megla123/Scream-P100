@@ -28,8 +28,8 @@ shutil.copy(Path(__file__).resolve().parent / "ssd.hpp", S / "ssd.hpp")
 # ---------------------------------------------------------------- model.cpp: no host copies, the file places, the tags, the fill
 rep("model.cpp", '#include "model.hpp"\n', '#include "model.hpp"\n#include "ssd.hpp"   // ssd_patch.py\n')
 rep("model.cpp",
-    "    std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)\n",
-    "    std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)\n"
+    "    std::vector<void*>* draft_allocations = nullptr;\n",
+    "    std::vector<void*>* draft_allocations = nullptr;\n"
     "    int layer = -1;                       // ssd_patch.py: the layer being loaded (FNX_SSD_EXPERTS notes where its experts are in the file)\n")
 rep("model.cpp",
     "        std::vector<uint8_t> pt((size_t) np * stride);\n"
@@ -106,8 +106,8 @@ rep("model.cpp",
     "        up.layer = l;   // ssd_patch.py\n"
     "        const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;\n")
 rep("model.cpp",
-    "        if (g_lat_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales\n",
-    "        if (g_lat_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales\n"
+    "        if (latent_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales\n",
+    "        if (latent_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales\n"
     "            if (ssd_on()) throw std::runtime_error(\"FNX_SSD_EXPERTS: not for Edge0's latent experts\");   // ssd_patch.py\n")
 rep("model.cpp",
     "        w.down_e = up.expert_cols(L(l, \"ffn_down_exps.weight\"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd, pr,\n"
@@ -134,6 +134,7 @@ rep("model.cpp",
     "        if (how != Load::PLAIN || store) throw std::runtime_error(\"FNX_SSD_EXPERTS: a plain load only (not the lab's holder)\");\n"
     "        if (resident.empty()) throw std::runtime_error(\"FNX_SSD_EXPERTS needs the expert cache (FNX_EXPERT_RAM_GIB not off)\");\n"
     "        ssd_open(g);\n"
+    "        resources_->weights.own([] { ssd_close(); });\n"
     "        std::fprintf(stderr, \"fnx: FNX_SSD_EXPERTS: no routed expert in page-locked RAM; read from the file through the page cache \"\n"
     "                             \"when a card needs one (%d readers, a prompt's layers %d ahead)\\n\", ssd_threads(), ssd_ahead());\n"
     "    }\n"
@@ -159,7 +160,7 @@ rep("engine.cu",
     "    if (ssd_on() && live && !(over && dma))   // ssd_patch.py: a kernel would read host copies there are none of\n"
     "        throw std::runtime_error(\"FNX_SSD_EXPERTS: a window's misses not on the copy engine's path (FNX_SH_IN off, FNX_P100_DMA=1)\");\n")
 rep("engine.cu",
-    "    int* dlist = dalloc<int>(list.size());\n"
+    "    int* dlist = dalloc<int>(resources_, list.size());\n"
     "    ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), \"arena: fill list\");\n"
     "    cache_copy(ec, p, dlist, st);\n",
     "    if (ssd_on()) {   // ssd_patch.py: from the file through page-locked buffers (ssd_fill), the card's device current meanwhile\n"
@@ -178,7 +179,7 @@ rep("engine.cu",
     "        ck(cudaSetDevice(prev), \"cudaSetDevice\");\n"
     "        ssd_report(\"the arena's slots filled\");\n"
     "    } else {\n"
-    "    int* dlist = dalloc<int>(list.size());\n"
+    "    int* dlist = dalloc<int>(resources_, list.size());\n"
     "    ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), \"arena: fill list\");\n"
     "    cache_copy(ec, p, dlist, st);\n"
     "    }\n")
@@ -513,8 +514,9 @@ rep("prefill.cu",
     "    cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with\n"
     "    // ssd_patch.py, FNX_SSD_EXPERTS (ssd.hpp): a layer's staged experts read from the file into ssd_ring[l % ssd_ring_n] (page-locked, laid out as\n"
     "    // the stage: their gate|up parts, then their down parts) ssd_ahead() layers ahead by ssd_job[l], then copied into stage[l & 1] with one\n"
-    "    // copy; ssd_ev[k]: slot k's copy issued (the slot's next reader waits for it). ssd_list[l]: the experts staged at l, in order. The\n"
-    "    // ring lives as long as the process\n"
+    "    // copy; ssd_ev[k] signals completion of slot k's copy. Reading jobs finish before their events and buffers are released.\n"
+    "    scream::CudaResources ssd_ring_owner;\n"
+    "    scream::CudaResources ssd_event_owner;\n"
     "    char* ssd_ring[8] = {};\n"
     "    size_t ssd_ring_bytes = 0;\n"
     "    int ssd_ring_n = 0;\n"
@@ -528,6 +530,10 @@ rep("prefill.cu",
     "    // ssd_patch.py, FNX_SSD_EXPERTS: every read stages (there are no host copies to read in place)\n"
     "    if (ssd_on() && !pf_[0]->stage[0]) throw std::runtime_error(\"FNX_SSD_EXPERTS: the prompt path has no stages\");\n"
     "    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || ssd_on());\n")
+rep("prefill.cu",
+    "    const bool used_only = staging && nk == 1 && rows < pf_[0]->used_rows && !pf_[0]->rccl;\n",
+    "    // Selected copies expect host pointers; SSD experts must use the staging ring.\n"
+    "    const bool used_only = !ssd_on() && staging && nk == 1 && rows < pf_[0]->used_rows && !pf_[0]->rccl;\n")
 rep("prefill.cu",
     "                const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));\n",
     "                const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));\n"
@@ -562,15 +568,19 @@ rep("prefill.cu",
     "                for (int l = 0; l < NL - 1; ++l) need = std::max(need, p.ssd_list[l].size() * (p.ssd_gs[l] + p.ssd_ds[l]));\n"
     "                const int rn = ssd_ahead() + 1;\n"
     "                if (need > p.ssd_ring_bytes || rn != p.ssd_ring_n) {\n"
-    "                    for (int k = 0; k < p.ssd_ring_n; ++k) {\n"
-    "                        cudaEventSynchronize(p.ssd_ev[k]);\n"
-    "                        cudaFreeHost(p.ssd_ring[k]);\n"
-    "                        p.ssd_ring[k] = nullptr;\n"
-    "                    }\n"
+    "                    for (auto& job : p.ssd_job) if (job.valid()) job.wait();\n"
+    "                    for (int k = 0; k < p.ssd_ring_n; ++k) cudaEventSynchronize(p.ssd_ev[k]);\n"
+    "                    p.ssd_ring_owner.clear();\n"
+    "                    for (char*& ring : p.ssd_ring) ring = nullptr;\n"
+    "                    p.ssd_ring_n = 0;\n"
     "                    p.ssd_ring_bytes = std::max(need, p.ssd_ring_bytes);\n"
     "                    for (int k = 0; k < rn; ++k) {\n"
     "                        ckc(cudaHostAlloc((void**) &p.ssd_ring[k], p.ssd_ring_bytes, cudaHostAllocPortable), \"ssd ring\");\n"
-    "                        if (!p.ssd_ev[k]) ckc(cudaEventCreateWithFlags(&p.ssd_ev[k], cudaEventDisableTiming), \"ssd ring event\");\n"
+    "                        p.ssd_ring_owner.pinned_buffer(p.ssd_ring[k]);\n"
+    "                        if (!p.ssd_ev[k]) {\n"
+    "                            ckc(cudaEventCreateWithFlags(&p.ssd_ev[k], cudaEventDisableTiming), \"ssd ring event\");\n"
+    "                            p.ssd_event_owner.event(p.ssd_ev[k], w.dev);\n"
+    "                        }\n"
     "                    }\n"
     "                    p.ssd_ring_n = rn;\n"
     "                    std::fprintf(stderr, \"fnx ssd: device %d: a prompt ring of %d x %zu MiB page-locked\\n\", w.dev, rn, p.ssd_ring_bytes >> 20);\n"

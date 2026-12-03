@@ -1,8 +1,8 @@
 #include "gguf.hpp"
+#include "gguf_index.hpp"
+#include "gguf_shards.hpp"
 
 #include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <regex>
 #include <stdexcept>
 
 #include "tensor_convert.hpp"
@@ -54,65 +53,9 @@ size_t Tensor::row_bytes() const {
     return (size_t) (ne[0] / ti.block) * ti.bytes;
 }
 
-namespace {
-struct Cur {
-    const uint8_t* p;
-    const uint8_t* end;
-    template <typename T> T get() {
-        if (p + sizeof(T) > end) throw std::runtime_error("gguf: truncated header");
-        T v;
-        std::memcpy(&v, p, sizeof(T));
-        p += sizeof(T);
-        return v;
-    }
-    std::string str() {
-        const uint64_t n = get<uint64_t>();
-        if (p + n > end) throw std::runtime_error("gguf: truncated string");
-        std::string s((const char*) p, n);
-        p += n;
-        return s;
-    }
-};
-
-int scalar_size(uint32_t t) {
-    switch (t) {
-        case 0: case 1: case 7: return 1;
-        case 2: case 3: return 2;
-        case 4: case 5: case 6: return 4;
-        case 10: case 11: case 12: return 8;
-    }
-    return -1;
-}
-
-int64_t read_int(Cur& c, uint32_t t) {
-    switch (t) {
-        case 0: return c.get<uint8_t>();
-        case 1: return c.get<int8_t>();
-        case 2: return c.get<uint16_t>();
-        case 3: return c.get<int16_t>();
-        case 4: return c.get<uint32_t>();
-        case 5: return c.get<int32_t>();
-        case 7: return c.get<uint8_t>();
-        case 10: return (int64_t) c.get<uint64_t>();
-        case 11: return c.get<int64_t>();
-    }
-    throw std::runtime_error("gguf: not an integer type");
-}
-}  // namespace
-
 Gguf::Gguf(const std::string& first) {
-    std::smatch m;
-    static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
-    if (std::regex_match(first, m, split)) {
-        const int n = std::stoi(m[4]);
-        for (int i = 1; i <= n; ++i) {
-            char num[8];
-            std::snprintf(num, sizeof num, "%05d", i);
-            load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
-        }
-    } else {
-        load_shard(first, true);
-    }
+    const auto paths = scream::gguf::shard_paths(first, scream::gguf::ShardSelection::from_any);
+    for (size_t i = 0; i < paths.size(); ++i) load_shard(paths[i], i == 0);
     if (const char* d = std::getenv("FNX_LATENT")) add_latent(d);   // edge0_patch.py
     convert_small_tensors();
 }
@@ -156,18 +99,11 @@ void Gguf::convert_small_tensors() {
 // and the n-gram table from FNX_LATENT_PLE (default ISTA's shard 2, the same table: VODNIK). blk.l.ffn_{gate,up,down}_exps.weight
 // are added as shapes only (no file, no data): the placement code reads their sizes; the experts themselves come from lat_exps.
 int Gguf::map_raw(const std::string& path, size_t want) {
-    Map mp;
-    mp.path = path;
-    mp.fd = open(path.c_str(), O_RDONLY);
-    if (mp.fd < 0) throw std::runtime_error("FNX_LATENT: cannot open " + path);
-    struct stat st;
-    fstat(mp.fd, &st);
-    mp.size = (size_t) st.st_size;
-    if (mp.size != want)
-        throw std::runtime_error("FNX_LATENT: " + path + " is " + std::to_string(mp.size) + " bytes, not the " + std::to_string(want));
-    mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("FNX_LATENT: cannot map " + path);
-    maps_.push_back(mp);
+    scream::gguf::Mapping mapping(path);
+    if (mapping.size() != want)
+        throw std::runtime_error("FNX_LATENT: " + path + " is " + std::to_string(mapping.size()) +
+                                 " bytes, not the " + std::to_string(want));
+    maps_.push_back(std::move(mapping));
     return (int) maps_.size() - 1;
 }
 
@@ -190,7 +126,7 @@ void Gguf::add_latent(const std::string& dir) {
         t.shard = shard;
         t.offset = off;
         t.nbytes = bytes;
-        t.data = shard >= 0 ? (const uint8_t*) maps_[(size_t) shard].base + off : nullptr;
+        t.data = shard >= 0 ? maps_[(size_t) shard].base() + off : nullptr;
         if (!tensors_.emplace(name, t).second) throw std::runtime_error("FNX_LATENT: " + name + " is in the skeleton already");
     };
     const int se = map_raw(dir + "/experts.bin", NLY * LAYER);
@@ -209,113 +145,24 @@ void Gguf::add_latent(const std::string& dir) {
     std::fprintf(stderr, "gguf: FNX_LATENT %s: Edge0's latent experts (NVFP4), D/U (Q8_0) and labels beside the skeleton\n", dir.c_str());
 }
 
-Gguf::~Gguf() {
-    for (Map& mp : maps_) {
-        if (mp.base) munmap(mp.base, mp.size);
-        if (mp.fd >= 0) close(mp.fd);
-    }
-}
-
 void Gguf::load_shard(const std::string& path, bool meta) {
-    Map mp;
-    mp.path = path;
-    mp.fd = open(path.c_str(), O_RDONLY);
-    if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
-    struct stat st;
-    fstat(mp.fd, &st);
-    mp.size = (size_t) st.st_size;
-    mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
-    maps_.push_back(mp);
-    Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
-    if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
-    c.get<uint32_t>();
-    const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
-    uint64_t align = 32;
-    for (uint64_t i = 0; i < n_kv; ++i) {
-        const std::string key = c.str();
-        if (meta) keys_.insert(key);
-        const uint32_t vt = c.get<uint32_t>();
-        if (vt == 8) {
-            std::string v = c.str();
-            if (meta) strs_[key] = std::move(v);
-        } else if (vt == 9) {
-            const uint32_t et = c.get<uint32_t>();
-            const uint64_t n = c.get<uint64_t>();
-            if (et == 8) {
-#if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
-                if (meta && key == "tokenizer.ggml.tokens") {
-                    std::vector<std::string> v(n);
-                    for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
-                    str_arrays_[key] = std::move(v);
-                } else
+    const auto& mapping = maps_.emplace_back(path);
+#if FNX_27B
+    constexpr auto arrays = scream::gguf::ArrayMetadata::integers_and_tokens;
+#else
+    constexpr auto arrays = scream::gguf::ArrayMetadata::integers;
 #endif
-                for (uint64_t k = 0; k < n; ++k) c.str();
-            } else {
-                const int sz = scalar_size(et);
-                if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
-                if (meta && et != 6 && et != 12) {
-                    std::vector<int64_t> v(n);
-                    for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
-                    int_arrays_[key] = std::move(v);
-                } else {
-                    c.p += n * (uint64_t) sz;
-                }
-            }
-        } else if (vt == 6) {
-            const float v = c.get<float>();
-            if (meta) floats_[key] = v;
-        } else if (vt == 12) {
-            const double v = c.get<double>();
-            if (meta) floats_[key] = v;
-        } else {
-            const int64_t v = read_int(c, vt);
-            if (meta) ints_[key] = v;
-            if (key == "general.alignment") {
-                if (v < 1) throw std::runtime_error("gguf: general.alignment " + std::to_string(v) + " in " + path);
-                align = (uint64_t) v;
-            }
-        }
-    }
-    std::vector<Tensor> ts;
-    std::vector<uint64_t> offs;
-    for (uint64_t i = 0; i < n_t; ++i) {
-        Tensor t;
-        t.name = c.str();
-        const uint32_t n_dims = c.get<uint32_t>();
-        if (n_dims < 1 || n_dims > 4)
-            throw std::runtime_error("gguf: tensor " + t.name + " has " + std::to_string(n_dims) + " dimensions in " +
-                                     path + " (1 to 4 allowed)");
-        t.n_dims = (int) n_dims;
-        for (int d = 0; d < t.n_dims; ++d) {
-            const uint64_t ne = c.get<uint64_t>();
-            if (ne < 1 || ne > (uint64_t) INT64_MAX)
-                throw std::runtime_error("gguf: tensor " + t.name + " has size " + std::to_string(ne) +
-                                         " in dimension " + std::to_string(d) + " in " + path);
-            t.ne[d] = (int64_t) ne;
-        }
-        t.type = c.get<uint32_t>();
-        offs.push_back(c.get<uint64_t>());
-        ts.push_back(t);
-    }
-    const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.base) + align - 1) / align * align;
-    for (size_t i = 0; i < ts.size(); ++i) {
-        Tensor& t = ts[i];
-        const TypeInfo ti = type_info(t.type);
-        // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
-        uint64_t n_el = 1, nbytes = 0, end = 0;
-        for (int d = 0; d < 4; ++d)
-            if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
-                throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
-        if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
-            __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
-            end > mp.size)
-            throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
-        t.nbytes = (size_t) nbytes;
-        t.data = (const uint8_t*) mp.base + data0 + offs[i];
-        t.shard = (int) maps_.size() - 1;
-        t.offset = data0 + offs[i];
-        tensors_[t.name] = t;
+    for (auto& location : scream::gguf::index_shard(mapping, meta ? &metadata_ : nullptr, arrays, type_info)) {
+        Tensor tensor;
+        tensor.name = std::move(location.name);
+        tensor.type = location.type;
+        tensor.n_dims = location.n_dims;
+        std::copy_n(location.ne, 4, tensor.ne);
+        tensor.data = mapping.base() + location.offset;
+        tensor.nbytes = location.size;
+        tensor.shard = (int) maps_.size() - 1;
+        tensor.offset = location.offset;
+        tensors_[tensor.name] = tensor;
     }
 }
 
@@ -327,34 +174,34 @@ const Tensor& Gguf::t(const std::string& name) const {
     if (const Tensor* p = find(name)) return *p;
     throw std::runtime_error("gguf: no tensor " + name);
 }
-bool Gguf::has(const std::string& key) const { return ints_.count(key) || floats_.count(key) || int_arrays_.count(key); }
+bool Gguf::has(const std::string& key) const { return metadata_.integers.count(key) || metadata_.floats.count(key) || metadata_.integer_arrays.count(key); }
 int64_t Gguf::i(const std::string& key) const {
-    auto it = ints_.find(key);
-    if (it == ints_.end()) throw std::runtime_error("gguf: no integer key " + key);
+    auto it = metadata_.integers.find(key);
+    if (it == metadata_.integers.end()) throw std::runtime_error("gguf: no integer key " + key);
     return it->second;
 }
 double Gguf::f(const std::string& key) const {
-    auto it = floats_.find(key);
-    if (it == floats_.end()) throw std::runtime_error("gguf: no float key " + key);
+    auto it = metadata_.floats.find(key);
+    if (it == metadata_.floats.end()) throw std::runtime_error("gguf: no float key " + key);
     return it->second;
 }
 const std::string& Gguf::s(const std::string& key) const {
-    auto it = strs_.find(key);
-    if (it == strs_.end()) throw std::runtime_error("gguf: no string key " + key);
+    auto it = metadata_.strings.find(key);
+    if (it == metadata_.strings.end()) throw std::runtime_error("gguf: no string key " + key);
     return it->second;
 }
 #if FNX_27B
 const std::vector<std::string>& Gguf::tokens() const {
-    auto it = str_arrays_.find("tokenizer.ggml.tokens");
-    if (it == str_arrays_.end()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens");
+    auto it = metadata_.string_arrays.find("tokenizer.ggml.tokens");
+    if (it == metadata_.string_arrays.end()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens");
     return it->second;
 }
 #endif
 
 std::vector<int64_t> Gguf::ia(const std::string& key) const {
-    auto it = int_arrays_.find(key);
-    if (it == int_arrays_.end()) throw std::runtime_error("gguf: no integer array " + key);
-    return it->second;
+    auto it = metadata_.integer_arrays.find(key);
+    if (it == metadata_.integer_arrays.end()) throw std::runtime_error("gguf: no integer array " + key);
+    return {it->second.begin(), it->second.end()};
 }
 
 // ---------------------------------------------------------------- Stager

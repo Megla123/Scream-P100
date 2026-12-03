@@ -7,6 +7,10 @@
 #include <cuda_runtime.h>
 #include <mma.h>   // HIP: src/hip/mma.h (gfx12 WMMA)
 
+#include "attention_reduce.cuh"
+#include "gated_delta_rule.cuh"
+#include "shortconv_history.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +42,9 @@
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #undef cudaFuncSetAttribute   // ggml's maps it to hipFuncSetAttribute(const void*, ...); the tree's template takes the kernel
 #endif
+
+#include "moe_router.cuh"
+#include "rms_norm.cuh"
 
 // compiled in parts (Makefile: build/kernels_pN.o with -DFNX_KPART=N), each with its share of the launchers below and
 // so only the template kernels they instantiate: one file's ~700 kernels took ~7 minutes on one core
@@ -471,18 +478,13 @@ __global__ void __launch_bounds__(HS * 4) k_gdn_step(float* S, const float* conv
         __syncthreads();
         const float gv = __expf(g[t * nv + lv]), bv = beta[t * nv + lv];
         const float vv = row[2 * nk * HS + lv * HS + col];
-        float kv = 0.f;
-#pragma unroll
-        for (int r = 0; r < 32; ++r) kv += s[r] * ks[part * 32 + r];
+        const auto key = [&](int row) { return ks[part * 32 + row]; };
+        float kv = scream::gdn::column_dot<scream::gdn::Math::expression>(s, key);
         kv += __shfl_xor_sync(0xffffffffu, kv, 1);
         kv += __shfl_xor_sync(0xffffffffu, kv, 2);
-        const float delta = (vv - gv * kv) * bv;
-        float at = 0.f;
-#pragma unroll
-        for (int r = 0; r < 32; ++r) {
-            s[r] = gv * s[r] + ks[part * 32 + r] * delta;
-            at += s[r] * qs[part * 32 + r];
-        }
+        const float delta = scream::gdn::residual(vv, gv, kv, bv);
+        float at = scream::gdn::advance_and_project<scream::gdn::Math::expression>(s, gv, delta, key,
+            [&](int row) { return qs[part * 32 + row]; });
         at += __shfl_xor_sync(0xffffffffu, at, 1);
         at += __shfl_xor_sync(0xffffffffu, at, 2);
         if (part == 0) o[(size_t) t * nv * HS + lv * HS + col] = at * scale;
@@ -642,27 +644,25 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     }
 }
 
+__device__ __forceinline__ scream::attention::Reduction reduce_attention_splits(
+    const AttPart* partials, const float* accumulators, size_t base, int channel) {
+    using namespace scream::attention;
+    return reduce<Exp::fast, Mask::empty_maximum, Add::fused_weight_first, Add::fused_weight_first, Sink::none, ATT_SPLITS>(
+        ATT_SPLITS, -INFINITY, [&](int split) { return partials[base + split].m; },
+        [&](int split) { return partials[base + split].z; },
+        [&](int split) { return accumulators[(base + split) * HD + channel]; });
+}
+
 // this card's splits of head h, row t, as one partial: part[(t * NQH + h) * (HD + 2)] = acc (HD), m, z
 __global__ void __launch_bounds__(HD) k_attn_local(const float* acc_in, const AttPart* mz_in, float* part) {
     const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const size_t base = ((size_t) t * NQH + h) * ATT_SPLITS;
-    float mx = -INFINITY;
-#pragma unroll
-    for (int s = 0; s < ATT_SPLITS; ++s) mx = fmaxf(mx, mz_in[base + s].m);
-    float z = 0.f, acc = 0.f;
-#pragma unroll
-    for (int s = 0; s < ATT_SPLITS; ++s) {
-        const AttPart p = mz_in[base + s];
-        if (p.m == -INFINITY) continue;
-        const float w = __expf(p.m - mx);
-        z = fmaf(w, p.z, z);
-        acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
-    }
+    const auto merged = reduce_attention_splits(mz_in, acc_in, base, i);
     float* o = part + ((size_t) t * NQH + h) * (HD + 2);
-    o[i] = acc;
+    o[i] = merged.value;
     if (i == 0) {
-        o[HD] = mx;
-        o[HD + 1] = z;
+        o[HD] = merged.maximum;
+        o[HD + 1] = merged.mass;
     }
 }
 
@@ -787,19 +787,8 @@ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const floa
                                                      int nq) {
     const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const size_t base = ((size_t) t * nq + h) * ATT_SPLITS;
-    float mx = -INFINITY;
-#pragma unroll
-    for (int s = 0; s < ATT_SPLITS; ++s) mx = fmaxf(mx, mz_in[base + s].m);
-    float z = 0.f, acc = 0.f;
-#pragma unroll
-    for (int s = 0; s < ATT_SPLITS; ++s) {
-        const AttPart p = mz_in[base + s];
-        if (p.m == -INFINITY) continue;
-        const float w = __expf(p.m - mx);
-        z = fmaf(w, p.z, z);
-        acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
-    }
-    out[((size_t) t * nq + h) * HD + i] = acc / z * sigm(qg[((size_t) t * nq + h) * 2 * HD + HD + i]);
+    const auto merged = reduce_attention_splits(mz_in, acc_in, base, i);
+    out[((size_t) t * nq + h) * HD + i] = merged.value / merged.mass * sigm(qg[((size_t) t * nq + h) * 2 * HD + HD + i]);
 }
 
 #include "attn_prompt.cuh"
@@ -2826,9 +2815,10 @@ namespace {
 __global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, float eps) {
     __shared__ float sh[32];
     const float* xr = x + (size_t) blockIdx.x * n;
-    float s = 0.f;
+    using namespace scream::rms;
+    float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
-    const float r = rsqrtf(block_sum(s, sh) / (float) n + eps);
+    const float r = multiplier<Inverse::rsqrt>(block_sum(s, sh), n, eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * w[i];
 }
 // R[t][c][i] = h[t][c][i] + e[t][i]
@@ -2849,9 +2839,10 @@ __global__ void k_rms_norm_streams(const float* x, const float* w, float* y, int
     __shared__ float sh[32];
     const float* xr = x + (size_t) blockIdx.x * n;
     const float* wr = w + (size_t) (blockIdx.x % hc) * n;
-    float s = 0.f;
+    using namespace scream::rms;
+    float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
-    const float r = rsqrtf(block_sum(s, sh) / (float) n + eps);
+    const float r = multiplier<Inverse::rsqrt>(block_sum(s, sh), n, eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * wr[i];
 }
 }  // namespace
