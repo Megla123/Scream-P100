@@ -102,8 +102,9 @@ def stop_listener(process, timeout):
 
 
 ENGINE_ENV_PREFIXES = (
-    "INK2_", "FNX_", "STRATA_", "SCREAM_", "SP100_", "CUDA_", "CUBLAS_",
-    "GGML_", "OMP_", "OPENBLAS_", "MKL_", "HIP_", "ROCR_", "LD_",
+    "INK2_", "IK2_", "INK_", "FNX_", "SFNX_", "STRATA_", "SCREAM_", "SP100_",
+    "HY4_", "HY4S_", "GGML_", "CUDA_", "CUBLAS_", "GPU_", "HIP_", "HSA_", "ROCR_",
+    "ROCM_", "OMP_", "OPENBLAS_", "MKL_", "LD_",
 )
 
 
@@ -117,7 +118,7 @@ def worker_environment(spec, devices):
 def environment_fingerprint(spec, devices):
     effective = worker_environment(spec, devices)
     return parity.digest({name: value for name, value in effective.items()
-                          if name == "PATH" or name.startswith(ENGINE_ENV_PREFIXES)})
+                          if name in ("PATH", "TMPDIR") or name.startswith(ENGINE_ENV_PREFIXES)})
 
 
 @contextmanager
@@ -320,6 +321,7 @@ def main(argv=None):
     args.results.mkdir(parents=True)
     report = {
         "command": shlex.join([sys.executable, *sys.argv]), "plan_sha256": sha256(args.plan),
+        "workload_contract_version": 2,
         "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
         "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
         "requests_sha256": sha256(requests), "source_pins": parity.read_json(HERE / "source-pins.json"),

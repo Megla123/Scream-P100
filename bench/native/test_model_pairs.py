@@ -98,6 +98,9 @@ class ModelPairsTest(unittest.TestCase):
             self.assertEqual(original, workload_contract(plan, False))
         with patch.dict("os.environ", {"INK2_PF_ZIP": "0", "STRATA_TRACE": "1"}, clear=True):
             self.assertNotEqual(original, workload_contract(plan, False))
+        with patch.dict("os.environ", {"INK2_PF_ZIP": "1", "STRATA_TRACE": "1",
+                                       "IK2_EP_SPLIT": "0.5"}, clear=True):
+            self.assertNotEqual(original, workload_contract(plan, False))
 
     def test_workload_contract_detects_a_changed_configuration_file(self):
         with TemporaryDirectory() as directory:
