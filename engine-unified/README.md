@@ -8,6 +8,11 @@ cmake --build build-unified --target scream-p100 --parallel 4
 build-unified/scream-p100 --list-backends
 ```
 
+If multiple CUDA installations are present, set both
+`-DCUDAToolkit_ROOT=/path/to/cuda-12.8` and
+`-DCMAKE_CUDA_COMPILER=/path/to/cuda-12.8/bin/nvcc` when configuring a fresh
+build directory. The compiler and libraries should come from the same toolkit.
+
 Use a separate build directory with `-DSCREAM_UNIFIED_32G=ON` for the
 SSD-backed tensor-split worker. Keep the entire build directory together
 if you move it, including `bin/`, `native/`, and `scream-native.path`.
