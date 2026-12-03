@@ -49,7 +49,11 @@ answer, including when the prompt requests an exact format. On two P100s,
 split `4,4,8` shortened prefill by 4.6–4.8% on six exact-output samples
 across two launch orders. On the other two samples, it returned
 `739 packages` where the full-expert worker returned the requested bare
-number `739`. This fixture does not measure general reasoning quality.
+number `739`. Split `3,3,8` shortened prefill by 6.8–7.9% across
+the fixture. It preserved the final answer on the same six samples, but
+changed the response including reasoning on all eight. Its arithmetic
+answer repeated the question and computation after the number.
+This fixture does not measure general reasoning quality.
 
 Each executable in `bin/` selects the matching native module by its filename.
 For direct native use, invoke `scream-p100 --backend NAME` followed by that
