@@ -239,6 +239,10 @@ class PerformanceRunnerTest(unittest.TestCase):
             v2 = collect(root / "v2", "new executable path", "same output", workload_contract_version=2)
         self.assertTrue(all(row["status"] == "different_conditions"
                             for row in compare_summaries(old, v2)["changes"]))
+        # Previously saved HTTP summaries did not serialize the version.
+        for measurement in old["measurements"]:
+            for run in measurement["runs"]:
+                run["contract"].pop("workload_contract_version")
         comparable = compare_summaries(old, new)["changes"]
         self.assertEqual({row["metric"] for row in comparable}, {"startup_s", "elapsed_s"})
         self.assertTrue(all(row["status"] == "comparable" for row in comparable))

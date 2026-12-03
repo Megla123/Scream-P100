@@ -166,6 +166,9 @@ def comparison_conditions(before, after):
     samples = before["runs"] + after["runs"]
     conditions = [{key: value for key, value in sample["contract"].items() if key not in OUTPUT_FIELDS}
                   for sample in samples]
+    if before["variant"] in {"http", "http-batch"}:
+        for condition in conditions:
+            condition.setdefault("workload_contract_version", 1)
     work_count_fallback = None if before["variant"] in MODEL_VARIANTS else True
     return all(condition == conditions[0] and condition.get("work_counts", work_count_fallback) is not None
                and "incomplete_rounds" not in condition
