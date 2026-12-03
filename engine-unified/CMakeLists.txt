@@ -17,6 +17,7 @@ set(STRATA_BUILD_SPLIT ON)
 get_filename_component(repo "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(worker "${CMAKE_CURRENT_BINARY_DIR}/workers-${SCREAM_UNIFIED_32G}")
 set(_stage "${CMAKE_CURRENT_BINARY_DIR}/strata-source")
+set(_ink_rel "src/inkling2")
 # Recreate the staged inputs from repository files, then copy only changed files into the build tree.
 file(GLOB_RECURSE stage_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
   "${repo}/engine/*" "${repo}/engine-32g/*" "${repo}/engine-inkling2/src/*"
