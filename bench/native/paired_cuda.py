@@ -77,7 +77,7 @@ def candidate_sources(repo, revision, paths):
     with tempfile.TemporaryDirectory() as folder:
         stage = Path(folder)
         archive = stage / "workers.tar"
-        git(repo, "archive", "--output", archive, revision, "engine", "engine-inkling2/src")
+        git(repo, "archive", "--output", archive, revision, "engine", "engine-32g", "engine-inkling2/src")
         subprocess.run(["tar", "-xf", archive], cwd=stage, check=True)
         for name in ("workers.patch", "loop-controls.patch"):
             patch = git(repo, "show", f"{revision}:engine-unified/{name}")
