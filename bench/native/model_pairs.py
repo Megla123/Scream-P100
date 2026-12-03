@@ -101,13 +101,29 @@ def stop_listener(process, timeout):
             os.close(fd)
 
 
-@contextmanager
-def listener(spec, devices, host, port, model, authorization, log, timeout, stop_timeout):
-    assert_unbound(host, port)
-    env = os.environ | spec.get("env", {}) | {
+ENGINE_ENV_PREFIXES = (
+    "INK2_", "FNX_", "STRATA_", "SCREAM_", "SP100_", "CUDA_", "CUBLAS_",
+    "GGML_", "OMP_", "OPENBLAS_", "MKL_", "HIP_", "ROCR_", "LD_",
+)
+
+
+def worker_environment(spec, devices):
+    return os.environ | spec.get("env", {}) | {
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "CUDA_VISIBLE_DEVICES": devices,
     }
+
+
+def environment_fingerprint(spec, devices):
+    effective = worker_environment(spec, devices)
+    return parity.digest({name: value for name, value in effective.items()
+                          if name == "PATH" or name.startswith(ENGINE_ENV_PREFIXES)})
+
+
+@contextmanager
+def listener(spec, devices, host, port, model, authorization, log, timeout, stop_timeout):
+    assert_unbound(host, port)
+    env = worker_environment(spec, devices)
     with log.open("xb") as stream:
         started = time.perf_counter()
         process = subprocess.Popen(spec["argv"], cwd=spec.get("cwd"), env=env, stdin=subprocess.DEVNULL,
@@ -228,6 +244,11 @@ def workload_contract(plan, control, baseline_artifacts=None):
     settings = {key: value for key, value in plan.items()
                 if key not in {"requests", "token_file", "candidate"}}
     settings["authorization"] = plan.get("token_file") is not None
+    devices = plan.get("devices")
+    settings["effective_engine_environment"] = {
+        side: environment_fingerprint(plan[side], devices)
+        for side in (("baseline",) if control else ("baseline", "candidate"))
+    }
     settings["configuration_files"] = {"baseline": configuration_files(plan["baseline"])}
     if baseline_artifacts is not None:
         settings["baseline_artifacts"] = baseline_artifacts

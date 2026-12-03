@@ -89,6 +89,16 @@ class ModelPairsTest(unittest.TestCase):
         self.assertNotEqual(workload_contract(first, False), workload_contract(changed, False))
         self.assertEqual(workload_contract(first, True), workload_contract(changed, True))
 
+    def test_workload_contract_tracks_effective_ambient_engine_settings(self):
+        arm = {"argv": ["/engine"], "env": {"STRATA_TRACE": "0"}}
+        plan = {"baseline": arm, "candidate": arm, "devices": "GPU-test"}
+        with patch.dict("os.environ", {"INK2_PF_ZIP": "1", "STRATA_TRACE": "1"}, clear=True):
+            original = workload_contract(plan, False)
+        with patch.dict("os.environ", {"INK2_PF_ZIP": "1", "STRATA_TRACE": "2"}, clear=True):
+            self.assertEqual(original, workload_contract(plan, False))
+        with patch.dict("os.environ", {"INK2_PF_ZIP": "0", "STRATA_TRACE": "1"}, clear=True):
+            self.assertNotEqual(original, workload_contract(plan, False))
+
     def test_workload_contract_detects_a_changed_configuration_file(self):
         with TemporaryDirectory() as directory:
             recipe = Path(directory) / "cookbook.json"
