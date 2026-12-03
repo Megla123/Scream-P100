@@ -76,3 +76,25 @@ license. The split worker uses the checked-in llama.cpp headers from
 `3cf03257f219afbe7334045ff7c6a06ac68c627d`, the same revision used by the existing build.
 CMake performs no network fetch. The original build scripts and
 engine source trees remain usable independently.
+
+## Reproduce the performance comparisons
+
+Use the pinned standalone Scream revision listed in
+[bench/native/source-pins.json](../bench/native/source-pins.json) for the
+original Megla and tensor-split workers. The unpatched Strata snapshot in
+this tree can also be built directly as the standalone Strata control:
+
+```sh
+cmake -S engine-unified/vendor/strata -B build-strata-control \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=60 \
+  -DSTRATA_EXPERIMENTAL_SM60=ON -DSTRATA_PORTABLE=ON \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=OFF -DSTRATA_BUILD_TESTS=OFF
+cmake --build build-strata-control --target strata strata-inkling --parallel 2
+```
+
+Use the same CUDA toolkit and host compiler for both builds. Follow the
+[benchmark instructions](../bench/native/README.md) to pair the executables
+on the same GPU UUIDs with the same weights and launch settings. The
+native Flash-Next prefill harness takes the `scream-p100` dispatcher as
+`--candidate`. The HTTP harness uses the worker aliases in run files
+as shown above.
