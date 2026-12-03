@@ -33,7 +33,9 @@ to the selected backend.
 
 The Inkling launcher defaults to its existing worker and still accepts
 `INK2_CARDS` and `INK2_MULTI`. To run the Unified Megla backend, pass its
-socket-compatible worker path to that same launcher.
+socket-compatible worker path to that same launcher. Leave `INK2_MULTI`
+unset for the Unified Megla worker. Select `INK2_MULTI=tpb` or `INK2_MULTI=pp`
+with the original workers for Megla's multi-conversation mode.
 
 ```sh
 bash engine-inkling2/run.sh DATA 512k 8080 --engine /absolute/path/build-unified/bin/ink2_v1
