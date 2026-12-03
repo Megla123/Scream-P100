@@ -17,7 +17,7 @@ Use the pinned standalone sources in [source-pins.json](source-pins.json) with t
 | Packed rows and layer schedule | Same real models and quantizations in each standalone/unified pair; vary Inkling pass count where both sides accept it | Token and cache parity, model startup and GPU placement, prefill/decode rates, tensor reading and layer-plan unit results |
 | Split storage paths | Scream split normal and `--32g`, same binary build options, same expert data, cache budgets and RAM tier | Initial resident memory, prompt/decode rates, cache hit parity and batch response equality |
 | Loader, scheduler and lifecycle | Cold startup, repeated startup, serial/batch requests, cancel, warm continuation, idle model exit | Ready time, request timing, VRAM, cancellation and resource cleanup |
-| Configuration and serving | Shared settings unit suite; compare raw and configured launch settings; OpenAI text, reasoning, tool SSE, vision and parallel workload | Resolved effective settings, response signature, output counts, first SSE/output/argument timing, max frame gap and VRAM |
+| Selection and serving | Select the original and Unified workers using the existing executable field or Inkling launcher; exercise OpenAI text, reasoning, tool SSE, vision and parallel workloads | Worker identity, response signature, output counts, first SSE/output/argument timing, max frame gap and VRAM |
 
 ## Runtime combinations
 
@@ -27,6 +27,6 @@ Run the workload on each applicable standalone/unified model pair. Record limits
 - **Strata Inkling 2 Mini**. Standalone Strata Inkling and the unified Inkling worker, with the same native model, cache settings, draft weights and vision inputs. Exercise supported CPU/GPU placement, continuation and batch cases separately.
 - **Scream split**. Match normal and `--32g` variants against equivalent unified builds. Exercise Flash-Next with MTP, prompt lookup, parallel slots and expert residency. Use a host with enough RAM for the ordinary non-SSD profile.
 - **Strata layer**. Match the original Strata layer worker to the unified layer worker. Cover Flash-Next fixed and adaptive expert residency, QSA, batching and applicable draft profiles. Use the shared native prompt fixture as the initial parity check. Use `flash-layer-http.json` to compare cold and warm streaming and multichunk prefill through the HTTP adapter.
-- **Dense Qwen 3.8 27B**. Compare the standalone llama-server with the same llama-server configured through the `qwen-3.8` profile. Verify effective command options and serving behavior.
+- **Dense Qwen 3.8 27B**. Verify that the existing launcher still selects llama-server. The optional engine supplies Flash-Next and Inkling workers, so there is no paired Unified worker for the dense model.
 
 Check the [comparison commands](README.md) before collecting runtime evidence. The status of a suite stays open until its final candidate build is measured against its matching standalone control.
