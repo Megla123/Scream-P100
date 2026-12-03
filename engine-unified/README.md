@@ -40,6 +40,11 @@ Strata Inkling run JSON with a Strata server that supports that worker.
 Use `build-unified/bin/strata-inkling` as the executable and keep the Strata
 Inkling model, tokenizer and worker arguments in that same run file.
 
+The Unified Megla worker also accepts `--read-experts K1,K2,K3`, `--read-exact N`,
+and `--read-split-tail 0|1`. Pass them after selecting it with `--engine`.
+These options override the corresponding `INK2_READ_*` environment values.
+Full experts and split disabled remain the defaults.
+
 Each executable in `bin/` selects the matching native module by its filename.
 For direct native use, invoke `scream-p100 --backend NAME` followed by that
 worker's normal arguments. This build adds no Recipe or Cookbook layer.
