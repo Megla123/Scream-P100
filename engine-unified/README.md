@@ -42,6 +42,21 @@ Unified, copy your run JSON and change only `exe` to the absolute path to
 `bash run.sh DATA --config FILE`. Keep the arguments and weights appropriate
 to the selected backend.
 
+Both tensor-split variants are included. Build with
+`-DSCREAM_UNIFIED_32G=OFF` for the ordinary RAM-backed worker or
+`-DSCREAM_UNIFIED_32G=ON` for the SSD-backed worker. Each build provides
+`bin/strata-split-2`. Point the run file to the build that matches the
+original engine's mode and keep the model and expert-cache settings the
+same. The ordinary RAM-backed variant builds, but its full-model runtime
+comparison requires a host that can run the original non-SSD profile.
+
+To reproduce that comparison, follow the
+[paired model benchmark instructions](../bench/native/README.md#model-serving).
+Use the original worker in the baseline run file and the optional worker
+in the candidate copy. Save both run files and the benchmark output with
+the results so the model, RAM tier, cache settings, and generated output
+can be checked alongside the timing.
+
 ### Inkling
 
 The Inkling launcher defaults to its existing worker and still accepts
