@@ -354,6 +354,12 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
 
 ## 📰 News
 
+- **3 Dec 2026:** 🤝 **A community port to AMD: the split engine on two Radeon Instinct MI25.** bicktwister's
+  [Scream-GFX900](https://github.com/bicktwister/Scream-GFX900) builds `strata-split-2` for gfx900 (Vega 10) through HIP.
+  Their numbers, on their machine: Flash-Next IQ3_S writes at 26-27 tok/s and reads a 3.1k-token prompt at about 368 tok/s
+  (4k context, both cards on PCIe 3.0 x4, 64 GB of RAM); llama.cpp with ROCm on the same cards writes at 5.0 tok/s. It is
+  their fork, not part of this repository, and we have not run it.
+
 - **2 Dec 2026 (later):** 🦑 ⚠️ **Inkling 2 Mini can read long prompts 9-15 % faster: an opt-in, lossy.**
   `INK2_READ_EXPERTS=3,3,8` reads a prompt with 3 instead of 8 experts a token in the first two of the loop's three passes.
   The third pass, the prompt's last 2,048 tokens and every written token stay full.
