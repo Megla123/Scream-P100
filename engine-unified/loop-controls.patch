@@ -47,7 +47,7 @@
      }
      if (cancelled && (*cancelled)()) throw PrefillCancelled{};
      g.read_s = now_s() - t0;
-@@ -4427,6 +4437,35 @@
+@@ -4427,6 +4437,36 @@
              else if (a == "--logits") logits_out = nx();
              else if (a == "--logits-all") { logits_out = nx(); logits_all = true; }   // every row of the last window (writing path)
              else if (a == "--mtp") mtp = nx();
@@ -56,6 +56,7 @@
 +                          "  --read-experts K1,K2,K3   Per-pass prefill expert counts (1-8 each)\n"
 +                          "  --read-exact N           Full-expert prompt tail in tokens (default 2048)\n"
 +                          "  --read-split-tail 0|1    Split prefill at the tail boundary (default 0)");
++                help_requested = true;
 +                return 0;
 +            }
 +            else if (a == "--read-experts" || a == "--read-exact" || a == "--read-split-tail") {
@@ -83,3 +84,25 @@
              else if (a == "--draft-vocab") draft_vocab = nx();
              else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
          }
+@@ -4447,11 +4487,13 @@
+     }
+
+     int load() {
++        if (help_requested) return 0;
+         engine.emplace(model, ctx, mtp, num_passes, draft_vocab);
+         return 0;
+     }
+
+     int execute(scream::WorkerClock::time_point) {
++        if (help_requested) return 0;
+         Engine& e = *engine;
+         const int eos = (int) e.g.i("tokenizer.ggml.eos_token_id");
+         if (!sock.empty()) return serve(e, sock, eos, shared_sampler, default_sampling, repetition_guard, draft_verification);
+@@ -4530,6 +4572,7 @@
+     std::string model, tokens, dump, sock, logits_out, mtp, draft_vocab;
+     std::optional<std::string> sampling_fields;
+     int gen = 0, ctx = 32768, num_passes = NPASS;
++    bool help_requested = false;
+     bool logits_all = false, repetition_guard = false, shared_sampler = false;
+     DraftVerification draft_verification = DraftVerification::target;
+     SampleOpts default_sampling;
