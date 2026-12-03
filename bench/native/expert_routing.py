@@ -3,7 +3,7 @@
 import json
 import re
 
-from paired_cuda import HERE, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
+from paired_cuda import HERE, candidate_sources, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
 
 
 MEGLA = ("engine-inkling2/src/ink2_kern.cuh", "engine-inkling2/src/ink2_fuse.cuh")
@@ -57,9 +57,9 @@ def source_bundle(args):
         megla_after, strata_after, flash_after = megla_before, strata_before, flash_before
     else:
         revision = git(args.candidate, "rev-parse", f"{args.candidate_revision}^{{commit}}").strip()
-        megla_after = [git(args.candidate, "show", f"{revision}:{path}") for path in MEGLA]
+        megla_after = candidate_sources(args.candidate, revision, MEGLA)
         strata_after = staged_strata(args, revision, pins["strata"], STRATA)
-        flash_after = git(args.candidate, "show", f"{revision}:{FLASH}")
+        flash_after, = candidate_sources(args.candidate, revision, (FLASH,))
     header = None if args.control else "moe_router.cuh"
     snippets = {
         "megla": wrap(megla(*megla_before), megla(*megla_after), header),

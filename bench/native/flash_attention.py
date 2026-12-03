@@ -3,7 +3,7 @@
 import json
 import re
 
-from paired_cuda import HERE, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
+from paired_cuda import HERE, candidate_sources, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
 
 
 SPLIT = ("engine/src/kernels.cu", "engine/src/model.hpp")
@@ -43,7 +43,7 @@ def source_bundle(args):
         split_after, qsa_after = split_before, qsa_before
     else:
         revision = git(args.candidate, "rev-parse", f"{args.candidate_revision}^{{commit}}").strip()
-        split_after = [git(args.candidate, "show", f"{revision}:{path}") for path in SPLIT]
+        split_after = candidate_sources(args.candidate, revision, SPLIT)
         qsa_after, = staged_strata(args, revision, pins["strata"], (QSA,))
     header = None if args.control else "attention_reduce.cuh"
     snippets = {

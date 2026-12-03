@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from paired_cuda import HERE, constants, git, output, sha256, summarize
+from paired_cuda import HERE, candidate_header, candidate_sources, constants, git, output, sha256, summarize
 
 
 def extract(text, anchor):
@@ -20,10 +20,10 @@ def extract(text, anchor):
 
 
 def source(repo, revision):
-    kernel = git(repo, "show", f"{revision}:engine/src/engine.cu")
-    geometry = git(repo, "show", f"{revision}:engine/src/model.hpp")
+    kernel, geometry, conversion = candidate_sources(repo, revision, (
+        "engine/src/engine.cu", "engine/src/model.hpp", "engine/src/tensor_convert.hpp"
+    ))
     flash_geometry = geometry[geometry.index("constexpr int N = 2560"):geometry.index("}  // namespace fnx")]
-    conversion = git(repo, "show", f"{revision}:engine/src/tensor_convert.hpp")
     turns = constants(flash_geometry, ("N", "PLE_DIM", "PLE_ORDERS", "PLE_HEADS"))
     return turns + '#include "packed_rows_model.hpp"\n' + extract(conversion, "inline float h2f(") + extract(
         kernel, "void Engine::embed_rows("
@@ -47,7 +47,7 @@ def main():
         includes = []
         if not args.control:
             for name in ("packed_q8.hpp", "packed_iq4_nl.hpp", "ple_rows.hpp"):
-                (root / name).write_text(git(args.candidate, "show", f"{target}:shared/{name}"))
+                (root / name).write_text(candidate_header(args.candidate, target, name))
                 includes.append(f'#include "{name}"\n')
         tmp_source = root / "packed_rows_under_test.hpp"
         tmp_source.write_text("".join(includes) + "namespace baseline {\n" + before +

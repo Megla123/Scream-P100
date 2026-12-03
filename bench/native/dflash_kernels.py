@@ -2,7 +2,7 @@
 """Compare two-tap DFlash convolution and DFlash attention partial merges."""
 import json
 
-from paired_cuda import HERE, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
+from paired_cuda import HERE, candidate_header, candidate_sources, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
 
 
 MEGLA = ("engine-inkling2/src/ink2_dflash2.cuh", "engine-inkling2/src/ink2_kern.cuh")
@@ -38,9 +38,9 @@ def source_bundle(args):
         megla_after, strata_after = megla_before, strata_before[:2]
     else:
         revision = git(args.candidate, "rev-parse", f"{args.candidate_revision}^{{commit}}").strip()
-        megla_after = [git(args.candidate, "show", f"{revision}:{path}") for path in MEGLA]
+        megla_after = candidate_sources(args.candidate, revision, MEGLA)
         strata_after = staged_strata(args, revision, original_strata, STRATA[:2])
-        headers["attention_reduce.cuh"] = git(args.candidate, "show", f"{revision}:shared/attention_reduce.cuh")
+        headers["attention_reduce.cuh"] = candidate_header(args.candidate, revision, "attention_reduce.cuh")
     common = None if args.control else "dflash_convolution.cuh"
     include = '#include "attention_reduce.cuh"\n' if revision else ""
     snippets = {

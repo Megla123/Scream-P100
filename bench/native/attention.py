@@ -3,7 +3,7 @@
 import json
 import re
 
-from paired_cuda import HERE, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
+from paired_cuda import HERE, candidate_sources, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
 
 
 MEGLA_HEADER = "engine-inkling2/src/ink2_kern.cuh"
@@ -35,7 +35,7 @@ def source_bundle(args):
         megla_after, after_attn, after_geometry = megla_before, before_attn, before_geometry
     else:
         revision = git(args.candidate, "rev-parse", f"{args.candidate_revision}^{{commit}}").strip()
-        megla_after = git(args.candidate, "show", f"{revision}:{MEGLA_HEADER}")
+        megla_after, = candidate_sources(args.candidate, revision, (MEGLA_HEADER,))
         after_attn, after_geometry = staged_strata(args, revision, original_strata, (STRATA_HEADER, STRATA_CONSTANTS))
 
     header = None if args.control else "attention_reduce.cuh"

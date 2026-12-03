@@ -2,7 +2,7 @@
 """Compare native ShortConv execution and Flash-Next history commits."""
 import json
 
-from paired_cuda import HERE, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
+from paired_cuda import HERE, candidate_header, candidate_sources, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
 
 
 MEGLA = ("engine-inkling2/src/ink2_kern.cuh", "engine-inkling2/src/ink2_pf.cuh")
@@ -42,9 +42,9 @@ def source_bundle(args):
         megla_after, strata_after, flash_after = megla_before, strata_before, flash_before
     else:
         revision = git(args.candidate, "rev-parse", f"{args.candidate_revision}^{{commit}}").strip()
-        megla_after = [git(args.candidate, "show", f"{revision}:{path}") for path in MEGLA]
+        megla_after = candidate_sources(args.candidate, revision, MEGLA)
         strata_after, flash_after = staged_strata(args, revision, pins["strata"], (STRATA, FLASH_VERIFY))
-        headers["shortconv_history.hpp"] = git(args.candidate, "show", f"{revision}:shared/shortconv_history.hpp")
+        headers["shortconv_history.hpp"] = candidate_header(args.candidate, revision, "shortconv_history.hpp")
     header = None if args.control else "shortconv.cuh"
     megla_history = '#include "shortconv_history.hpp"\n' if revision else ""
     snippets = {
