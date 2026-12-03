@@ -19,8 +19,15 @@ def megla(kernels, fused):
     names = ("warp_sum", "block_sum", "sigm", "k_route", "k_route_jobs")
     job, = re.findall(r"^struct EJob \{[^\n]+\};$", kernels, re.MULTILINE)
     counter, = re.findall(r"^__device__ unsigned g_route_cnt;$", fused, re.MULTILINE)
+    route = function(kernels, names[-1])
+    helpers = ""
+    if "route_jobs<false>" in route:
+        cache, = re.findall(r"^struct ECache \{.*?^\};", kernels, re.MULTILINE | re.DOTALL)
+        helpers = (cache + "\n" + function(kernels, "cache_assign_rows") +
+                   "template <bool AssignCache>\n" + function(kernels, "route_jobs"))
     return (constants(kernels, ("N", "NE", "TOPK", "MAXT")) + job + "\n" + counter + "\n"
-            + "".join(function(kernels, name) for name in names) + function(fused, "k_route2"))
+            + "".join(function(kernels, name) for name in names[:-1]) + helpers + route +
+            function(fused, "k_route2"))
 
 
 def native(router):
