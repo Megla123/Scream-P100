@@ -23,7 +23,7 @@ file(GLOB_RECURSE stage_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
   "${repo}/engine/*" "${repo}/engine-32g/*" "${repo}/engine-inkling2/src/*"
   "${CMAKE_CURRENT_SOURCE_DIR}/shared/*" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  workers.patch strata-integration.patch ${stage_inputs})
+  workers.patch loop-controls.patch strata-integration.patch ${stage_inputs})
 set(candidate "${CMAKE_CURRENT_BINARY_DIR}/staging")
 file(REMOVE_RECURSE "${candidate}")
 file(MAKE_DIRECTORY "${candidate}/engine-inkling2")
@@ -31,6 +31,8 @@ file(COPY "${repo}/engine" "${repo}/engine-32g" DESTINATION "${candidate}")
 file(COPY "${repo}/engine-inkling2/src" DESTINATION "${candidate}/engine-inkling2")
 file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/shared" DESTINATION "${candidate}")
 execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_SOURCE_DIR}/workers.patch"
+  WORKING_DIRECTORY "${candidate}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_SOURCE_DIR}/loop-controls.patch"
   WORKING_DIRECTORY "${candidate}" COMMAND_ERROR_IS_FATAL ANY)
 if(SCREAM_UNIFIED_32G)
   foreach(script ssd_patch ssd3_patch ssd3f_patch ssd3g_patch)

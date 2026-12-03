@@ -34,17 +34,19 @@
 # (INK2_READ_EXACT) and every written token stay full. Both cards only: the one-card and INK2_MULTI builds ignore it.
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); B=$H/build
-D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--engine PATH] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}
+D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--engine PATH] [--read-experts K1,K2,K3] [--read-exact N] [--read-split-tail 0|1] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}
 shift
 CTX=32768; CTX_SET=; PORT=8080
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then CTX=${1:-32768}; CTX_SET=${1:+1}; shift; fi
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then PORT=${1:-8080}; shift; fi
 ENGINE_OVERRIDE=
+ENGINE_ARGS=()
 DEVICE=${INK2_VISION_DEVICE-cpu}
 RESIDENCY=${INK2_VISION_RESIDENCY-auto}
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 2; }
   case "$1" in
+    --read-experts|--read-exact|--read-split-tail) ENGINE_ARGS+=("$1" "$2") ;;
     --engine) ENGINE_OVERRIDE=${2:?--engine PATH} ;;
     --vision-device) DEVICE=$2 ;;
     --vision-residency) RESIDENCY=$2 ;;
@@ -52,6 +54,10 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
+if [ "${#ENGINE_ARGS[@]}" -ne 0 ] && [ -z "$ENGINE_OVERRIDE" ]; then
+  echo "loop options require --engine with a worker that accepts them" >&2
+  exit 2
+fi
 case "$RESIDENCY" in
   auto|resident|on-demand) ;;
   *) echo "vision residency must be auto, resident or on-demand" >&2; exit 2 ;;
@@ -129,7 +135,7 @@ fi
 echo "run.sh: $MODE, context $CTX ($([ "$CTX" -gt 262144 ] && echo "KV int8 from row 32768" || echo "KV f16")), pictures $([ ${#VIS[@]} -gt 0 ] && echo on || echo off), port $PORT, commit $(git -C "$H" log -1 --format=%h 2>/dev/null || echo ?)" >&2
 SOCK=$D/ink2-$PORT.sock
 rm -f "$SOCK"
-"$ENG" --model "$D/Inkling-2-Mini-NVFP4-Q8_0.gguf" ${DRAFT[@]+"${DRAFT[@]}"} --serve "$SOCK" --ctx "$CTX" ${SL[@]+"${SL[@]}"} &
+"$ENG" --model "$D/Inkling-2-Mini-NVFP4-Q8_0.gguf" ${DRAFT[@]+"${DRAFT[@]}"} --serve "$SOCK" --ctx "$CTX" "${ENGINE_ARGS[@]}" ${SL[@]+"${SL[@]}"} &
 EP=$!
 trap 'kill $EP 2>/dev/null' EXIT
 for i in $(seq 180); do [ -S "$SOCK" ] && break; kill -0 $EP 2>/dev/null || { echo "the engine ended while loading" >&2; exit 1; }; sleep 1; done
