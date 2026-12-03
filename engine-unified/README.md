@@ -43,7 +43,13 @@ Inkling model, tokenizer and worker arguments in that same run file.
 The Unified Megla worker also accepts `--read-experts K1,K2,K3`, `--read-exact N`,
 and `--read-split-tail 0|1`. Pass them after selecting it with `--engine`.
 These options override the corresponding `INK2_READ_*` environment values.
-Full experts and split disabled remain the defaults.
+Full experts and split disabled remain the defaults. Lighter expert counts
+are experimental on the two-card worker. They can change the generated
+answer, including when the prompt requests an exact format. On two P100s,
+split `4,4,8` shortened prefill by 4.6–4.8% on six exact-output samples
+across two launch orders. On the other two samples, it returned
+`739 packages` where the full-expert worker returned the requested bare
+number `739`. This fixture does not measure general reasoning quality.
 
 Each executable in `bin/` selects the matching native module by its filename.
 For direct native use, invoke `scream-p100 --backend NAME` followed by that
