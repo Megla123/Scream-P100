@@ -964,26 +964,6 @@ index 020d21e..0646377 100644
  // p4f: the writing path's attention (T = 1) by KV head: a block = one of the card's KV heads and KC2 keys, for its 3 query heads at once
  // (K and V rows read once); 8 lanes a key (16 dims each, two 16-byte loads), 4 keys a warp at a time, the 3 dots reduced over the 8
  // lanes; scores q.k / sqrt(HD) + R.B[min(d, EXT)] - sink (one lane a key adds the bias); then each head's max, exp and sum, and P.V
-@@ -2230,15 +2211,11 @@ __global__ void k_conv_roll(float* st, const float* bak, const float* hist, int
-     int C, kind, r, c;
-     if (o < 6 * KVC) { C = KVC; kind = o / (3 * KVC); r = (o % (3 * KVC)) / KVC; c = o % KVC; }
-     else { const int o2 = o - 6 * KVC; C = N; kind = 2 + o2 / (3 * N); r = (o2 % (3 * N)) / N; c = o2 % N; }
--    const int e = keep + r;   // index into [state (3), window inputs]
--    float v;
--    if (e < 3) {
--        v = bak[(size_t) s * SLOTST + (o - r * C) + e * C];
--    } else {
-+    const float* saved = bak + (size_t) s * SLOTST + (o - r * C);
-+    st[i] = *scream::shortconv_history_source(saved, C, r, keep, [&](int row) {
-         const size_t hoff = kind == 0 ? 0 : kind == 1 ? (size_t) MAXT * KVC : kind == 2 ? (size_t) 2 * MAXT * KVC : (size_t) 2 * MAXT * KVC + MAXT * N;
--        v = hist[(size_t) s * HISTS + hoff + (size_t) (e - 3) * C + c];
--    }
--    st[i] = v;
-+        return hist + (size_t) s * HISTS + hoff + (size_t) row * C + c;
-+    });
- }
- 
- // p5b: draft windows read each picked expert once for all its tokens. k_mt_jobs (one block) groups a window's T * TOPK picks by
 @@ -2454,19 +2431,9 @@ __global__ void __launch_bounds__(128) k_post_qkvT(float* q, float* r, const flo
      const float xt = x[(size_t) t * KVC + c], s0 = in(t - 3), s1 = in(t - 2), s2 = in(t - 1);
      float* hh = isk ? hk : hv;
