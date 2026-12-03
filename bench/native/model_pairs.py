@@ -104,7 +104,8 @@ def stop_listener(process, timeout):
 ENGINE_ENV_PREFIXES = (
     "INK2_", "IK2_", "INK_", "FNX_", "SFNX_", "STRATA_", "SCREAM_", "SP100_",
     "HY4_", "HY4S_", "GGML_", "CUDA_", "CUBLAS_", "GPU_", "HIP_", "HSA_", "ROCR_",
-    "ROCM_", "OMP_", "OPENBLAS_", "MKL_", "LD_",
+    "ROCM_", "OMP_", "OPENBLAS_", "MKL_", "LD_", "ONEAPI_", "UR_",
+    "MMVQ_", "NVFP4_", "PLE_", "Q4KQ_", "QSA_", "QA_", "DEBUG_HIP_",
 )
 
 
@@ -118,7 +119,7 @@ def worker_environment(spec, devices):
 def environment_fingerprint(spec, devices):
     effective = worker_environment(spec, devices)
     return parity.digest({name: value for name, value in effective.items()
-                          if name in ("PATH", "TMPDIR") or name.startswith(ENGINE_ENV_PREFIXES)})
+                          if name in ("PATH", "TMPDIR", "VOLTA_FOREVER") or name.startswith(ENGINE_ENV_PREFIXES)})
 
 
 @contextmanager

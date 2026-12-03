@@ -53,6 +53,7 @@ def model_context(data):
     key = "workload_contract_sha256" if "workload_contract_sha256" in data else "plan_sha256"
     return "baseline_control" if data["control"] else "baseline_vs_candidate", data["device_order"], "http", {
         **coverage,
+        "workload_contract_version": data.get("workload_contract_version", 1),
         "gpu": data["gpus"], key: data[key], "requests_sha256": data["requests_sha256"],
         "model": data["model"], "source_pins": data["source_pins"],
     }

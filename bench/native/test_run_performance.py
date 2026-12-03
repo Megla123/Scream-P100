@@ -217,12 +217,12 @@ class PerformanceRunnerTest(unittest.TestCase):
             self.assertNotIn("\x1b[32m", terminal.getvalue())
 
     def test_model_reports_compare_startup_and_request_across_candidate_builds(self):
-        def collect(root, plan_hash, signature):
+        def collect(root, plan_hash, signature, **report_fields):
             folder = root / "serve-model" / "attempt"
             folder.mkdir(parents=True)
             timing = {"baseline_median": 2, "candidate_median": 1, "median_paired_ratio": .5}
             (folder / "report.json").write_text(json.dumps({
-                "gpus": "fixture GPU", "device_order": "fixture UUID", "model": "fixture", "control": False,
+                **report_fields, "gpus": "fixture GPU", "device_order": "fixture UUID", "model": "fixture", "control": False,
                 "source_pins": {}, "plan_sha256": plan_hash, "workload_contract_sha256": "same inputs",
                 "requests_sha256": "requests", "startup_s": timing,
                 "cases": {"prompt": {"correctness": "exact", "response_signature": signature,
@@ -236,6 +236,9 @@ class PerformanceRunnerTest(unittest.TestCase):
             old = collect(root / "old", "old executable path", "same output")
             new = collect(root / "new", "new executable path", "same output")
             different = collect(root / "different", "new executable path", "different output")
+            v2 = collect(root / "v2", "new executable path", "same output", workload_contract_version=2)
+        self.assertTrue(all(row["status"] == "different_conditions"
+                            for row in compare_summaries(old, v2)["changes"]))
         comparable = compare_summaries(old, new)["changes"]
         self.assertEqual({row["metric"] for row in comparable}, {"startup_s", "elapsed_s"})
         self.assertTrue(all(row["status"] == "comparable" for row in comparable))
