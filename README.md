@@ -2,7 +2,7 @@
 > PCIe switch (`bash build.sh --4x`): [docs/POC-4X.md](docs/POC-4X.md). KaneQuah ran it on four P100
 > ([issue #1](https://github.com/Megla123/Scream-P100/issues/1)); with his fixes IQ3_S's output matches llama.cpp and our
 > two-card engine. itsskin ran it on a dual-socket X99 board ([issue #23](https://github.com/Megla123/Scream-P100/issues/23)):
-> 28 % faster fresh writing and 55 % faster edits than two cards on the same machine. Everything else is `main` as of commit `1183c37`; for the measured two-card release use the `main` branch.
+> 28 % faster fresh writing and 55 % faster edits than two cards on the same machine, and UD-Q4_K_XL at 256k at 83.8 tok/s fresh. Everything else is `main` as of commit `1183c37`; for the measured two-card release use the `main` branch.
 
 <div align="center">
 

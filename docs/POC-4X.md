@@ -5,7 +5,8 @@
 > `ff64_patch.py`, `FNX_PEER_IOMMU_TRUST` and `prompt_peer_patch.py`, IQ3_S's first-token logits matched llama.cpp and our
 > two-card engine, and it wrote as fast as our two cards ("Measured on four cards" below). itsskin ran it on a dual-socket
 > X99 board with the four cards on the processors' own lanes ([issue #23](https://github.com/Megla123/Scream-P100/issues/23)):
-> 28 % faster fresh writing and 55 % faster edits than two cards on the same machine ("A second machine" below). Not checked:
+> 28 % faster fresh writing and 55 % faster edits than two cards on the same machine, and UD-Q4_K_XL at 256k in 96 GB of RAM
+> at 83.8 tok/s fresh ("A second machine" below). Not checked:
 > UD-Q4_K_XL's exact output on four cards, the 512k profile, the even split's (`FF4X=32`) logits. The two-card build is unchanged: `engine/`
 > is not touched and `bash build.sh` passes the same values as before. If you run it, "Checking this version" says what
 > helps most.
@@ -74,7 +75,32 @@ node 1, `strata-split-2`; four cards `FF4X=32`, `FNX_EXPERT_RAM_GIB=13.5`):
 | writing right after that read | 55.4 | 72.1 | +30 % |
 
 Here nothing shares a chipset link, so writing right after a long read keeps up with fresh writing, unlike on KaneQuah's
-machine. First-token logits were not part of this report.
+machine.
+
+Unsloth's UD-Q4_K_XL on the four cards at 256k
+([his report of 1 Dec](https://github.com/Megla123/Scream-P100/issues/23#issuecomment-7328820248)), with the switches he
+lists: `--spec 4`, `--lookup 15`, int8 K/V, `FNX_MTP_EXPERTS=q4_0`, `FNX_MTP_NORM_STREAMS=1`, `FNX_PF_JOBV=6`,
+`FNX_PF_TAIL_MIB=4096`, `FNX_EXPERT_DYN_GIB=18.43` and `FNX_EXPERT_RAM_GIB=27.0` (with 14.5 a card was 2,652 MiB short). Of
+the file's 24,576 experts 9,097 stay on the cards, 6,245 are dynamic and 9,234 live in RAM only; each card keeps 369 MiB
+free, no swap is used and a load takes 69 s. The split is not stated. One `bench.py` run on a fresh load, beside his
+IQ3_S run above and the two-card run he compared with:
+
+| tok/s | four cards, UD-Q4_K_XL | four cards, IQ3_S (`FF4X=32`) | our two cards, UD-Q4_K_XL (512k, `bench.py` of 16 Nov) |
+|---|---:|---:|---:|
+| fresh writing | 83.8 | 79.6 | 50.9 |
+| edit, Python | 99.6 | 148.8 | 62.5 |
+| edit, Markdown | 118.2 | 150.8 | 63.7 |
+| reading a 38.9k-token prompt | 1,125 | 1,168 | 795 |
+| writing right after that read | 62.0 | 72.1 | 49.2 |
+| reading 2k to 20k tokens, seven prompts | 631 to 1,107 | 700 to 1,148 | 537 to 877 |
+
+On the same four cards the Q4 file writes fresh text 5 % faster than IQ3_S, edits 22 to 33 % slower and reads about 4 %
+slower. This branch is cut from `main` of 19 Nov, so the four-card build has none of the UD-Q4_K_XL writing work `main` got
+later; with it our two cards do 55.5, 67.6 / 71.5 and 958 (`main`'s README, the 30 Nov settings). The Q4 file's output on
+four cards has not been compared with the two-card engine's.
+
+First-token logits: itsskin sent the four check requests to the `FF4X=32` build and got its replies, but no logits were
+written or compared, so the even split's output is still unchecked.
 
 ## What limits this machine
 
@@ -285,8 +311,8 @@ temperature 0; start the engine fresh for each run, since the conversation cache
 4. `python3 bench/bench.py ...` ([GUIDE.md, "Benchmark and compare"](GUIDE.md#benchmark-and-compare)) for the speeds.
 
 Send back the start of `logs/strata-split-4.log` (the `fnx:` lines), `tune/check.py --cards 4`'s report, the comparison and
-the speeds. Still open: the even split's (`FF4X=32`) logits against the default; itsskin measured its speed ("A second
-machine" above).
+the speeds. Still open: the even split's (`FF4X=32`) logits against the default, and UD-Q4_K_XL's logits on four cards
+against the two-card engine; itsskin measured the speed of both ("A second machine" above).
 
 ## Credits
 
