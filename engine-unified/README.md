@@ -13,6 +13,19 @@ If multiple CUDA installations are present, set both
 `-DCMAKE_CUDA_COMPILER=/path/to/cuda-12.8/bin/nvcc` when configuring a fresh
 build directory. The compiler and libraries should come from the same toolkit.
 
+If the CUDA libraries are outside the system loader's search path, make
+the matching toolkit's library directory available before launching a
+worker. For example, with the toolkit above:
+
+```sh
+export LD_LIBRARY_PATH="/path/to/cuda-12.8/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+The dispatcher loads CUDA dependencies when it opens the selected worker.
+Use `ldd build-unified/native/strata.so` to check resolution for the
+Flash-Next layer worker, or check the module for the selected worker in
+the same directory.
+
 Use a separate build directory with `-DSCREAM_UNIFIED_32G=ON` for the
 SSD-backed tensor-split worker. Keep the entire build directory together
 if you move it, including `bin/`, `native/`, and `scream-native.path`.
