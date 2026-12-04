@@ -6,8 +6,9 @@
 > two-card engine, and it wrote as fast as our two cards ("Measured on four cards" below). itsskin ran it on a dual-socket
 > X99 board with the four cards on the processors' own lanes ([issue #23](https://github.com/Megla123/Scream-P100/issues/23)):
 > 28 % faster fresh writing and 55 % faster edits than two cards on the same machine, and UD-Q4_K_XL at 256k in 96 GB of RAM
-> at 83.8 tok/s fresh ("A second machine" below). Not checked:
-> UD-Q4_K_XL's exact output on four cards, the 512k profile, the even split's (`FF4X=32`) logits. The two-card build is unchanged: `engine/`
+> at 83.8 tok/s fresh. With that file the even split's (`FF4X=32`) first-token logits are bit-identical to the default's, and
+> four cards give the two-card engine's top token on four of four prompts, KL at most 0.053 ("A second machine" below). Not
+> checked: the 512k profile. The two-card build is unchanged: `engine/`
 > is not touched and `bash build.sh` passes the same values as before. If you run it, "Checking this version" says what
 > helps most.
 
@@ -96,11 +97,23 @@ IQ3_S run above and the two-card run he compared with:
 
 On the same four cards the Q4 file writes fresh text 5 % faster than IQ3_S, edits 22 to 33 % slower and reads about 4 %
 slower. This branch is cut from `main` of 19 Nov, so the four-card build has none of the UD-Q4_K_XL writing work `main` got
-later; with it our two cards do 55.5, 67.6 / 71.5 and 958 (`main`'s README, the 30 Nov settings). The Q4 file's output on
-four cards has not been compared with the two-card engine's.
+later; with it our two cards do 55.5, 67.6 / 71.5 and 958 (`main`'s README, the 30 Nov settings).
 
-First-token logits: itsskin sent the four check requests to the `FF4X=32` build and got its replies, but no logits were
-written or compared, so the even split's output is still unchecked.
+First-token logits with UD-Q4_K_XL
+([his report of 3 Dec](https://github.com/Megla123/Scream-P100/issues/23#issuecomment-7386110906)): the four requests of
+`engine-4x/logit_requests.py` (the longest 26.7k tokens, read in several chunks with experts staged from RAM), a fresh
+engine start for each run, temperature 0, compared with `engine-4x/compare_logits.py`:
+
+| | the same top token | largest logit difference | KL |
+|---|---:|---:|---:|
+| four cards, `FF4X=32` against `FF4X=64` | 4 of 4 | 0.0000 | 0 |
+| two cards (`strata-split-2` on the x16 pair) against four (`FF4X=64`) | 4 of 4 | 0.85 to 1.96 | 0.0004 to 0.053 |
+
+The even split gives the default split's logits bit for bit. With UD-Q4_K_XL it writes as fast as the default (85.4
+against 85.3 tok/s fresh) and reads 1 to 2.6 % faster (1,162 against 1,154 tok/s on the 38.9k-token prompt). Four cards
+against two are not bit-equal and are not expected to be: four cards round four fp16 addends where two cards round two.
+The top token is the same on all four prompts. This is the first time that pair has been put in numbers, so whether
+rounding accounts for all of the difference is not established.
 
 ## What limits this machine
 
@@ -158,7 +171,8 @@ cards); our P100 additions assumed two in three places, and four cards need two 
    end. `rows_tail_patch.py` adds the check; with 64-column slices it is always true, so the sums are the same. `FF4X=32 bash
    build.sh --4x` builds the even split (160 each, no `ff64_patch.py`) with that check. On itsskin's machine it was 0.6 to
    8.9 % faster than `FF4X=64` ([#23](https://github.com/Megla123/Scream-P100/issues/23)), since the widest card carries 160
-   columns instead of 192; its logits have not been compared yet.
+   columns instead of 192, and its first-token logits were bit-identical to `FF4X=64`'s on four UD-Q4_K_XL prompts ("A
+   second machine" above).
 4. **Peer access on NVIDIA (`FNX_PEER`), `peer_patch.py` and `cuda_peer.hpp`.** On AMD the engine already pushes the
    decode windows' sums (`k_ring_a2a_push`) and attention merge (`k_att_merge_a2a`) into the other cards' memory when every
    pair passes a start probe, else it uses the host exchange. These kernels are plain CUDA; only the decision and the
@@ -311,8 +325,9 @@ temperature 0; start the engine fresh for each run, since the conversation cache
 4. `python3 bench/bench.py ...` ([GUIDE.md, "Benchmark and compare"](GUIDE.md#benchmark-and-compare)) for the speeds.
 
 Send back the start of `logs/strata-split-4.log` (the `fnx:` lines), `tune/check.py --cards 4`'s report, the comparison and
-the speeds. Still open: the even split's (`FF4X=32`) logits against the default, and UD-Q4_K_XL's logits on four cards
-against the two-card engine; itsskin measured the speed of both ("A second machine" above).
+the speeds. itsskin ran both comparisons with UD-Q4_K_XL ("A second machine" above): the even split (`FF4X=32`) is
+bit-identical to the default, and four cards against two give the same top token with a KL of at most 0.053. Still open:
+the 512k profile on four cards, and llama.cpp as a third reference for the difference between two and four cards.
 
 ## Credits
 
