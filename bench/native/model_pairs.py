@@ -278,7 +278,7 @@ def worker_argument_index(spec):
     argv = spec["argv"]
     index = spec.get("worker_argv_index")
     if index is None:
-        return argv.index("--engine") + 1 if "--engine" in argv else None
+        return argv.index("--engine") + 1 if "--engine" in argv and "--config" not in argv else None
     if type(index) is not int or not 0 < index < len(argv) or not argv[index]:
         raise ValueError("worker_argv_index must identify an argument after the launcher executable")
     return index

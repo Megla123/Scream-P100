@@ -57,6 +57,10 @@ class ModelPairsTest(unittest.TestCase):
             self.assertIn(str(module), before)
             module.write_text("replacement module")
             self.assertNotEqual(before, launch_artifacts(spec))
+            config = root / "run.json"
+            config.write_text(json.dumps({"exe": str(root / "strata-split-2")}))
+            adapter = {"argv": [sys.executable, "--engine", "strata", "--config", str(config)]}
+            self.assertIn(str(module), launch_artifacts(adapter))
 
     def test_latency_and_throughput_have_opposite_directions(self):
         pairs = [(self.report(1, 100), self.report(2, 50))] * 7
