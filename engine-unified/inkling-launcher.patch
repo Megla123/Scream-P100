@@ -1,7 +1,7 @@
 diff --git a/engine-inkling2/run.sh b/engine-inkling2/run.sh
 --- a/engine-inkling2/run.sh
 +++ b/engine-inkling2/run.sh
-@@ -34,22 +34,45 @@
+@@ -34,22 +34,59 @@
  # (INK2_READ_EXACT) and every written token stay full. Both cards only: the one-card and INK2_MULTI builds ignore it.
  set -euo pipefail
  H=$(cd "$(dirname "$0")" && pwd); B=$H/build
@@ -19,7 +19,9 @@ diff --git a/engine-inkling2/run.sh b/engine-inkling2/run.sh
    [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 2; }
    case "$1" in
 +    --read-experts|--read-exact|--read-split-tail) ENGINE_ARGS+=("$1" "$2") ;;
-+    --engine) ENGINE_OVERRIDE=${2:?--engine PATH} ;;
++    --engine)
++      [ -z "$ENGINE_OVERRIDE" ] || { echo "--engine may be supplied once" >&2; exit 2; }
++      ENGINE_OVERRIDE=${2:?--engine PATH} ;;
      --vision-device) DEVICE=$2 ;;
      --vision-residency) RESIDENCY=$2 ;;
      *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -32,12 +34,24 @@ diff --git a/engine-inkling2/run.sh b/engine-inkling2/run.sh
 +fi
 +if [ -n "$ENGINE_OVERRIDE" ]; then
 +  case "$ENGINE_OVERRIDE" in /*) ;; *) ENGINE_OVERRIDE=$PWD/$ENGINE_OVERRIDE ;; esac
-+  case "${ENGINE_OVERRIDE##*/}" in
++  ENGINE_NAME=${ENGINE_OVERRIDE##*/}
++  RESOLVED_ENGINE=$(readlink -f -- "$ENGINE_OVERRIDE") || RESOLVED_ENGINE=$ENGINE_OVERRIDE
++  case "$ENGINE_NAME" in
++    ink2_v1|ink2_1c|ink2_tpb|ink2_pp) ;;
++    *)
++      ENGINE_NAME=${RESOLVED_ENGINE##*/}
++      if [ "$ENGINE_NAME" = scream-p100 ]; then
++        echo "--engine requires a named Inkling alias for the Unified dispatcher" >&2
++        exit 2
++      fi
++      ;;
++  esac
++  case "$ENGINE_NAME" in
 +    ink2_v1|ink2_1c|ink2_tpb|ink2_pp)
 +      EXPECTED_ENGINE=ink2_v1
 +      if [ "${INK2_CARDS:-2}" = 1 ]; then EXPECTED_ENGINE=ink2_1c; fi
 +      if [ -n "${INK2_MULTI:-}" ]; then EXPECTED_ENGINE=ink2_$INK2_MULTI; fi
-+      if [ "${ENGINE_OVERRIDE##*/}" != "$EXPECTED_ENGINE" ]; then
++      if [ "$ENGINE_NAME" != "$EXPECTED_ENGINE" ]; then
 +        echo "--engine expects $EXPECTED_ENGINE with the selected Inkling mode" >&2
 +        exit 2
 +      fi
@@ -48,7 +62,7 @@ diff --git a/engine-inkling2/run.sh b/engine-inkling2/run.sh
  case "$RESIDENCY" in
    auto|resident|on-demand) ;;
    *) echo "vision residency must be auto, resident or on-demand" >&2; exit 2 ;;
-@@ -98,19 +121,20 @@
+@@ -98,19 +135,20 @@
      INK2_1C_CACHE_MB=${INK2_1C_CACHE_MB:-1536} INK2_1C_MARGIN_MB=${INK2_1C_MARGIN_MB:-150} \
      INK2_1C_SHARE=${INK2_1C_SHARE:-1} INK2_1C_SCRATCH_MB=${INK2_1C_SCRATCH_MB:-0}
    if [ "${INK2_LOSSY:-0}" = 1 ]; then export INK2_1C_Q8_FP4=1; MODE="one card, lossy (last 4 layers NVFP4)"; fi
@@ -71,7 +85,7 @@ diff --git a/engine-inkling2/run.sh b/engine-inkling2/run.sh
  MMPROJ=$D/mmproj-Inkling-2-Mini-BF16.gguf; VIS=()
  ENCODER=$B/ink2_vis
  if [ "$DEVICE" != cpu ]; then ENCODER=$B/ink2_vis_cuda; fi
-@@ -123,7 +147,7 @@
+@@ -123,7 +161,7 @@
  echo "run.sh: $MODE, context $CTX ($([ "$CTX" -gt 262144 ] && echo "KV int8 from row 32768" || echo "KV f16")), pictures $([ ${#VIS[@]} -gt 0 ] && echo on || echo off), port $PORT, commit $(git -C "$H" log -1 --format=%h 2>/dev/null || echo ?)" >&2
  SOCK=$D/ink2-$PORT.sock
  rm -f "$SOCK"
