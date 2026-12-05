@@ -9074,7 +9074,7 @@ index 54af935..446a36d 100644
                          "%.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
                          nl, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0, full ? full_ms / full : 0.0,
 diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
-index 1cd8b75..c9af61d 100644
+index 1cd8b75..acfa97f 100644
 --- a/engine/tools/sfnx.cpp
 +++ b/engine/tools/sfnx.cpp
 @@ -1,8 +1,10 @@
@@ -9083,7 +9083,7 @@ index 1cd8b75..c9af61d 100644
  //
 -//   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
 +//   sfnx --serve --native MODEL.gguf [--spec K] [--mtp RT_DIR] [--draft-vocab VOCAB.bin] [--lookup K] [--max-context N]
-+//   --spec 0 skips the MTP layer; --lookup 0 disables prompt lookup.
++//   --spec 0 skips the MTP chain. Qwen4 DFlash 2 still loads the draft layer it needs. --lookup 0 disables prompt lookup.
  //        [--conversation-cache-mib M] [--batch SLOTS]
 +//        [--sampling FIELDS] supplies defaults for GEN and BGEN.
  //
