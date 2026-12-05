@@ -630,7 +630,7 @@ index e3288ab..2453582 100644
              float s = 0;
              for (int k = 0; k < TOPK; ++k) s += pr[si[k]];
 diff --git a/engine-inkling2/src/ink2_kern.cuh b/engine-inkling2/src/ink2_kern.cuh
-index 020d21e..0646377 100644
+index 020d21e..d6a0c96 100644
 --- a/engine-inkling2/src/ink2_kern.cuh
 +++ b/engine-inkling2/src/ink2_kern.cuh
 @@ -5,6 +5,13 @@
@@ -964,7 +964,7 @@ index 020d21e..0646377 100644
  // p4f: the writing path's attention (T = 1) by KV head: a block = one of the card's KV heads and KC2 keys, for its 3 query heads at once
  // (K and V rows read once); 8 lanes a key (16 dims each, two 16-byte loads), 4 keys a warp at a time, the 3 dots reduced over the 8
  // lanes; scores q.k / sqrt(HD) + R.B[min(d, EXT)] - sink (one lane a key adds the bias); then each head's max, exp and sum, and P.V
-@@ -2454,19 +2431,9 @@ __global__ void __launch_bounds__(128) k_post_qkvT(float* q, float* r, const flo
+@@ -2454,19 +2435,9 @@ __global__ void __launch_bounds__(128) k_post_qkvT(float* q, float* r, const flo
      const float xt = x[(size_t) t * KVC + c], s0 = in(t - 3), s1 = in(t - 2), s2 = in(t - 1);
      float* hh = isk ? hk : hv;
      if (hh) hh[(size_t) t * KVC + c] = xt;
@@ -987,7 +987,7 @@ index 020d21e..0646377 100644
      const float ss = block_sum(y * y, red);
      if (isk) {
          const float f = fminf(fmaxf(qk_thr / (sqrtf(ss) + 1e-6f), 0.0f), 1.0f);
-@@ -2536,12 +2503,8 @@ __global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const flo
+@@ -2536,12 +2507,8 @@ __global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const flo
          if (i >= N) continue;
          const float a = card == 0 ? own[j] + oth[j] : oth[j] + own[j];
          const float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
@@ -1002,7 +1002,7 @@ index 020d21e..0646377 100644
          st[i] = s1;
          st[N + i] = s2;
          st[2 * N + i] = a;
-@@ -2587,18 +2550,14 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
+@@ -2587,18 +2554,14 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
      }
      for (int i = threadIdx.x; i < N; i += 1024) {
          float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
@@ -3400,10 +3400,10 @@ index a569720..1a3c581 100644
      }
      return 0;
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 41a4531..aec36fa 100644
+index 33dc092..994f6f0 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
-@@ -78,6 +78,7 @@ else()
+@@ -89,6 +89,7 @@ else()
  endif()
  set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/elastic.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
                              ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
@@ -3411,7 +3411,7 @@ index 41a4531..aec36fa 100644
  if(_fnx_hip)
    set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
  endif()
-@@ -97,7 +98,12 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+@@ -108,7 +109,12 @@ foreach(_n ${STRATA_SPLIT_CARDS})
      message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
    endif()
    set(_t strata-split-${_n})
@@ -4841,7 +4841,7 @@ index 3fa14b8..521a45f 100644
      bool batched_draft_ = false;
  };
 diff --git a/engine/src/engine.cu b/engine/src/engine.cu
-index d6fde17..ced6de9 100644
+index b816dbd..a8dd212 100644
 --- a/engine/src/engine.cu
 +++ b/engine/src/engine.cu
 @@ -6,6 +6,9 @@
@@ -4854,7 +4854,7 @@ index d6fde17..ced6de9 100644
  
  #include <cuda_runtime.h>
  #include <sys/mman.h>
-@@ -190,16 +193,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -193,16 +196,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
      auto pxalloc = [&](size_t bytes) -> void* {
          void* p = nullptr;
          if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
@@ -4876,7 +4876,7 @@ index d6fde17..ced6de9 100644
          ring_numa_for(w.dev, m.cards[(c + 1) % NCARD].dev);   // numa_ring_patch.py: this card's exchange buffers' node
          ck(cudaSetDevice(w.dev), "cudaSetDevice");
          // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
-@@ -209,38 +216,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -212,38 +219,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
          int prio_least = 0, prio_most = 0;
          if (prio) ck(cudaDeviceGetStreamPriorityRange(&prio_least, &prio_most), "stream priorities");
          ck(cudaStreamCreateWithPriority(&b->st, cudaStreamNonBlocking, prio ? prio_most : 0), "stream");
@@ -4933,7 +4933,7 @@ index d6fde17..ced6de9 100644
          if (const int g = hc_prepare(b->hcs); g < hc_blocks())
              std::fprintf(stderr, "fnx: card %d: %d SMs: the hc read runs its %d blocks of work on %d\n", c, g, hc_blocks(), g);
          if (std::getenv("FNX_HC_BAR_WRAP")) {
-@@ -248,42 +256,42 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -251,42 +259,42 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              if (n <= 0 || n > 0xffffffffLL) throw std::runtime_error("FNX_HC_BAR_WRAP: want a barrier count > 0, got " + std::to_string(n));
              hc_preset_barrier(b->hcs, (unsigned) n);
          }
@@ -4998,7 +4998,7 @@ index d6fde17..ced6de9 100644
          }
          // FNX_CPU_EXPERTS (p100_cpu.cuh): on the copy engine's path (the overlap and the row kernels), with host copies its decoders read
          if (p100_cpu_on()) {
-@@ -314,62 +322,62 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -317,62 +325,62 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              }
          }
          if (std::getenv("FNX_LATENT")) {   // edge0_patch.py
@@ -5095,7 +5095,7 @@ index d6fde17..ced6de9 100644
              ck(cudaMemset(b->route_trace_len, 0, sizeof(unsigned long long)), "route trace");
          }
          b->S.assign(NL, nullptr);
-@@ -380,45 +388,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -383,45 +391,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
          b->vc.assign(NL, nullptr);
          b->qsa_ring.assign(NL, nullptr);
          b->qsa_pooled.assign(NL, nullptr);
@@ -5162,7 +5162,7 @@ index d6fde17..ced6de9 100644
      }
      ring_numa_node() = -1;   // numa_ring_patch.py: where each card's exchange buffers landed
      for (int c = 0; c < NCARD && ring_numa_mode() != 0; ++c)
-@@ -462,10 +468,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -465,10 +471,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
          void* p = nullptr;
          ck(cudaHostAlloc(&p, n * sizeof(uint16_t), cudaHostAllocMapped | cudaHostAllocPortable), "memo");
          memo_ = (uint16_t*) p;
@@ -5176,7 +5176,7 @@ index d6fde17..ced6de9 100644
          ck(cudaHostAlloc(&p, 8 * sizeof(unsigned long long), cudaHostAllocMapped | cudaHostAllocPortable), "memo stat");
          memo_stat_ = (unsigned long long*) p;
          std::memset(memo_stat_, 0, 8 * sizeof(unsigned long long));
-@@ -624,10 +630,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -627,10 +633,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                  if (el_.empty()) el_.resize(NCARD);
                  el_[c] = std::make_shared<ElasticRegion>();
                  region = (char*) el_[c]->alloc(b->dev, region_bytes);
@@ -5189,7 +5189,7 @@ index d6fde17..ced6de9 100644
              }
              b->pool = (uint16_t*) region;
              ec.pool[p] = region + arena_slot_off(c);
-@@ -638,9 +644,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -641,9 +647,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
          } else {
              b->n_pages = n_pages;
@@ -5201,7 +5201,7 @@ index d6fde17..ced6de9 100644
          b->pg.pt = b->pt;
          b->pg.page = kvp_page(c);
          b->pg.rows = kvp_rows(c);
-@@ -660,7 +666,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -663,7 +669,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              L.chist = b->chist;
              L.ple_hist = b->ple_hist;
              L.ring = b->qsa_ring;
@@ -5210,7 +5210,7 @@ index d6fde17..ced6de9 100644
              b->lanes.push_back(L);
          }
      }
-@@ -723,6 +729,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -726,6 +732,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
          tag_max_ = (unsigned) v;
      }
@@ -5218,7 +5218,7 @@ index d6fde17..ced6de9 100644
  }
  
  void Engine::clear_rings() {
-@@ -797,7 +804,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
+@@ -800,7 +807,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
          epd[(size_t) i] = at + ec.dn_off[p];
          list.push_back(i);
      }
@@ -5227,7 +5227,7 @@ index d6fde17..ced6de9 100644
      ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
      cache_copy(ec, p, dlist, st);
      ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
-@@ -1372,7 +1379,7 @@ int Engine::add_lane() {
+@@ -1375,7 +1382,7 @@ int Engine::add_lane() {
              return p;
          };
          LaneDev L;
@@ -5236,7 +5236,7 @@ index d6fde17..ced6de9 100644
          L.S.assign(NL, nullptr);
          L.chist.assign(NL, nullptr);
          L.ring.assign(NL, nullptr);
-@@ -1386,7 +1393,7 @@ int Engine::add_lane() {
+@@ -1389,7 +1396,7 @@ int Engine::add_lane() {
          }
          L.ple_hist = (float*) take((size_t) 9 * D * 4);
          L.mtp_ring = (uint16_t*) take(ring_bytes);
@@ -5245,7 +5245,7 @@ index d6fde17..ced6de9 100644
          b.lanes.push_back(L);
      }
      return (int) lanes_.size() - 1;
-@@ -1394,7 +1401,7 @@ int Engine::add_lane() {
+@@ -1397,7 +1404,7 @@ int Engine::add_lane() {
  
  // the token rows into each of the HC streams, and the PLE rows
  void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char*) {
@@ -5254,7 +5254,7 @@ index d6fde17..ced6de9 100644
      std::vector<float> emb((size_t) k * N);
      embed_rows(p0, k, tok_at, emb.data(), h_.ple + (size_t) r * N);
      for (int j = 0; j < k; ++j)
-@@ -1408,7 +1415,6 @@ void Engine::rows_upload(CardBuf& b, int T) {
+@@ -1411,7 +1418,6 @@ void Engine::rows_upload(CardBuf& b, int T) {
  
  void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
      std::memset(ple, 0, (size_t) T * N * sizeof(float));
@@ -5262,7 +5262,7 @@ index d6fde17..ced6de9 100644
      const Tensor& pt = *m_.ple_table;
      const size_t prb = pt.row_bytes();
      // the PLE n-grams read an image cell as the model's image token
-@@ -1416,6 +1422,13 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1419,6 +1425,13 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
          const int t = tok_at_cell(q);
          return t >= IMAGE_TOK ? m_.ple_image : t;
      };
@@ -5276,7 +5276,7 @@ index d6fde17..ced6de9 100644
      // FNX_PLE_RAM=0: the table is the file's mapping (model_loaded), so a row not in the page cache is a disk read; asked for all
      // at once the reads overlap (MADV_WILLNEED starts them and returns), where the loop below alone would wait for one at a time.
      // The same rows as the loop's, each page asked for once
-@@ -1423,28 +1436,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1426,28 +1439,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
      if (ple_file) {
          constexpr uintptr_t PG = 4096;
          std::vector<uintptr_t> pages;
@@ -5311,7 +5311,7 @@ index d6fde17..ced6de9 100644
          std::sort(pages.begin(), pages.end());
          for (size_t i = 0; i < pages.size();) {   // runs of whole pages, one call each
              size_t j = i + 1;
-@@ -1456,42 +1453,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1459,42 +1456,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
      for (int t = 0; t < T; ++t) {
          const int p = p0 + t;
          embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
@@ -5360,7 +5360,7 @@ index d6fde17..ced6de9 100644
      }
  }
  
-@@ -1865,12 +1832,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1868,12 +1835,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          const bool split2 = dma && noc_mode().split == 2;   // perexp_patch.py: phase 2's blocks wait for their own expert's part
          const bool pf_wait = prefetch_ && dma && T >= prefetch_min_t_;   // FNX_PREFETCH: this layer's guessed experts, copied since the layer before
          if (pf_wait) (split ? p100_dma_wait2_gu : p100_dma_wait2)(b.dma, b.st);
@@ -5375,7 +5375,7 @@ index d6fde17..ced6de9 100644
          prof_mark(b, PK_CACHE);
          if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
              ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
-@@ -1881,9 +1848,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1884,9 +1851,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          else ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
          prof_mark(b, PK_GU);
          if (split2)
@@ -5387,7 +5387,7 @@ index d6fde17..ced6de9 100644
          prof_mark(b, PK_DOWN);
          if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, b.cache_list, b.st);
          else p100_swiglu_after(b.gu, ffs, P, b.h16, b.cache_list, b.st);
-@@ -1893,9 +1860,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1896,9 +1863,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
              prof_mark(b, PK_DOWN);
          }
          if (split2)
@@ -5399,7 +5399,7 @@ index d6fde17..ced6de9 100644
          if (cpu_sp) {   // FNX_CPU_SHARE: the copied experts are done; now the CPU's rows
              prof_mark(b, PK_CACHE);
              ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
-@@ -1909,14 +1876,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1912,14 +1879,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
      else if (b.xh16) {
          if (lat) lat_in();
          else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
@@ -5416,7 +5416,7 @@ index d6fde17..ced6de9 100644
      } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
      if (lat) {   // edge0_patch.py: the routed rows by group into z, then U (this card's ff part: the ring sums the cards)
          lat_z(b.part, b.topi, b.topw, L.lat_lab, L.lat_esc, T, b.lz, b.st);
-@@ -2132,8 +2099,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
+@@ -2135,8 +2102,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
  // each lane's own work over its rows as a window of its own does it (the rows chained through its recurrent state, the
  // state and histories after each row kept for commit_rows), and every row's selection and attention partials at once,
  // each at its own position (row_pos) on its lane's pages
@@ -5426,7 +5426,7 @@ index d6fde17..ced6de9 100644
      const int T = sg.T, nl = (int) lanes.size();
      const float eps = m_.eps;
      int call = 0;
-@@ -2230,61 +2196,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
+@@ -2233,61 +2199,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
          const CardW& w = m_.cards[c];
          const MtpCard& mc = mtp.cards[c];
          ck(cudaSetDevice(b.dev), "set");
@@ -5579,7 +5579,7 @@ index fad0e95..0858222 100644
          std::vector<int> lanes, counts, tokens;
      } rows_pending_;
 diff --git a/engine/src/engine_common.cu b/engine/src/engine_common.cu
-index c97bf14..7dd517a 100644
+index 42d5b61..88ea0ff 100644
 --- a/engine/src/engine_common.cu
 +++ b/engine/src/engine_common.cu
 @@ -2,6 +2,8 @@
@@ -5609,7 +5609,7 @@ index c97bf14..7dd517a 100644
      const int was = cur_;
      warming_ = true;
      std::vector<int> lanes;
-@@ -391,13 +393,13 @@ void Engine::warm_graphs() {
+@@ -395,13 +397,13 @@ void Engine::warm_graphs() {
      for (CardBuf* b : cb_) {
          ck(cudaSetDevice(b->dev), "set");
          for (LaneDev& D : b->lanes)
@@ -5626,7 +5626,7 @@ index c97bf14..7dd517a 100644
      }
      vram_step("ogrevanje: okna");
      if (mtp_)
-@@ -409,7 +411,8 @@ void Engine::warm_graphs() {
+@@ -413,7 +415,8 @@ void Engine::warm_graphs() {
          step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
      // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
      // as there are, up to the rows, dealt out evenly
@@ -5636,7 +5636,7 @@ index c97bf14..7dd517a 100644
          // FNX_PRECAP: every uniform layout (k rows a lane) of the first n lanes, n = 1 .. lanes, kept as graphs: a window of the lanes
          // in order with the same drafts each (or none) then never captures. The mean capture is what the planner is charged
          const auto t0 = std::chrono::steady_clock::now();
-@@ -429,7 +432,7 @@ void Engine::warm_graphs() {
+@@ -433,7 +436,7 @@ void Engine::warm_graphs() {
          for (const auto& v : cb_[0]->batch_cache) total += (long) v.size();
          std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -5645,7 +5645,7 @@ index c97bf14..7dd517a 100644
          for (int T = 2; T <= MAXT; ++T) {
              const int n = std::min((int) lanes.size(), T);
              std::vector<int> counts((size_t) n, T / n);
-@@ -456,30 +459,15 @@ std::vector<long> Engine::free_vram_mib() const {
+@@ -460,30 +463,15 @@ std::vector<long> Engine::free_vram_mib() const {
      return v;
  }
  
@@ -5681,7 +5681,7 @@ index c97bf14..7dd517a 100644
          if (b->cpux) p100_cpu_stop(b->cpux), b->cpux = nullptr;
          if (b->dma) p100_dma_stop(b->dma), b->dma = nullptr;
          for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
-@@ -489,10 +477,10 @@ Engine::~Engine() {
+@@ -493,10 +481,10 @@ Engine::~Engine() {
              for (CardBuf::GraphEntry& e : v)
                  if (e.exec) cudaGraphExecDestroy(e.exec);
      }
@@ -5694,7 +5694,7 @@ index c97bf14..7dd517a 100644
  }
  
  void Engine::embed_token(int tok, int cell, float* out) const {
-@@ -508,12 +496,7 @@ void Engine::embed_token(int tok, int cell, float* out) const {
+@@ -512,12 +500,7 @@ void Engine::embed_token(int tok, int cell, float* out) const {
      if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
      const Tensor& te = *m_.tok_embd;
      const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
@@ -5708,7 +5708,7 @@ index c97bf14..7dd517a 100644
  }
  
  void Engine::dump_dev(const std::string& name, int layer, const float* p, int T, int n) {
-@@ -541,7 +524,7 @@ Engine::SeqState::~SeqState() {
+@@ -545,7 +528,7 @@ Engine::SeqState::~SeqState() {
      for (void* p : host) std::free(p);
  }
  
@@ -5717,7 +5717,7 @@ index c97bf14..7dd517a 100644
      if (!b.stage[0]) {
          for (int k = 0; k < 2; ++k) {
              const cudaError_t e = cudaHostAlloc((void**) &b.stage[k], STAGE_BYTES, cudaHostAllocPortable);
-@@ -550,9 +533,9 @@ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces,
+@@ -554,9 +537,9 @@ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces,
                  b.stage[k] = nullptr;
                  throw std::runtime_error("state staging: page-locked host memory for 32 MiB: " + std::string(cudaGetErrorString(e)));
              }
@@ -5729,7 +5729,7 @@ index c97bf14..7dd517a 100644
          }
      }
      const size_t nblk = (total + STAGE_BYTES - 1) / STAGE_BYTES;
-@@ -651,7 +634,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+@@ -655,7 +638,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
      }
      each_card_thread(NCARD, [&](int c) {
          ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -5738,7 +5738,7 @@ index c97bf14..7dd517a 100644
      });
      return s;
  }
-@@ -673,7 +656,7 @@ void Engine::load_state(const SeqState& s) {
+@@ -677,7 +660,7 @@ void Engine::load_state(const SeqState& s) {
      }
      each_card_thread(NCARD, [&](int c) {
          ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -5747,7 +5747,7 @@ index c97bf14..7dd517a 100644
      });
      history_ = s.tokens;
      pos_ = pos;
-@@ -718,13 +701,13 @@ void Engine::commit(int n) {
+@@ -722,13 +705,13 @@ void Engine::commit(int n) {
          // ~0.5 ms of host time a commit)
          const unsigned wrote = (tag_ & 1u) ^ 1u;
          constexpr int CJ = 2 * NL + HIST_JOBS;
@@ -5764,7 +5764,7 @@ index c97bf14..7dd517a 100644
              }
          on_cards([&](int c) {
              CardBuf& b = *cb_[c];
-@@ -772,28 +755,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
+@@ -776,28 +759,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
      if (T < 1 || T > MAXT) throw std::runtime_error("top_tokens: 1..MAXT rows");
      if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_tokens: one penalty list per row");
      if (!tk_.pen_tok) {
@@ -5811,7 +5811,7 @@ index c97bf14..7dd517a 100644
          }
      }
      // the rows' penalty lists at the stride of the longest (the copies carry only what is used)
-@@ -831,12 +814,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
+@@ -835,12 +818,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
      }
      if (!lists.empty() && !tk_.bias_tok) {
          for (const CardW& w : m_.cards) tk_.bias_cap = std::max(tk_.bias_cap, (int) (w.v1 - w.v0));
@@ -5828,7 +5828,7 @@ index c97bf14..7dd517a 100644
          }
      }
      on_cards([&](int c) {
-@@ -945,13 +928,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
+@@ -949,13 +932,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
      ensure_pages(pos_ + T);
      const auto t0 = std::chrono::steady_clock::now();
      if (!h_.R0) {
@@ -5847,7 +5847,7 @@ index c97bf14..7dd517a 100644
      }
      const int h0 = (int) history_.size();
      embed_into(0, T, pos_, [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; }, nullptr);
-@@ -1075,13 +1058,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1079,13 +1062,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
      cur.tag = tag_;
      cur.history = std::move(history_);
      if (!h_.R0) {
@@ -5866,7 +5866,7 @@ index c97bf14..7dd517a 100644
      }
      std::vector<int> lane_ctl((size_t) 2 * T);
      try {
-@@ -1122,7 +1105,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1126,7 +1109,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
          batch_graph_stash(T);
          const auto tc = std::chrono::steady_clock::now();
          each([&](int, CardBuf& b, const CardW&) {
@@ -5875,7 +5875,7 @@ index c97bf14..7dd517a 100644
              std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
              for (int r = 0; r < T; ++r) {
                  const LaneDev& LD = b.lanes[(size_t) lanes[r]];
-@@ -1131,7 +1114,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1135,7 +1118,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                  lane_row_extra(rows.data(), r, LD);
              }
              ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
@@ -5884,7 +5884,7 @@ index c97bf14..7dd517a 100644
              std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
              for (int l = 0; l < NL; ++l)
                  for (int r = 0; r < T; ++r) {
-@@ -1219,11 +1202,11 @@ BatchDrafts batch_drafts() {
+@@ -1223,11 +1206,11 @@ BatchDrafts batch_drafts() {
  RowSegs row_segs(const std::vector<int>& counts) {
      RowSegs sg;
      const int nl = (int) counts.size();
@@ -5901,7 +5901,7 @@ index c97bf14..7dd517a 100644
      }
      std::stable_sort(sg.order.begin(), sg.order.end(), [&](int a, int b) { return counts[(size_t) a] < counts[(size_t) b]; });
      for (int s = 0; s < nl; ++s) {
-@@ -1245,9 +1228,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1249,9 +1232,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
      int T = 0;
      for (int k : counts) {
          if (k < 1) throw std::runtime_error("verify_rows: a lane with no rows");
@@ -5913,7 +5913,7 @@ index c97bf14..7dd517a 100644
      if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify_rows: the last window is not committed");
      for (int i = 0; i < nl; ++i) {
          if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("verify_rows: no lane " + std::to_string(lanes[i]));
-@@ -1263,18 +1247,18 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1267,18 +1251,18 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
      cur.tag = tag_;
      cur.history = std::move(history_);
      if (!h_.R0) {
@@ -5938,7 +5938,7 @@ index c97bf14..7dd517a 100644
          }
      const RowSegs sg = row_segs(counts);
      std::vector<int> lane_ctl((size_t) 2 * nl), row_pos((size_t) T);
-@@ -1346,7 +1330,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1350,7 +1334,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
          };
          if (eager) swap_eager();
          each([&](int, CardBuf& b, const CardW&) {
@@ -5947,7 +5947,7 @@ index c97bf14..7dd517a 100644
              std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
              for (int r = 0; r < T; ++r) {
                  const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
-@@ -1355,9 +1339,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1359,9 +1343,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                  lane_row_extra(rows.data(), r, LD);
              }
              ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
@@ -5960,7 +5960,7 @@ index c97bf14..7dd517a 100644
              std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
              std::vector<const int*> sctl((size_t) MAXT, nullptr);
              std::vector<int> srow0((size_t) MAXT, 0);
-@@ -1376,7 +1360,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1380,7 +1364,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
              ck(cudaMemcpy(b.seg_row0[(size_t) T], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
              if (!eager) ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
          });
@@ -5969,7 +5969,7 @@ index c97bf14..7dd517a 100644
          if (eager) {
              swap_eager();
              last_capture_ms = 0.0;
-@@ -1514,22 +1498,24 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1518,22 +1502,24 @@ void Engine::commit_rows(const std::vector<int>& keep) {
      const int nl = (int) w.lanes.size();
      if (nl == 0) throw std::runtime_error("commit_rows: no window to commit");
      if ((int) keep.size() != nl) throw std::runtime_error("commit_rows: a kept count per lane");
@@ -6001,7 +6001,7 @@ index c97bf14..7dd517a 100644
              }
          on_cards([&](int c) {
              CardBuf& b = *cb_[c];
-@@ -1539,12 +1525,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1543,12 +1529,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
              ck(cudaEventSynchronize(b.rows_commit_ev), "commit_rows table");
              CopyJob* jobs = static_cast<CopyJob*>(h_.rows_commit_jobs) + (size_t) c * MAXT * CJ;
              int k = 0;
@@ -6019,7 +6019,7 @@ index c97bf14..7dd517a 100644
                  for (int l = 0; l < NL; ++l) {
                      if (is_attn(l)) continue;
                      jobs[k++] = {LD.S[(size_t) l], b.snap[l] + at * sfloats, sfloats * 4};
-@@ -1560,12 +1547,12 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1564,12 +1551,12 @@ void Engine::commit_rows(const std::vector<int>& keep) {
              copy_many(b.rows_commit_jobs, k, b.st);
          });
      }
@@ -6165,7 +6165,7 @@ index 77caf41..8e1b86d 100644
              float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
  #pragma unroll
 diff --git a/engine/src/gdn_prompt.cuh b/engine/src/gdn_prompt.cuh
-index 745c7e8..2f5456f 100644
+index d88103e..fc2f14c 100644
 --- a/engine/src/gdn_prompt.cuh
 +++ b/engine/src/gdn_prompt.cuh
 @@ -48,14 +48,8 @@ __global__ void k_gdn_pf_hist(const float* __restrict__ qkvz, float* __restrict_
@@ -6223,7 +6223,7 @@ index 745c7e8..2f5456f 100644
              for (int o = 1; o < GDN_PF_PARTS; o <<= 1) at += __shfl_xor_sync(0xffffffffu, at, o);
              if (part == 0) os[t][cl] = at * scale;
 diff --git a/engine/src/gguf.cpp b/engine/src/gguf.cpp
-index f6c877b..0a4f653 100644
+index 3e2b684..2194341 100644
 --- a/engine/src/gguf.cpp
 +++ b/engine/src/gguf.cpp
 @@ -1,8 +1,8 @@
@@ -6245,7 +6245,7 @@ index f6c877b..0a4f653 100644
  #include <stdexcept>
  
  #include "tensor_convert.hpp"
-@@ -54,65 +53,9 @@ size_t Tensor::row_bytes() const {
+@@ -55,65 +54,9 @@ size_t Tensor::row_bytes() const {
      return (size_t) (ne[0] / ti.block) * ti.bytes;
  }
  
@@ -6311,9 +6311,9 @@ index f6c877b..0a4f653 100644
 +    const auto paths = scream::gguf::shard_paths(first, scream::gguf::ShardSelection::from_any);
 +    for (size_t i = 0; i < paths.size(); ++i) load_shard(paths[i], i == 0);
      if (const char* d = std::getenv("FNX_LATENT")) add_latent(d);   // edge0_patch.py
+     split_merged_tensors();
      convert_small_tensors();
- }
-@@ -156,18 +99,11 @@ void Gguf::convert_small_tensors() {
+@@ -230,18 +173,11 @@ void Gguf::convert_small_tensors() {
  // and the n-gram table from FNX_LATENT_PLE (default ISTA's shard 2, the same table: VODNIK). blk.l.ffn_{gate,up,down}_exps.weight
  // are added as shapes only (no file, no data): the placement code reads their sizes; the experts themselves come from lat_exps.
  int Gguf::map_raw(const std::string& path, size_t want) {
@@ -6337,7 +6337,7 @@ index f6c877b..0a4f653 100644
      return (int) maps_.size() - 1;
  }
  
-@@ -190,7 +126,7 @@ void Gguf::add_latent(const std::string& dir) {
+@@ -264,7 +200,7 @@ void Gguf::add_latent(const std::string& dir) {
          t.shard = shard;
          t.offset = off;
          t.nbytes = bytes;
@@ -6346,7 +6346,7 @@ index f6c877b..0a4f653 100644
          if (!tensors_.emplace(name, t).second) throw std::runtime_error("FNX_LATENT: " + name + " is in the skeleton already");
      };
      const int se = map_raw(dir + "/experts.bin", NLY * LAYER);
-@@ -209,113 +145,24 @@ void Gguf::add_latent(const std::string& dir) {
+@@ -283,113 +219,24 @@ void Gguf::add_latent(const std::string& dir) {
      std::fprintf(stderr, "gguf: FNX_LATENT %s: Edge0's latent experts (NVFP4), D/U (Q8_0) and labels beside the skeleton\n", dir.c_str());
  }
  
@@ -6476,7 +6476,7 @@ index f6c877b..0a4f653 100644
      }
  }
  
-@@ -327,34 +174,34 @@ const Tensor& Gguf::t(const std::string& name) const {
+@@ -401,34 +248,34 @@ const Tensor& Gguf::t(const std::string& name) const {
      if (const Tensor* p = find(name)) return *p;
      throw std::runtime_error("gguf: no tensor " + name);
  }
@@ -6524,7 +6524,7 @@ index f6c877b..0a4f653 100644
  
  // ---------------------------------------------------------------- Stager
 diff --git a/engine/src/gguf.hpp b/engine/src/gguf.hpp
-index 5a3f353..3d92cf0 100644
+index 64b31cf..9f8e419 100644
 --- a/engine/src/gguf.hpp
 +++ b/engine/src/gguf.hpp
 @@ -7,6 +7,8 @@
@@ -6536,7 +6536,7 @@ index 5a3f353..3d92cf0 100644
  #include <atomic>
  #include <condition_variable>
  #include <cstdint>
-@@ -49,18 +51,17 @@ struct Tensor {
+@@ -50,18 +52,17 @@ struct Tensor {
  class Gguf {
  public:
      explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
@@ -6557,7 +6557,7 @@ index 5a3f353..3d92cf0 100644
      std::vector<int64_t> ia(const std::string& key) const;
  #if FNX_27B
      const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
-@@ -69,22 +70,14 @@ public:
+@@ -70,22 +71,14 @@ public:
      int shards() const { return (int) maps_.size(); }
      int converted() const { return converted_; }
      bool latent() const { return latent_; }   // FNX_LATENT (edge0_patch.py): Edge0's latent experts beside its skeleton GGUF   // tensors re-quantized at load (0 for every file the engine reads as it is)
@@ -6584,9 +6584,9 @@ index 5a3f353..3d92cf0 100644
 +    scream::gguf::Metadata metadata_;
      std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
      int converted_ = 0;
-     void load_shard(const std::string& path, bool meta);
+     int merged_ = 0;     // merged tensors read as their two parts (split_merged_tensors)
 diff --git a/engine/src/kernels.cu b/engine/src/kernels.cu
-index 13456b2..40f5e0f 100644
+index eb5f9ca..324be75 100644
 --- a/engine/src/kernels.cu
 +++ b/engine/src/kernels.cu
 @@ -7,6 +7,10 @@
@@ -6697,7 +6697,7 @@ index 13456b2..40f5e0f 100644
  }
  
  #include "attn_prompt.cuh"
-@@ -2826,9 +2815,10 @@ namespace {
+@@ -2828,9 +2817,10 @@ namespace {
  __global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, float eps) {
      __shared__ float sh[32];
      const float* xr = x + (size_t) blockIdx.x * n;
@@ -6710,7 +6710,7 @@ index 13456b2..40f5e0f 100644
      for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * w[i];
  }
  // R[t][c][i] = h[t][c][i] + e[t][i]
-@@ -2849,9 +2839,10 @@ __global__ void k_rms_norm_streams(const float* x, const float* w, float* y, int
+@@ -2851,9 +2841,10 @@ __global__ void k_rms_norm_streams(const float* x, const float* w, float* y, int
      __shared__ float sh[32];
      const float* xr = x + (size_t) blockIdx.x * n;
      const float* wr = w + (size_t) (blockIdx.x % hc) * n;
@@ -6724,7 +6724,7 @@ index 13456b2..40f5e0f 100644
  }
  }  // namespace
 diff --git a/engine/src/kernels.hpp b/engine/src/kernels.hpp
-index b3caa3a..f0fa28f 100644
+index 2978900..5016b9d 100644
 --- a/engine/src/kernels.hpp
 +++ b/engine/src/kernels.hpp
 @@ -12,8 +12,14 @@
@@ -6767,7 +6767,7 @@ index b3caa3a..f0fa28f 100644
  void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
  // the weighted sum of the expert rows, read by the ring in place of x when part is not null
 diff --git a/engine/src/model.cpp b/engine/src/model.cpp
-index 7193ece..4c9da8c 100644
+index 298c890..571b23d 100644
 --- a/engine/src/model.cpp
 +++ b/engine/src/model.cpp
 @@ -1,4 +1,5 @@
@@ -6989,7 +6989,7 @@ index 7193ece..4c9da8c 100644
          return w;
      }
      // per expert: rows [r0, r1) (gate / up), expert-major
-@@ -852,25 +866,25 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -859,25 +873,25 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
      };
      const int ffs = c.fd1 - c.fd0, qkv = c.nq * 2 * HD + 2 * c.nkv * HD;
      auto attn = [&](LayerW& w, auto&& T) {
@@ -7021,7 +7021,7 @@ index 7193ece..4c9da8c 100644
              w.conv = up.f32_rows(T("ssm_conv1d.weight"), conv_rows, 4);
              std::vector<float> a, dt;
              const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
-@@ -896,7 +910,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -903,7 +917,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
          st.done(l);
      }
      c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
@@ -7030,7 +7030,7 @@ index 7193ece..4c9da8c 100644
      q8(c.out, "output.weight");
      shape(c.out, c.v1 - c.v0, N, "output.weight's rows");
      st.done(NL);
-@@ -904,7 +918,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -911,7 +925,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
          auto T = [&](const char* s) -> const Tensor& { return st.t(NL + 1, "blk." + std::to_string(NL) + "." + s); };
          attn(c.mtp, T);
          ffn(c.mtp, T);
@@ -7039,7 +7039,7 @@ index 7193ece..4c9da8c 100644
          c.mtp_enorm = up.f32(T("nextn.enorm.weight"), N);
          c.mtp_hnorm = up.f32(T("nextn.hnorm.weight"), N);
          c.mtp_head_norm = up.f32(T("nextn.shared_head_norm.weight"), N);
-@@ -923,13 +937,12 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -930,13 +944,12 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
  // once this card is through with it.
  // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory.
  // perm (FNX_EXPERT_DYN_GIB): those experts to VRAM for good as their layer loads, with no host copy
@@ -7057,7 +7057,7 @@ index 7193ece..4c9da8c 100644
      if (!perm.empty()) {
          c.perm_gu.assign((size_t) NL * NEXP, nullptr);
          c.perm_dn.assign((size_t) NL * NEXP, nullptr);
-@@ -998,9 +1011,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1005,9 +1018,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                       " gate rows and 1 shared row k_router_route reads");
          w.router = up.bf16_cat(gi, gs, N);
          if (!is_attn(l)) {
@@ -7069,7 +7069,7 @@ index 7193ece..4c9da8c 100644
              w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
              std::vector<float> a, dt;
              const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
-@@ -1011,10 +1024,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1018,10 +1031,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
              w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
              w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
          } else {
@@ -7084,7 +7084,7 @@ index 7193ece..4c9da8c 100644
              w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
              w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
              const Tensor& iq = L(l, "indexer.q_proj.weight");
-@@ -1030,7 +1043,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1037,7 +1050,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
              w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
          }
          const char* pr = perm.empty() ? nullptr : perm[(size_t) l].data();
@@ -7093,7 +7093,7 @@ index 7193ece..4c9da8c 100644
              if (c.ff0 % 64 || c.ff1 % 64) throw std::runtime_error("FNX_LATENT: a card's ff range is not in NVFP4's 64-value blocks");
              const Tensor& lb = L(l, "lat_exps");
              w.gu_e = up.lat_rows2(lb, c.ff0, c.ff1, w.gu_e_stride, hg, pr, pr ? c.perm_gu.data() + (size_t) l * NEXP : nullptr);
-@@ -1041,7 +1054,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1048,7 +1061,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                  for (int k = 0; k < 3; ++k) esc[(size_t) e * 4 + k] *= NVFP4_PRE;
              }
              w.lat_esc = up.put<float>(esc.data(), esc.size() * 4);
@@ -7102,7 +7102,7 @@ index 7193ece..4c9da8c 100644
              // edge0_patch6.py, FNX_LAT_SPLIT: this card's half of the groups only (h: its place by its ff range, as in Engine::ffn_half)
              const int h = g_lat_split ? c.ff0 / (c.ff1 - c.ff0) : 0, ng = g_lat_split ? LAT_GH : LAT_G, g0 = h * ng;
              Tensor td = L(l, "lat_d");
-@@ -1070,8 +1083,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1077,8 +1090,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
          w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd, pr,
                                    pr ? c.perm_dn.data() + (size_t) l * NEXP : nullptr);
          }
@@ -7113,7 +7113,7 @@ index 7193ece..4c9da8c 100644
          if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
          if (l == PLE_LAYER) {
              const Tensor& pk = L(l, "ple_key.weight");
-@@ -1083,8 +1096,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1090,8 +1103,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
              if (pv.ne[0] != N || pv.ne[1] != N)
                  throw std::runtime_error("fnx: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
                                           ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
@@ -7124,7 +7124,7 @@ index 7193ece..4c9da8c 100644
              c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
              c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
              c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
-@@ -1099,11 +1112,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1106,11 +1119,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
      c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
      c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
      c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
@@ -7138,7 +7138,7 @@ index 7193ece..4c9da8c 100644
          ue.expert_cache(resident, hgu, hdn, arena_score, perm);
          c.expert_bytes = c.bytes - before;
      } else if (host_experts) c.ec_host_gu = hgu, c.ec_host_dn = hdn;   // the holder: placed by a worker
-@@ -1272,7 +1285,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
+@@ -1279,7 +1292,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
      CardW sink;   // Up counts bytes into a CardW
      sink.dev = c.dev;
      mc.dev = c.dev;
@@ -7147,7 +7147,7 @@ index 7193ece..4c9da8c 100644
      auto bf16_of = [&](const Tensor& t) {
          if (t.type != T_BF16) throw std::runtime_error("mtp: " + t.name + " is not bf16");
          return (const uint16_t*) t.data;
-@@ -1312,33 +1325,33 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
+@@ -1319,33 +1332,33 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
          std::memcpy(h.data() + (size_t) NEXP * N, bf16_of(sg), (size_t) N * 2);
          w.router = up.put<uint16_t>(h.data(), h.size() * 2);
      }
@@ -7192,7 +7192,7 @@ index 7193ece..4c9da8c 100644
      for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
          if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
  }
-@@ -1383,8 +1396,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
+@@ -1464,8 +1477,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
                  ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
                  CardW sink;   // Up counts bytes into a CardW
                  sink.dev = mc.dev = m.cards[c].dev;
@@ -7203,7 +7203,7 @@ index 7193ece..4c9da8c 100644
                  if (!mc.head.s.q) throw std::runtime_error("mtp: output.weight is not Q8_0");
              } catch (const std::exception& e) { errs[c] = e.what(); }
          });
-@@ -1457,7 +1470,11 @@ static void check_supported(const Gguf& g) {
+@@ -1548,7 +1561,11 @@ static void check_supported(const Gguf& g) {
      }
  }
  
@@ -7216,7 +7216,7 @@ index 7193ece..4c9da8c 100644
      // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
      {
          int ndev = 0;
-@@ -1475,7 +1492,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+@@ -1566,7 +1583,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
          const Tensor& lt = g.t("lat_labels");
          for (size_t i = 0; i < (size_t) NL * NEXP; ++i)
              if (((const int32_t*) lt.data)[i] < 0 || ((const int32_t*) lt.data)[i] >= LAT_G) throw std::runtime_error("FNX_LATENT: a group label out of 0..7");
@@ -7225,7 +7225,7 @@ index 7193ece..4c9da8c 100644
          if (const char* s = std::getenv("FNX_LAT_SPLIT")) g_lat_split = std::atoi(s) != 0;   // edge0_patch6.py
          if (g_lat_split && NCARD != 2) throw std::runtime_error("FNX_LAT_SPLIT: two cards");
          if (g_lat_split) std::fprintf(stderr, "fnx: FNX_LAT_SPLIT: D and U by group, four groups a card (two exchanges a layer more)\n");
-@@ -1658,8 +1675,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+@@ -1756,8 +1773,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
      for (int c = 0; c < NCARD; ++c)
          th.emplace_back([&, c] {
              try {
@@ -7237,7 +7237,7 @@ index 7193ece..4c9da8c 100644
              } catch (const std::exception& e) {
                  errs[c] = e.what();
                  st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
-@@ -1971,7 +1989,7 @@ void Model::place_experts() {
+@@ -2069,7 +2087,7 @@ void Model::place_experts() {
      each_card(cards, [&](CardW& c) {
          if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
          const size_t before = c.bytes;
@@ -7246,7 +7246,7 @@ index 7193ece..4c9da8c 100644
          if (resident.empty()) {   // every expert in VRAM: each layer's host copy is one block
              for (int l = 0; l < NL; ++l) {
                  LayerW& L = c.L[(size_t) l];
-@@ -1987,9 +2005,8 @@ void Model::place_experts() {
+@@ -2085,9 +2103,8 @@ void Model::place_experts() {
  }
  
  void Model::free_experts() {
@@ -7258,7 +7258,7 @@ index 7193ece..4c9da8c 100644
          c.bytes -= c.expert_bytes;
          c.expert_bytes = 0;
          c.ec = ExpertCache{};
-@@ -1999,7 +2016,7 @@ void Model::free_experts() {
+@@ -2097,7 +2114,7 @@ void Model::free_experts() {
              L.gu_e.p = L.down_e.p = nullptr;
              L.gu_e.ep = L.down_e.ep = nullptr;
          }
@@ -7267,10 +7267,10 @@ index 7193ece..4c9da8c 100644
  }
  
  // ---------------------------------------------------------------- the holder's tables for a worker
-@@ -2035,8 +2052,8 @@ void card_fields(CardW& c, F f) {
+@@ -2133,8 +2150,8 @@ void card_fields(CardW& c, F f) {
          f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
  }
- #if !FNX_27B   // the 27B has no holder (plain loads only)
+ #if !FNX_27B && !FNX_Q35   // the 27B and Qwen4-35B have no holder (plain loads only)
 -// 1008: the permanent experts (perm_*, ExpertCache n_dyn; FNX_EXPERT_DYN_GIB) are not in card_fields: the holder never has them
 -static_assert(sizeof(CardW) == 1008, "CardW changed: put what load_card stores in card_fields, then update this size");
 +// Permanent expert placement is outside the holder's image.
@@ -7279,7 +7279,7 @@ index 7193ece..4c9da8c 100644
  // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
  template <typename F>
 diff --git a/engine/src/model.hpp b/engine/src/model.hpp
-index 8e9adec..3d9905b 100644
+index 01166cb..450a88f 100644
 --- a/engine/src/model.hpp
 +++ b/engine/src/model.hpp
 @@ -4,10 +4,12 @@
@@ -7295,7 +7295,7 @@ index 8e9adec..3d9905b 100644
  
  namespace fnx {
  
-@@ -73,7 +75,8 @@ constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+@@ -91,7 +93,8 @@ constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
  constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
  static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
  
@@ -7305,7 +7305,7 @@ index 8e9adec..3d9905b 100644
  
  // Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]
  struct Q8S {
-@@ -87,7 +90,7 @@ struct DW {
+@@ -105,7 +108,7 @@ struct DW {
      uint32_t type = 0;
      int n_in = 0, n_out = 0;   // the slice's shape
      size_t row_bytes = 0;
@@ -7314,7 +7314,7 @@ index 8e9adec..3d9905b 100644
      // routed experts with some kept in RAM: a device table of where each expert's matrix is now, a VRAM slot of the
      // card's ExpertCache or its copy in mapped page-locked host memory; null: expert e at p + e * stride
      const char* const* ep = nullptr;
-@@ -223,12 +226,10 @@ struct CardW {
+@@ -241,12 +244,10 @@ struct CardW {
      ExpertCache ec;                    // n_slots 0: every routed expert in VRAM at its DW's p
      std::vector<const char*> ec_host_gu, ec_host_dn;   // ec.host_gu / host_dn on the host (null: a permanent expert)
      std::vector<int> ec_owner0, ec_slot0;   // ec.owner / slot_of as loaded (an arena engine starts from them again)
@@ -7327,7 +7327,7 @@ index 8e9adec..3d9905b 100644
      size_t perm_bytes = 0;
  };
  
-@@ -298,6 +299,7 @@ struct Model {
+@@ -316,6 +317,7 @@ struct Model {
      bool kept(int g) const { return keep.empty() || keep[(size_t) g] != 0; }
      void load_expert_mask();   // reads FNX_EXPERT_MASK once (unset: keep stays empty)
      explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
@@ -7335,7 +7335,7 @@ index 8e9adec..3d9905b 100644
      // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
      void choose_residency();
      // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its
-@@ -307,6 +309,10 @@ struct Model {
+@@ -325,6 +327,10 @@ struct Model {
      std::string image() const;          // HOLD: the cards' tables for a worker
      // ATTACH: the holder's tables, every address in them moved to where store mapped the holder's memory
      void restore(const std::string& image, const Store& store);
@@ -7504,7 +7504,7 @@ index b8635b7..0000000
 -
 -}  // namespace fnx
 diff --git a/engine/src/p100_iq_gemm.cuh b/engine/src/p100_iq_gemm.cuh
-index aece96d..1daff91 100644
+index eb08c26..f2aeac9 100644
 --- a/engine/src/p100_iq_gemm.cuh
 +++ b/engine/src/p100_iq_gemm.cuh
 @@ -38,6 +38,16 @@ struct Tabs {
@@ -7524,7 +7524,7 @@ index aece96d..1daff91 100644
  struct Args {
      Tabs t;
      const uint8_t* W;
-@@ -795,27 +805,21 @@ __global__ void gemm4_kernel(Args a) {
+@@ -818,27 +828,21 @@ __global__ void gemm4_kernel(Args a) {
  
  inline bool type_ok(int ty) { return ty == 18 || ty == 21 || ty == 22 || ty == 23 || ty == 20 || ty == 42; }
  
@@ -7560,7 +7560,7 @@ index aece96d..1daff91 100644
      a.W = (const uint8_t*) W;
      a.X = (const uint4*) X;
      a.Y = Y;
-@@ -853,12 +857,12 @@ inline bool launch(int ty, const void* W, std::size_t expert_bytes, std::size_t
+@@ -876,12 +880,12 @@ inline bool launch(int ty, const void* W, std::size_t expert_bytes, std::size_t
      return cudaGetLastError() == cudaSuccess;
  }
  
@@ -7576,7 +7576,7 @@ index aece96d..1daff91 100644
      a.X = (const uint4*) X;
      a.Y = Y;
 diff --git a/engine/src/p100_moe.cu b/engine/src/p100_moe.cu
-index 78bd7fc..23637d3 100644
+index 1b2c027..309b4e7 100644
 --- a/engine/src/p100_moe.cu
 +++ b/engine/src/p100_moe.cu
 @@ -2,6 +2,7 @@
@@ -7616,7 +7616,7 @@ index 78bd7fc..23637d3 100644
      a.wa = (const char*) A.p;
      a.sa = sa;
      a.row_bytes = A.row_bytes;
-@@ -617,7 +632,8 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
+@@ -618,7 +633,8 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
      if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe: ") + cudaGetErrorString(e));
  }
  
@@ -7626,7 +7626,7 @@ index 78bd7fc..23637d3 100644
      static const int mode = [] {
          const char* e = std::getenv("FNX_PF_JOBV");
          const int m = e ? std::atoi(e) : 0;
-@@ -625,7 +641,7 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int
+@@ -626,7 +642,7 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int
          if (m) std::fprintf(stderr, "fnx: FNX_PF_JOBV %d: the prompt path's expert kernel with fitted lanes\n", m);
          return m;
      }();
@@ -7636,10 +7636,10 @@ index 78bd7fc..23637d3 100644
  
  }  // namespace fnx
 diff --git a/engine/src/p100_moe_rows.cuh b/engine/src/p100_moe_rows.cuh
-index fdebc00..ab70d74 100644
+index f0d3bbd..ec2d217 100644
 --- a/engine/src/p100_moe_rows.cuh
 +++ b/engine/src/p100_moe_rows.cuh
-@@ -415,15 +415,17 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
+@@ -442,15 +442,17 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
  }
  
  // Y[job.out[k] * n_out + row] = sum over the row of W[job.w][row][c] * x[job.y[k] * n_in + c]; x: FP16 rows, Y: floats
@@ -7661,7 +7661,7 @@ index fdebc00..ab70d74 100644
      a.wa = (const char*) A.p;
      a.sa = sa;
      a.row_bytes = A.row_bytes;
-@@ -457,8 +459,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
+@@ -485,8 +487,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
      const cudaError_t e = cudaGetLastError();
      if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe rows: ") + cudaGetErrorString(e));
  }
@@ -8706,7 +8706,7 @@ index 0000000..8d21561
 +
 +}  // namespace fnx
 diff --git a/engine/src/tensor_convert.hpp b/engine/src/tensor_convert.hpp
-index b442a79..7a72412 100644
+index e630357..0380aa4 100644
 --- a/engine/src/tensor_convert.hpp
 +++ b/engine/src/tensor_convert.hpp
 @@ -16,6 +16,8 @@

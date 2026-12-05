@@ -61,13 +61,13 @@ can be checked alongside the timing.
 
 The Inkling launcher defaults to its existing worker and still accepts
 `INK2_CARDS` and `INK2_MULTI`. To run the Unified Megla backend, pass its
-socket-compatible worker path to that same launcher. Leave `INK2_MULTI`
+socket-compatible worker path to the optional launcher. Leave `INK2_MULTI`
 unset for the Unified Megla worker. Select `INK2_MULTI=tpb` or `INK2_MULTI=pp`
 with the original workers for Megla's multi-conversation mode.
 
 ```sh
-bash engine-inkling2/run.sh DATA 512k 8080 --engine /absolute/path/build-unified/bin/ink2_v1
-INK2_CARDS=1 bash engine-inkling2/run.sh DATA 32768 8080 --engine /absolute/path/build-unified/bin/ink2_1c
+bash engine-unified/run-inkling.sh DATA 512k 8080 --engine /absolute/path/build-unified/bin/ink2_v1
+INK2_CARDS=1 bash engine-unified/run-inkling.sh DATA 32768 8080 --engine /absolute/path/build-unified/bin/ink2_1c
 ```
 
 Select the Unified Strata Inkling executable through the `exe` field of a

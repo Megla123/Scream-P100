@@ -34,30 +34,22 @@
 # (INK2_READ_EXACT) and every written token stay full. Both cards only: the one-card and INK2_MULTI builds ignore it.
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); B=$H/build
-D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--engine PATH] [--read-experts K1,K2,K3] [--read-exact N] [--read-split-tail 0|1] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}
+D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}
 shift
 CTX=32768; CTX_SET=; PORT=8080
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then CTX=${1:-32768}; CTX_SET=${1:+1}; shift; fi
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then PORT=${1:-8080}; shift; fi
-ENGINE_OVERRIDE=
-ENGINE_ARGS=()
 DEVICE=${INK2_VISION_DEVICE-cpu}
 RESIDENCY=${INK2_VISION_RESIDENCY-auto}
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 2; }
   case "$1" in
-    --read-experts|--read-exact|--read-split-tail) ENGINE_ARGS+=("$1" "$2") ;;
-    --engine) ENGINE_OVERRIDE=${2:?--engine PATH} ;;
     --vision-device) DEVICE=$2 ;;
     --vision-residency) RESIDENCY=$2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift 2
 done
-if [ "${#ENGINE_ARGS[@]}" -ne 0 ] && [ -z "$ENGINE_OVERRIDE" ]; then
-  echo "loop options require --engine with a worker that accepts them" >&2
-  exit 2
-fi
 case "$RESIDENCY" in
   auto|resident|on-demand) ;;
   *) echo "vision residency must be auto, resident or on-demand" >&2; exit 2 ;;
@@ -106,23 +98,18 @@ if [ "${INK2_CARDS:-2}" = 1 ]; then   # one P100: build/ink2_1c, no drafter unle
     INK2_1C_CACHE_MB=${INK2_1C_CACHE_MB:-1536} INK2_1C_MARGIN_MB=${INK2_1C_MARGIN_MB:-150} \
     INK2_1C_SHARE=${INK2_1C_SHARE:-1} INK2_1C_SCRATCH_MB=${INK2_1C_SCRATCH_MB:-0}
   if [ "${INK2_LOSSY:-0}" = 1 ]; then export INK2_1C_Q8_FP4=1; MODE="one card, lossy (last 4 layers NVFP4)"; fi
-  [ -n "$ENGINE_OVERRIDE" ] || [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
+  [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
 fi
 SERVER=$H/serve/ink2_server.py; SL=()
 if [ -n "${INK2_MULTI:-}" ]; then   # several conversations at once (test builds): one slot a request, up to INK2_SLOTS side by side
   case "$INK2_MULTI" in tpb|pp) ;; *) echo "INK2_MULTI: tpb or pp" >&2; exit 2 ;; esac
   ENG=$B/ink2_$INK2_MULTI; SLOTS=${INK2_SLOTS:-4}
   [ -n "$CTX_SET" ] || CTX=$([ "$INK2_MULTI" = tpb ] && echo 24576 || echo 65536)
-  [ -n "$ENGINE_OVERRIDE" ] || [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
+  [ -x "$ENG" ] || { echo "no $ENG: run build.sh again" >&2; exit 1; }
   MODE="both cards, up to $SLOTS conversations at once (ink2_$INK2_MULTI, a slot of $CTX each, drafter $DRAFTER)"; INK2_PICTURES=0
   export INK2_SAMPLING=0 INK2_LOOP_RESAMPLE=0   # the multi builds write greedy (no sampling in ink2_tpb, ink2_pp), a loop's step too
   SERVER=$B/ink2_server_multi.py; SL=(--slots "$SLOTS")
   "$D/venv/bin/python" "$H/serve/make_multi.py" "$H/serve/ink2_server.py" "$SERVER" "ink2_$INK2_MULTI" >&2 || exit 1
-fi
-if [ -n "$ENGINE_OVERRIDE" ]; then
-  case "$ENGINE_OVERRIDE" in /*) ;; *) ENGINE_OVERRIDE=$PWD/$ENGINE_OVERRIDE ;; esac
-  [ -x "$ENGINE_OVERRIDE" ] || { echo "no executable engine at $ENGINE_OVERRIDE" >&2; exit 1; }
-  ENG=$ENGINE_OVERRIDE
 fi
 MMPROJ=$D/mmproj-Inkling-2-Mini-BF16.gguf; VIS=()
 ENCODER=$B/ink2_vis
@@ -136,7 +123,7 @@ fi
 echo "run.sh: $MODE, context $CTX ($([ "$CTX" -gt 262144 ] && echo "KV int8 from row 32768" || echo "KV f16")), pictures $([ ${#VIS[@]} -gt 0 ] && echo on || echo off), port $PORT, commit $(git -C "$H" log -1 --format=%h 2>/dev/null || echo ?)" >&2
 SOCK=$D/ink2-$PORT.sock
 rm -f "$SOCK"
-"$ENG" --model "$D/Inkling-2-Mini-NVFP4-Q8_0.gguf" ${DRAFT[@]+"${DRAFT[@]}"} --serve "$SOCK" --ctx "$CTX" "${ENGINE_ARGS[@]}" ${SL[@]+"${SL[@]}"} &
+"$ENG" --model "$D/Inkling-2-Mini-NVFP4-Q8_0.gguf" ${DRAFT[@]+"${DRAFT[@]}"} --serve "$SOCK" --ctx "$CTX" ${SL[@]+"${SL[@]}"} &
 EP=$!
 trap 'kill $EP 2>/dev/null' EXIT
 for i in $(seq 180); do [ -S "$SOCK" ] && break; kill -0 $EP 2>/dev/null || { echo "the engine ended while loading" >&2; exit 1; }; sleep 1; done
