@@ -11,6 +11,15 @@
 
 namespace {
 
+// The unchanged Strata adapter looks for supported option strings in the
+// executable file it launches. Report only options the alias's module accepts.
+#if defined(SCREAM_STRATA_LAYER_ALIAS)
+[[gnu::used]] constexpr char adapter_options[] =
+    "--prompt-cache-spread --conversation-cache-min-tokens --conversation-cache-mib --draft-costs";
+#elif defined(SCREAM_STRATA_SPLIT_ALIAS)
+[[gnu::used]] constexpr char adapter_options[] = "--conversation-cache-mib";
+#endif
+
 int load_worker(const char* name, int argc, char** argv) {
     const auto executable = std::filesystem::read_symlink("/proc/self/exe");
     const auto record = executable.parent_path() / "scream-native.path";

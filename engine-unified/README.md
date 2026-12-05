@@ -40,7 +40,8 @@ Unified, copy your run JSON and change only `exe` to the absolute path to
 `build-unified/bin/strata-split-2` for tensor split or
 `build-unified/bin/scream-strata-layer` for layer split. Pass the copy to
 `bash run.sh DATA --config FILE`. Keep the arguments and weights appropriate
-to the selected backend.
+to the selected backend. The build-provided aliases also expose the selected
+worker's option support to the existing Strata adapter.
 
 Both tensor-split variants are included. Build with
 `-DSCREAM_UNIFIED_32G=OFF` for the ordinary RAM-backed worker or
