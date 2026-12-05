@@ -82,6 +82,12 @@ class ModelPairsTest(unittest.TestCase):
             alias.symlink_to("scream-p100")
             for opts in (["--inkling-cards", "1"], ["--inkling-cards=1"]):
                 self.assertIn(str(module), launch_artifacts({"argv": [str(alias), *opts]}))
+                direct = {"argv": [str(root / "scream-p100"), "--backend", "ink2_v1", *opts]}
+                self.assertIn(str(module), launch_artifacts(direct))
+            (root / "scream-p100").rename(root / "renamed-dispatcher")
+            alias.unlink()
+            alias.symlink_to("renamed-dispatcher")
+            self.assertIn(str(module), launch_artifacts({"argv": [str(alias), "--inkling-cards=1"]}))
 
     def test_worker_only_rejects_repeated_engine_option(self):
         with self.assertRaisesRegex(ValueError, "one worker path"):

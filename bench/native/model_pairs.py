@@ -316,13 +316,16 @@ def unified_worker_artifacts(worker, args=()):
         "scream-strata-layer": "strata",
     }
     executable = worker.resolve()
-    if executable.name != "scream-p100" or worker.name not in modules:
-        return []
     record = executable.parent / "scream-native.path"
+    module = modules.get(worker.name)
+    if module is None and executable.name == "scream-p100" and len(args) >= 2 and args[0] == "--backend":
+        module = args[1] if args[1] in modules.values() and args[1] != "ink2_v1-one-card" else None
+        args = args[2:]
+    if module is None or (executable.name != "scream-p100" and not record.is_file()):
+        return []
     directory = record.read_text().partition("\n")[0]
     if not directory:
         raise ValueError(f"Empty native module directory in {record}")
-    module = modules[worker.name]
     if module == "ink2_v1" and ("--inkling-cards=1" in args or
                               any(left == "--inkling-cards" and right == "1" for left, right in zip(args, args[1:]))):
         module = "ink2_v1-one-card"
