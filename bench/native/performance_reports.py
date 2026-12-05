@@ -60,6 +60,8 @@ def model_context(data):
 
 
 def measurements(test, path, data):
+    if data.get("diagnostic_only"):
+        return
     if path.name != "report.json":
         contexts = {
             "harness": {key: value for key, value in data.get("files", data.get("sources", {})).items()

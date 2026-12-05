@@ -367,9 +367,14 @@ def main(argv=None):
     cli.add_argument("--rounds", type=int, default=7)
     cli.add_argument("--control", action="store_true", help="run the original listener on both sides")
     cli.add_argument("--worker-only", action="store_true", help="require matching adapter settings except worker and log paths")
+    cli.add_argument("--single-pair-diagnostic", action="store_true", help="capture one correctness pair without performance qualification")
     args = cli.parse_args(argv)
-    if args.rounds < 2:
-        cli.error("use at least two rounds")
+    if args.rounds < 1:
+        cli.error("use at least one round")
+    if args.rounds == 1 and not args.single_pair_diagnostic:
+        cli.error("use at least two rounds, or explicitly request a single-pair diagnostic")
+    if args.rounds != 1 and args.single_pair_diagnostic:
+        cli.error("--single-pair-diagnostic requires --rounds 1")
     plan = parity.read_json(args.plan)
     url, model, devices = (plan[name] for name in ("url", "model", "devices"))
     host, port = origin(url)
@@ -395,7 +400,7 @@ def main(argv=None):
         "control": args.control, "worker_only": args.worker_only, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
         "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
         "artifacts_sha256": artifacts,
-        "planned_rounds": args.rounds, "rounds": [],
+        "planned_rounds": args.rounds, "diagnostic_only": args.single_pair_diagnostic, "rounds": [],
     }
     capture_opts = {
         "url": url, "model": model, "requests": requests, "token_file": token_file,
