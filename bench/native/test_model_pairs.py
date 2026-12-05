@@ -93,6 +93,13 @@ class ModelPairsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one worker path"):
             worker_only_settings({"argv": ["launcher", "--engine", "/other", "--engine", "/actual"]}, "GPU-A")
 
+    def test_repeated_config_is_rejected_before_reading_run_file(self):
+        spec = {"argv": [sys.executable, "--config", "first.json", "--config", "second.json"]}
+        with self.assertRaisesRegex(ValueError, "one run file"):
+            worker_only_settings(spec, "GPU-A")
+        with self.assertRaisesRegex(ValueError, "one run file"):
+            launch_artifacts(spec)
+
     def test_latency_and_throughput_have_opposite_directions(self):
         pairs = [(self.report(1, 100), self.report(2, 50))] * 7
         case = comparison(pairs)["case"]

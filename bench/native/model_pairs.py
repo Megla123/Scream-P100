@@ -274,6 +274,14 @@ def configuration_files(spec):
     return digests
 
 
+def config_argument_index(argv):
+    if "--config" not in argv:
+        return None
+    if argv.count("--config") != 1 or argv[-1] == "--config":
+        raise ValueError("--config requires one run file")
+    return argv.index("--config") + 1
+
+
 def worker_argument_index(spec):
     argv = spec["argv"]
     index = spec.get("worker_argv_index")
@@ -293,8 +301,8 @@ def worker_only_settings(spec, devices):
     cwd = Path(spec.get("cwd") or ".").resolve()
     argv = list(spec["argv"])
     config = None
-    if "--config" in argv:
-        index = argv.index("--config") + 1
+    index = config_argument_index(argv)
+    if index is not None:
         config = parity.read_json(cwd / argv[index])
         if not isinstance(config.get("exe"), str) or not config["exe"]:
             raise ValueError("--worker-only requires a worker exe in each run file")
@@ -348,8 +356,9 @@ def launch_artifacts(spec):
         raise ValueError("benchmark artifacts must be a list of file paths")
     files = {executable, *(cwd / extra for extra in extras)}
     argv = spec["argv"]
-    if "--config" in argv:
-        config_path = cwd / argv[argv.index("--config") + 1]
+    config_index = config_argument_index(argv)
+    if config_index is not None:
+        config_path = cwd / argv[config_index]
         cfg = parity.read_json(config_path)
         if cfg.get("exe"):
             files.add(config_path)
