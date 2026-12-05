@@ -9074,7 +9074,7 @@ index 54af935..446a36d 100644
                          "%.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
                          nl, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0, full ? full_ms / full : 0.0,
 diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
-index 1cd8b75..87493f0 100644
+index 1cd8b75..c9af61d 100644
 --- a/engine/tools/sfnx.cpp
 +++ b/engine/tools/sfnx.cpp
 @@ -1,8 +1,10 @@
@@ -9360,7 +9360,7 @@ index 1cd8b75..87493f0 100644
                  if (k < 0 || s.used < slots[(size_t) k].used) k = i;
              }
              if (k < 0) return false;
-@@ -482,9 +489,13 @@ struct Server {
+@@ -482,9 +489,17 @@ struct Server {
          slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
          // every lane and every window graph now: what they take, taken before the first request
          for (int i = 1; i < a.batch; ++i) lane_for(i);
@@ -9372,12 +9372,16 @@ index 1cd8b75..87493f0 100644
 +            batch_mode = a.lookup > 0 ? fnx::BatchDrafts::lookup : fnx::BatchDrafts::off;
 +        if (batch_mode != fnx::BatchDrafts::off)
 +            dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, batch_mode);
-+        const int solo_rows = a.K > 0 ? fnx::MAXT : a.lookup + 1;
++        bool warm_draft_windows = a.K > 0;
++#if FNX_Q35
++        warm_draft_windows = warm_draft_windows || e.d2_attached();
++#endif
++        const int solo_rows = warm_draft_windows ? fnx::MAXT : a.lookup + 1;
 +        e.warm_graphs(solo_rows, batch_mode != fnx::BatchDrafts::off);
      }
  
      // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
-@@ -500,7 +511,7 @@ struct Server {
+@@ -500,7 +515,7 @@ struct Server {
  
      bool any_decoding() const {
          for (const Slot& s : slots)
@@ -9386,7 +9390,7 @@ index 1cd8b75..87493f0 100644
          return false;
      }
  
-@@ -515,9 +526,8 @@ struct Server {
+@@ -515,9 +530,8 @@ struct Server {
          const auto t_p = std::chrono::steady_clock::now();
          sl.held = sl.sess->unload();
          e.use_lane(was);
@@ -9397,7 +9401,7 @@ index 1cd8b75..87493f0 100644
          std::fprintf(stderr, "sfnx: K/V pool full: slot %d paused, its %zu tokens held in host memory in %.0f ms (%d pages free)\n", k,
                       sl.held->tokens.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p).count(),
                       e.free_pages());
-@@ -530,13 +540,13 @@ struct Server {
+@@ -530,13 +544,13 @@ struct Server {
          for (;;) {
              int k = -1;
              for (int i = 0; i < (int) slots.size(); ++i)
@@ -9413,7 +9417,7 @@ index 1cd8b75..87493f0 100644
              const int need = pages_for((int) sl.held->tokens.size() + fnx::MAXT) + (others ? RESUME_ROOM * (others + 1) : 0) -
                               e.lane_pages(sl.lane);
              if (!make_room(need, k)) return;
-@@ -544,8 +554,7 @@ struct Server {
+@@ -544,8 +558,7 @@ struct Server {
              const auto t_r = std::chrono::steady_clock::now();
              sl.sess->reload(*sl.held);
              e.use_lane(was);
@@ -9423,7 +9427,7 @@ index 1cd8b75..87493f0 100644
              const size_t n = sl.held->tokens.size();
              sl.held.reset();
              std::fprintf(stderr, "sfnx: slot %d resumed: its %zu tokens reloaded in %.0f ms\n", k, n,
-@@ -597,16 +606,16 @@ struct Server {
+@@ -597,16 +610,16 @@ struct Server {
          Slot& sl = slots[(size_t) i];
          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
          char buf[128];
@@ -9444,7 +9448,7 @@ index 1cd8b75..87493f0 100644
                       dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
          save_routes();
      }
-@@ -614,15 +623,14 @@ struct Server {
+@@ -614,15 +627,14 @@ struct Server {
      // one window for every decoding slot: a row each
      void decode_step() {
          for (int i = 0; i < (int) slots.size(); ++i)
@@ -9462,7 +9466,7 @@ index 1cd8b75..87493f0 100644
              if (slot_stopped(i)) {
                  finish_slot(i, fnx::Finish::cancel);
                  continue;
-@@ -677,7 +685,7 @@ struct Server {
+@@ -677,7 +689,7 @@ struct Server {
              pause_one(rows);
              std::vector<int> still;
              for (int i : rows)
@@ -9471,7 +9475,7 @@ index 1cd8b75..87493f0 100644
              rows = still;
          }
          for (int i : rows)
-@@ -686,13 +694,13 @@ struct Server {
+@@ -686,13 +698,13 @@ struct Server {
                  slots[(size_t) i].sat_out = 0;
              }
          if (dec) {
@@ -9490,7 +9494,7 @@ index 1cd8b75..87493f0 100644
              // FNX_BATCH_STATS=1: where a window cycle goes on the host, per 100 windows: the batch decoder's window (verify, draft layer and chain, the rest of it) and what runs
              // between two windows (this loop: upkeep, request polling, page rooms, finishing slots)
              static const bool wstats = fnx::env_flag("FNX_BATCH_STATS");
-@@ -704,9 +712,8 @@ struct Server {
+@@ -704,9 +716,8 @@ struct Server {
                  const double gap = std::chrono::duration<double, std::milli>(tw0 - t_prev_end).count();
                  if (gap < 400.0) acc_out += gap;
              }
@@ -9501,7 +9505,7 @@ index 1cd8b75..87493f0 100644
              });
              if (wstats) {
                  t_prev_end = std::chrono::steady_clock::now();
-@@ -722,8 +729,9 @@ struct Server {
+@@ -722,8 +733,9 @@ struct Server {
              }
              for (size_t r = 0; r < rows.size(); ++r) {
                  const int i = rows[r];
@@ -9513,7 +9517,7 @@ index 1cd8b75..87493f0 100644
              }
              return;
          }
-@@ -755,12 +763,12 @@ struct Server {
+@@ -755,12 +767,12 @@ struct Server {
              // greedy with a logit_bias: the best biased logit (step()'s argmax is without the list)
              const int tok = sl.s.temperature > 0.f ? fnx::sample_token(cand[r], sl.s, sl.rng) : fnx::has_bias(sl.s) ? cand[r][0].second : o[r];
              say("BT " + std::to_string(i) + " " + std::to_string(tok));
@@ -9528,7 +9532,7 @@ index 1cd8b75..87493f0 100644
          }
      }
  
-@@ -936,7 +944,7 @@ struct Server {
+@@ -936,7 +948,7 @@ struct Server {
          // them end
          for (;;) {
              int growing = 0;
@@ -9537,7 +9541,7 @@ index 1cd8b75..87493f0 100644
              const int need = pages_for((int) r.ids.size() + std::min(r.max_new, ADMIT_REPLY) + fnx::MAXT) + 2 * growing -
                               e.lane_pages(sl.lane);
              if (make_room(need, i)) break;
-@@ -955,12 +963,14 @@ struct Server {
+@@ -955,12 +967,14 @@ struct Server {
              decode_step();
          }
          fnx::GenStats st;
@@ -9552,7 +9556,7 @@ index 1cd8b75..87493f0 100644
              if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
              st.prompt_tokens = it.read;
              done_line(st, fnx::Finish::cancel);
-@@ -968,10 +978,12 @@ struct Server {
+@@ -968,10 +982,12 @@ struct Server {
              return;
          } catch (const fnx::Refused& ex) {
              reading = -1;
@@ -9565,7 +9569,7 @@ index 1cd8b75..87493f0 100644
              done_line(st, fnx::Finish::cancel);
              say("BADM " + std::to_string(i) + " 0");
              sl.idle_since = std::chrono::steady_clock::now();
-@@ -993,16 +1005,16 @@ struct Server {
+@@ -993,16 +1009,16 @@ struct Server {
          say("T " + std::to_string(tok));
          st.generated = 1;
          st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
@@ -9586,7 +9590,7 @@ index 1cd8b75..87493f0 100644
          sl.rounds = 0;
          sl.x = tok;
          sl.recent.push_back(tok);
-@@ -1013,7 +1025,7 @@ struct Server {
+@@ -1013,7 +1029,7 @@ struct Server {
          }
          sl.t0 = t1;
          int busy = 0;
@@ -9595,7 +9599,7 @@ index 1cd8b75..87493f0 100644
          std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
                       st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
      }
-@@ -1043,52 +1055,68 @@ struct Server {
+@@ -1043,52 +1059,68 @@ struct Server {
          }
      }
  
@@ -9657,7 +9661,13 @@ index 1cd8b75..87493f0 100644
 +            if (!pending) {
                  decode_step();
 -                continue;
--            }
++            } else {
++                if (pending->batch) admit(*pending);
++                else solo(*pending);
++                // FNX_ADMIT_INTERLEAVE runs one decode window between consecutive batch admissions.
++                if (pending->batch && interleave_ && any_decoding()) decode_step();
++                pending.reset();
+             }
 -            if (line.empty()) continue;
 -            const std::string cmd = line.substr(0, line.find(' '));
 -            if (cmd == "QUIT") return;
@@ -9673,13 +9683,7 @@ index 1cd8b75..87493f0 100644
 -            if (batch && a.batch < 2) {
 -                say("ERR " + cmd + ": sfnx runs without --batch");
 -                continue;
-+            } else {
-+                if (pending->batch) admit(*pending);
-+                else solo(*pending);
-+                // FNX_ADMIT_INTERLEAVE runs one decode window between consecutive batch admissions.
-+                if (pending->batch && interleave_ && any_decoding()) decode_step();
-+                pending.reset();
-             }
+-            }
 -            if (images && !a.vision) {
 -                say("ERR this engine was started without --vision");
 -                continue;
@@ -9704,7 +9708,7 @@ index 1cd8b75..87493f0 100644
      }
      const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 0) != 0;   // off: measured no gain on 4 x R9700 (RESULTS-HIP.md section 8)
  };
-@@ -1103,19 +1131,19 @@ void check_route_env() {
+@@ -1103,19 +1135,19 @@ void check_route_env() {
  
  // SFNX_TEST_PROMPT replaces every text request's tokens: it starts only beside SFNX_TEST_PROMPT_CONFIRM=1, so the one
  // variable leaking into a service's environment cannot turn every answer into the test prompt's
@@ -9728,7 +9732,7 @@ index 1cd8b75..87493f0 100644
  [[noreturn]] void fail(const std::exception& ex) {
      say(std::string("ERR ") + ex.what());
      std::fprintf(stderr, "sfnx: failed: %s\n", ex.what());
-@@ -1124,84 +1152,117 @@ void check_test_prompt() {
+@@ -1124,84 +1156,117 @@ void check_test_prompt() {
      std::_Exit(1);
  }
  
