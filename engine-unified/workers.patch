@@ -3400,10 +3400,10 @@ index a569720..1a3c581 100644
      }
      return 0;
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 33dc092..994f6f0 100644
+index 0c8a681..8250f7a 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
-@@ -89,6 +89,7 @@ else()
+@@ -91,6 +91,7 @@ else()
  endif()
  set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/elastic.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
                              ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
@@ -3411,7 +3411,7 @@ index 33dc092..994f6f0 100644
  if(_fnx_hip)
    set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
  endif()
-@@ -108,7 +109,12 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+@@ -110,7 +111,12 @@ foreach(_n ${STRATA_SPLIT_CARDS})
      message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
    endif()
    set(_t strata-split-${_n})
@@ -4841,7 +4841,7 @@ index 3fa14b8..521a45f 100644
      bool batched_draft_ = false;
  };
 diff --git a/engine/src/engine.cu b/engine/src/engine.cu
-index b816dbd..a8dd212 100644
+index cffba8c..1f8772b 100644
 --- a/engine/src/engine.cu
 +++ b/engine/src/engine.cu
 @@ -6,6 +6,9 @@
@@ -5360,7 +5360,7 @@ index b816dbd..a8dd212 100644
      }
  }
  
-@@ -1868,12 +1835,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1871,12 +1838,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          const bool split2 = dma && noc_mode().split == 2;   // perexp_patch.py: phase 2's blocks wait for their own expert's part
          const bool pf_wait = prefetch_ && dma && T >= prefetch_min_t_;   // FNX_PREFETCH: this layer's guessed experts, copied since the layer before
          if (pf_wait) (split ? p100_dma_wait2_gu : p100_dma_wait2)(b.dma, b.st);
@@ -5375,7 +5375,7 @@ index b816dbd..a8dd212 100644
          prof_mark(b, PK_CACHE);
          if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
              ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
-@@ -1884,9 +1851,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1887,9 +1854,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          else ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
          prof_mark(b, PK_GU);
          if (split2)
@@ -5387,7 +5387,7 @@ index b816dbd..a8dd212 100644
          prof_mark(b, PK_DOWN);
          if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, b.cache_list, b.st);
          else p100_swiglu_after(b.gu, ffs, P, b.h16, b.cache_list, b.st);
-@@ -1896,9 +1863,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1899,9 +1866,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
              prof_mark(b, PK_DOWN);
          }
          if (split2)
@@ -5399,10 +5399,10 @@ index b816dbd..a8dd212 100644
          if (cpu_sp) {   // FNX_CPU_SHARE: the copied experts are done; now the CPU's rows
              prof_mark(b, PK_CACHE);
              ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
-@@ -1912,14 +1879,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -1915,14 +1882,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
      else if (b.xh16) {
          if (lat) lat_in();
-         else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
+         else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
 -        p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
 +        p100_moe_rows(b.p100_tables, L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
      } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
@@ -5416,7 +5416,7 @@ index b816dbd..a8dd212 100644
      } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
      if (lat) {   // edge0_patch.py: the routed rows by group into z, then U (this card's ff part: the ring sums the cards)
          lat_z(b.part, b.topi, b.topw, L.lat_lab, L.lat_esc, T, b.lz, b.st);
-@@ -2135,8 +2102,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
+@@ -2147,8 +2114,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
  // each lane's own work over its rows as a window of its own does it (the rows chained through its recurrent state, the
  // state and histories after each row kept for commit_rows), and every row's selection and attention partials at once,
  // each at its own position (row_pos) on its lane's pages
@@ -5426,7 +5426,7 @@ index b816dbd..a8dd212 100644
      const int T = sg.T, nl = (int) lanes.size();
      const float eps = m_.eps;
      int call = 0;
-@@ -2233,61 +2199,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
+@@ -2245,61 +2211,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
          const CardW& w = m_.cards[c];
          const MtpCard& mc = mtp.cards[c];
          ck(cudaSetDevice(b.dev), "set");
@@ -5532,7 +5532,7 @@ index b816dbd..a8dd212 100644
  }
  
 diff --git a/engine/src/engine.hpp b/engine/src/engine.hpp
-index fad0e95..0858222 100644
+index 1c7930b..95e9c04 100644
 --- a/engine/src/engine.hpp
 +++ b/engine/src/engine.hpp
 @@ -11,12 +11,15 @@
@@ -5551,7 +5551,15 @@ index fad0e95..0858222 100644
  // the engine has no room for what a call asks (K/V pool pages, the context): thrown before the call changes anything,
  // so the engine holds what it held before it (in a prompt read, the rows read so far) and can go on with other work.
  // Every other exception from the engine leaves its state unknown
-@@ -129,7 +132,7 @@ public:
+@@ -125,6 +128,7 @@ public:
+     // the DFlash 2 drafter (dflash2.hpp) beside the draft layer: make the Dflash2 before this Engine (as the Mtp: the arena is sized
+     // from the VRAM left), attach it after mtp_attach and before any window. Every single-lane window's rows then go into its context
+     void d2_attach(Dflash2& d2);
++    bool d2_attached() const { return d2_ != nullptr; }
+     bool d2_ready() const;   // its context reaches the current lane's next position: d2_block() can run
+     // the block for `anchor`, the token the next window starts with (false: nothing ran); then draft e's candidates (e = 0 .. 6) given
+     // the token before it, as (score, token), the best first: their softmax is the drafter's distribution over them. A draft is
+@@ -142,7 +146,7 @@ public:
      // every window graph captured now (windows of 1..MAXT rows, the draft layer's, batched windows over 1..lanes()),
      // the prompt path's buffers and every lane's rotary table:
      // their memory taken at start, not when a request first needs one. Every lane is left empty
@@ -5560,7 +5568,7 @@ index fad0e95..0858222 100644
      bool precap() const;   // FNX_PRECAP=1: layouts kept (see batch_graph_ready); warm_graphs() captures the uniform ones at the start
      double warm_capture_ms = 0.0;   // warm_graphs()'s mean capture of a batched window (host ms), 0 before it ran
      std::vector<long> free_vram_mib() const;   // per card
-@@ -238,6 +241,8 @@ public:
+@@ -251,6 +255,8 @@ public:
      WinStat win_stat_t[3][MAXT + 1];   // and by the window's row count
  
  private:
@@ -5569,7 +5577,7 @@ index fad0e95..0858222 100644
      Model& m_;
      // FNX_CVEC (load_cvec): a control vector after the FFN writes of layers first..last. dir NL x N (project: the unit v_l,
      // add: d_l; zero rows elsewhere), s NL (project: |d_l|, add: 1; 0: the layer has no direction); every card has dir in
-@@ -375,7 +380,7 @@ private:
+@@ -388,7 +394,7 @@ private:
      int last_kind_ = 0;
      void enqueue(int T, bool dumps);
      void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
@@ -5579,7 +5587,7 @@ index fad0e95..0858222 100644
          std::vector<int> lanes, counts, tokens;
      } rows_pending_;
 diff --git a/engine/src/engine_common.cu b/engine/src/engine_common.cu
-index 42d5b61..88ea0ff 100644
+index aea7b7a..c789332 100644
 --- a/engine/src/engine_common.cu
 +++ b/engine/src/engine_common.cu
 @@ -2,6 +2,8 @@
@@ -5738,7 +5746,7 @@ index 42d5b61..88ea0ff 100644
      });
      return s;
  }
-@@ -677,7 +660,7 @@ void Engine::load_state(const SeqState& s) {
+@@ -681,7 +664,7 @@ void Engine::load_state(const SeqState& s) {
      }
      each_card_thread(NCARD, [&](int c) {
          ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -5747,7 +5755,7 @@ index 42d5b61..88ea0ff 100644
      });
      history_ = s.tokens;
      pos_ = pos;
-@@ -722,13 +705,13 @@ void Engine::commit(int n) {
+@@ -732,13 +715,13 @@ void Engine::commit(int n) {
          // ~0.5 ms of host time a commit)
          const unsigned wrote = (tag_ & 1u) ^ 1u;
          constexpr int CJ = 2 * NL + HIST_JOBS;
@@ -5764,7 +5772,7 @@ index 42d5b61..88ea0ff 100644
              }
          on_cards([&](int c) {
              CardBuf& b = *cb_[c];
-@@ -776,28 +759,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
+@@ -786,28 +769,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
      if (T < 1 || T > MAXT) throw std::runtime_error("top_tokens: 1..MAXT rows");
      if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_tokens: one penalty list per row");
      if (!tk_.pen_tok) {
@@ -5811,7 +5819,7 @@ index 42d5b61..88ea0ff 100644
          }
      }
      // the rows' penalty lists at the stride of the longest (the copies carry only what is used)
-@@ -835,12 +818,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
+@@ -845,12 +828,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
      }
      if (!lists.empty() && !tk_.bias_tok) {
          for (const CardW& w : m_.cards) tk_.bias_cap = std::max(tk_.bias_cap, (int) (w.v1 - w.v0));
@@ -5828,8 +5836,8 @@ index 42d5b61..88ea0ff 100644
          }
      }
      on_cards([&](int c) {
-@@ -949,13 +932,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
-     ensure_pages(pos_ + T);
+@@ -962,13 +945,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
+ #endif
      const auto t0 = std::chrono::steady_clock::now();
      if (!h_.R0) {
 -        h_.R0 = halloc<float>((size_t) MAXT * ROW_W);
@@ -5847,7 +5855,7 @@ index 42d5b61..88ea0ff 100644
      }
      const int h0 = (int) history_.size();
      embed_into(0, T, pos_, [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; }, nullptr);
-@@ -1079,13 +1062,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1092,13 +1075,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
      cur.tag = tag_;
      cur.history = std::move(history_);
      if (!h_.R0) {
@@ -5866,7 +5874,7 @@ index 42d5b61..88ea0ff 100644
      }
      std::vector<int> lane_ctl((size_t) 2 * T);
      try {
-@@ -1126,7 +1109,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1139,7 +1122,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
          batch_graph_stash(T);
          const auto tc = std::chrono::steady_clock::now();
          each([&](int, CardBuf& b, const CardW&) {
@@ -5875,7 +5883,7 @@ index 42d5b61..88ea0ff 100644
              std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
              for (int r = 0; r < T; ++r) {
                  const LaneDev& LD = b.lanes[(size_t) lanes[r]];
-@@ -1135,7 +1118,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1148,7 +1131,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                  lane_row_extra(rows.data(), r, LD);
              }
              ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
@@ -5884,7 +5892,7 @@ index 42d5b61..88ea0ff 100644
              std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
              for (int l = 0; l < NL; ++l)
                  for (int r = 0; r < T; ++r) {
-@@ -1223,11 +1206,11 @@ BatchDrafts batch_drafts() {
+@@ -1236,11 +1219,11 @@ BatchDrafts batch_drafts() {
  RowSegs row_segs(const std::vector<int>& counts) {
      RowSegs sg;
      const int nl = (int) counts.size();
@@ -5901,7 +5909,7 @@ index 42d5b61..88ea0ff 100644
      }
      std::stable_sort(sg.order.begin(), sg.order.end(), [&](int a, int b) { return counts[(size_t) a] < counts[(size_t) b]; });
      for (int s = 0; s < nl; ++s) {
-@@ -1249,9 +1232,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1262,9 +1245,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
      int T = 0;
      for (int k : counts) {
          if (k < 1) throw std::runtime_error("verify_rows: a lane with no rows");
@@ -5913,7 +5921,7 @@ index 42d5b61..88ea0ff 100644
      if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify_rows: the last window is not committed");
      for (int i = 0; i < nl; ++i) {
          if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("verify_rows: no lane " + std::to_string(lanes[i]));
-@@ -1267,18 +1251,18 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1280,18 +1264,18 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
      cur.tag = tag_;
      cur.history = std::move(history_);
      if (!h_.R0) {
@@ -5938,7 +5946,7 @@ index 42d5b61..88ea0ff 100644
          }
      const RowSegs sg = row_segs(counts);
      std::vector<int> lane_ctl((size_t) 2 * nl), row_pos((size_t) T);
-@@ -1350,7 +1334,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1363,7 +1347,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
          };
          if (eager) swap_eager();
          each([&](int, CardBuf& b, const CardW&) {
@@ -5947,7 +5955,7 @@ index 42d5b61..88ea0ff 100644
              std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
              for (int r = 0; r < T; ++r) {
                  const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
-@@ -1359,9 +1343,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1372,9 +1356,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                  lane_row_extra(rows.data(), r, LD);
              }
              ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
@@ -5960,7 +5968,7 @@ index 42d5b61..88ea0ff 100644
              std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
              std::vector<const int*> sctl((size_t) MAXT, nullptr);
              std::vector<int> srow0((size_t) MAXT, 0);
-@@ -1380,7 +1364,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1393,7 +1377,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
              ck(cudaMemcpy(b.seg_row0[(size_t) T], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
              if (!eager) ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
          });
@@ -5969,7 +5977,7 @@ index 42d5b61..88ea0ff 100644
          if (eager) {
              swap_eager();
              last_capture_ms = 0.0;
-@@ -1518,22 +1502,24 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1531,22 +1515,24 @@ void Engine::commit_rows(const std::vector<int>& keep) {
      const int nl = (int) w.lanes.size();
      if (nl == 0) throw std::runtime_error("commit_rows: no window to commit");
      if ((int) keep.size() != nl) throw std::runtime_error("commit_rows: a kept count per lane");
@@ -6001,7 +6009,7 @@ index 42d5b61..88ea0ff 100644
              }
          on_cards([&](int c) {
              CardBuf& b = *cb_[c];
-@@ -1543,12 +1529,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1556,12 +1542,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
              ck(cudaEventSynchronize(b.rows_commit_ev), "commit_rows table");
              CopyJob* jobs = static_cast<CopyJob*>(h_.rows_commit_jobs) + (size_t) c * MAXT * CJ;
              int k = 0;
@@ -6019,7 +6027,7 @@ index 42d5b61..88ea0ff 100644
                  for (int l = 0; l < NL; ++l) {
                      if (is_attn(l)) continue;
                      jobs[k++] = {LD.S[(size_t) l], b.snap[l] + at * sfloats, sfloats * 4};
-@@ -1564,12 +1551,12 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1577,12 +1564,12 @@ void Engine::commit_rows(const std::vector<int>& keep) {
              copy_many(b.rows_commit_jobs, k, b.st);
          });
      }
@@ -6767,7 +6775,7 @@ index 2978900..5016b9d 100644
  void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
  // the weighted sum of the expert rows, read by the ring in place of x when part is not null
 diff --git a/engine/src/model.cpp b/engine/src/model.cpp
-index 298c890..571b23d 100644
+index 298c890..3f5170c 100644
 --- a/engine/src/model.cpp
 +++ b/engine/src/model.cpp
 @@ -1,4 +1,5 @@
@@ -7192,6 +7200,66 @@ index 298c890..571b23d 100644
      for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
          if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
  }
+@@ -1361,7 +1374,7 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+     CardW sink;   // Up counts bytes into a CardW
+     sink.dev = c.dev;
+     mc.dev = c.dev;
+-    Up up{sink, nullptr, &mc.allocs};
++    Up up{sink, nullptr, nullptr, &mc.allocs};
+     const std::string b = "blk." + std::to_string(NL) + ".";
+     auto T = [&](const std::string& n) -> const Tensor& { return m.g.t(b + n); };
+     std::vector<int> qrows_all, kvrows_all, woblocks;
+@@ -1384,10 +1397,10 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+             throw std::runtime_error("mtp: " + gi.name + " / " + gs.name + " are not the " + std::to_string(NEXP) + " + 1 router rows of " + std::to_string(N));
+         w.router = up.bf16_cat(gi, gs, N);
+     }
+-    w.wq = up.dense(up.rows(T("attn_q.weight"), qrows_all));
+-    w.wk = up.dense(up.rows(T("attn_k.weight"), kvrows_all));
+-    w.wv = up.dense(up.rows(T("attn_v.weight"), kvrows_all));
+-    w.wo = up.dense(up.cols(T("attn_output.weight"), woblocks));
++    w.wq = up.rows(T("attn_q.weight"), qrows_all, Q8Layout::split);
++    w.wk = up.rows(T("attn_k.weight"), kvrows_all, Q8Layout::split);
++    w.wv = up.rows(T("attn_v.weight"), kvrows_all, Q8Layout::split);
++    w.wo = up.cols(T("attn_output.weight"), woblocks, Q8Layout::split);
+     w.q_norm = up.f32(T("attn_q_norm.weight"), HD);
+     w.k_norm = up.f32(T("attn_k_norm.weight"), HD);
+     {   // the indexer's queries then its key, one projection (the files' index_qk_proj)
+@@ -1396,21 +1409,21 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+         if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
+             throw std::runtime_error("mtp: " + iq.name + " / " + ik.name + " are not the indexer's " + std::to_string(QSA_HEADS * QSA_KEY) +
+                                      " and " + std::to_string(QSA_KEY) + " rows of " + std::to_string(N));
+-        w.idx_qk = up.dense(up.rows2(iq, range(0, QSA_HEADS * QSA_KEY), ik, range(0, QSA_KEY)));
++        w.idx_qk = up.rows2(iq, range(0, QSA_HEADS * QSA_KEY), ik, range(0, QSA_KEY), Q8Layout::split);
+     }
+     w.idx_qn = up.f32(T("indexer.q_norm.weight"), QSA_KEY);
+     w.idx_kn = up.f32(T("indexer.k_norm.weight"), QSA_KEY);
+     w.gu_e = up.expert_rows2(T("ffn_gate_exps.weight"), T("ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride);
+     w.down_e = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+-    w.sh_gu = up.dense(up.rows2(T("ffn_gate_shexp.weight"), range(c.ff0, c.ff1), T("ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
+-    w.sh_down = up.dense(up.cols(T("ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
++    w.sh_gu = up.rows2(T("ffn_gate_shexp.weight"), range(c.ff0, c.ff1), T("ffn_up_shexp.weight"), range(c.ff0, c.ff1), Q8Layout::split);
++    w.sh_down = up.cols(T("ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32), Q8Layout::split);
+     {
+         const Tensor& eh = T("nextn.eh_proj.weight");
+         if (eh.ne[0] != 2 * N || eh.ne[1] != N)
+             throw std::runtime_error("mtp: " + eh.name + " is " + std::to_string(eh.ne[0]) + " by " + std::to_string(eh.ne[1]) +
+                                      ", not [enorm(e) ; hnorm(h)] (" + std::to_string(2 * N) + ") to " + std::to_string(N));
+-        mc.fc_emb = up.dense(up.cols(eh, range(0, N / 32)));
+-        mc.fc_hid = up.dense(up.cols(eh, range(N / 32, 2 * N / 32)));
++        mc.fc_emb = up.cols(eh, range(0, N / 32), Q8Layout::split);
++        mc.fc_hid = up.cols(eh, range(N / 32, 2 * N / 32), Q8Layout::split);
+     }
+     mc.norm_emb = up.f32(T("nextn.enorm.weight"), N);
+     mc.norm_hid = up.f32(T("nextn.hnorm.weight"), D);
+@@ -1418,7 +1431,7 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+     mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
+     mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
+     std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
+-    mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
++    mc.head = up.rows(*m.g.find("output.weight"), rows, Q8Layout::split);
+     for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
+         if (!d->s.q) throw std::runtime_error("mtp: a projection of blk." + std::to_string(NL) + " is not Q8_0");
+ }
 @@ -1464,8 +1477,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
                  ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
                  CardW sink;   // Up counts bytes into a CardW
@@ -7576,7 +7644,7 @@ index eb08c26..f2aeac9 100644
      a.X = (const uint4*) X;
      a.Y = Y;
 diff --git a/engine/src/p100_moe.cu b/engine/src/p100_moe.cu
-index 1b2c027..309b4e7 100644
+index d945878..3a77c99 100644
 --- a/engine/src/p100_moe.cu
 +++ b/engine/src/p100_moe.cu
 @@ -2,6 +2,7 @@
@@ -7587,7 +7655,7 @@ index 1b2c027..309b4e7 100644
  
  #include <cuda_fp16.h>
  #include <cuda_runtime.h>
-@@ -575,12 +576,26 @@ void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
+@@ -596,12 +597,26 @@ int q5k_v64_mode() {
  
  }  // namespace
  
@@ -7616,7 +7684,7 @@ index 1b2c027..309b4e7 100644
      a.wa = (const char*) A.p;
      a.sa = sa;
      a.row_bytes = A.row_bytes;
-@@ -618,7 +633,8 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
+@@ -646,7 +661,8 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
      if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe: ") + cudaGetErrorString(e));
  }
  
@@ -7626,7 +7694,7 @@ index 1b2c027..309b4e7 100644
      static const int mode = [] {
          const char* e = std::getenv("FNX_PF_JOBV");
          const int m = e ? std::atoi(e) : 0;
-@@ -626,7 +642,7 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int
+@@ -654,7 +670,7 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int
          if (m) std::fprintf(stderr, "fnx: FNX_PF_JOBV %d: the prompt path's expert kernel with fitted lanes\n", m);
          return m;
      }();
@@ -7636,10 +7704,10 @@ index 1b2c027..309b4e7 100644
  
  }  // namespace fnx
 diff --git a/engine/src/p100_moe_rows.cuh b/engine/src/p100_moe_rows.cuh
-index f0d3bbd..ec2d217 100644
+index 284edce..87240fd 100644
 --- a/engine/src/p100_moe_rows.cuh
 +++ b/engine/src/p100_moe_rows.cuh
-@@ -442,15 +442,17 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
+@@ -866,15 +866,17 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
  }
  
  // Y[job.out[k] * n_out + row] = sum over the row of W[job.w][row][c] * x[job.y[k] * n_in + c]; x: FP16 rows, Y: floats
@@ -7661,7 +7729,7 @@ index f0d3bbd..ec2d217 100644
      a.wa = (const char*) A.p;
      a.sa = sa;
      a.row_bytes = A.row_bytes;
-@@ -485,8 +487,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
+@@ -909,8 +911,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
      const cudaError_t e = cudaGetLastError();
      if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe rows: ") + cudaGetErrorString(e));
  }
@@ -7741,18 +7809,18 @@ index 74c8897..dd79afb 100644
  }
  
 diff --git a/engine/src/prefill.cu b/engine/src/prefill.cu
-index 87b1042..b15cb0b 100644
+index 9cf093c..fae4738 100644
 --- a/engine/src/prefill.cu
 +++ b/engine/src/prefill.cu
-@@ -13,6 +13,7 @@
- #include "engine_impl.hpp"
+@@ -14,6 +14,7 @@
  #include "env.hpp"
  #include "pf_ring_plan.hpp"
+ #include "dflash2.hpp"
 +#include "../core/prefill.hpp"
  #if FNX_HIP
  #include "hip/rccl.h"
  #endif
-@@ -982,10 +983,10 @@ void Engine::prefill_alloc() {
+@@ -983,10 +984,10 @@ void Engine::prefill_alloc() {
          Pf* p = new Pf;
          ckb(cublasCreate(&p->blas), "create");
          {
@@ -7766,7 +7834,7 @@ index 87b1042..b15cb0b 100644
          }
          ckb(cublasSetStream(p->blas, b.st), "stream");
          ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
-@@ -1048,7 +1049,7 @@ void Engine::prefill_alloc() {
+@@ -1049,7 +1050,7 @@ void Engine::prefill_alloc() {
              rec_set(dry), phase = std::max(phase, dry.off), dry.off = 0;
              ple_set(dry), phase = std::max(phase, dry.off);
          }
@@ -7775,7 +7843,7 @@ index 87b1042..b15cb0b 100644
          for (auto set : {0, 1, 2, 3}) {
              Arena a{region, phase};
              if (set == 0) ffn_set(a);
-@@ -1056,59 +1057,59 @@ void Engine::prefill_alloc() {
+@@ -1057,59 +1058,59 @@ void Engine::prefill_alloc() {
              else if (set == 2) rec_set(a);
              else ple_set(a);
          }
@@ -7869,7 +7937,7 @@ index 87b1042..b15cb0b 100644
          }
          p->dev = b.dev;
  #if FNX_HIP
-@@ -1120,10 +1121,10 @@ void Engine::prefill_alloc() {
+@@ -1121,10 +1122,10 @@ void Engine::prefill_alloc() {
          }
  #endif
          p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
@@ -7883,7 +7951,7 @@ index 87b1042..b15cb0b 100644
          }
          if (const char* ap = std::getenv("FNX_PF_ATT_PIECES")) {
              char* end = nullptr;
-@@ -1134,11 +1135,11 @@ void Engine::prefill_alloc() {
+@@ -1135,11 +1136,11 @@ void Engine::prefill_alloc() {
          }
          for (cudaEvent_t& e : p->ev_piece) {
              ckc(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
@@ -7897,7 +7965,7 @@ index 87b1042..b15cb0b 100644
          }
  #if FNX_HIP
          // HIP: the copy-engine receive is opt-in (FNX_PF_DMA=1, see r.dma above: a DMA read of a peer's host stores was not always complete on gfx1201), so the attention
-@@ -1149,14 +1150,14 @@ void Engine::prefill_alloc() {
+@@ -1150,14 +1151,14 @@ void Engine::prefill_alloc() {
  #endif
          if (p->attn_dma) {
              for (int s2 = 0; s2 < 2; ++s2) {
@@ -7916,7 +7984,7 @@ index 87b1042..b15cb0b 100644
          }
          p->Rk[0] = p->R, p->bofk[0] = p->bo_f, p->injfk[0] = p->inj_f, p->ctlk[0] = p->ctl, p->boak[0] = p->bo_a,
          p->injak[0] = p->inj_a;
-@@ -1165,41 +1166,41 @@ void Engine::prefill_alloc() {
+@@ -1166,41 +1167,41 @@ void Engine::prefill_alloc() {
              if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
              p->pass = (int) pass;
              for (int k = 1; k < p->pass; ++k) {
@@ -7973,7 +8041,7 @@ index 87b1042..b15cb0b 100644
                  }
              std::fprintf(stderr, "fnx: FNX_PF_SP: card %d reads hc on its ring part of a chunk's rows (passes of 2 chunks and more)\n", c);
          }
-@@ -1217,24 +1218,24 @@ void Engine::prefill_alloc() {
+@@ -1218,24 +1219,24 @@ void Engine::prefill_alloc() {
              if (used_rows && !p->used_rows && c == 0) std::fprintf(stderr, "fnx: FNX_PF_STAGE_USED: off, not with the latent experts\n");
              if (p->used_rows) {
                  ckc(cudaMallocHost(&p->cnt_h, NEXP * sizeof(int)), "pinned picks");
@@ -8006,7 +8074,7 @@ index 87b1042..b15cb0b 100644
                  }
          }
          p->alloc_bytes = pf_card_bytes;
-@@ -1305,7 +1306,7 @@ void Engine::prefill_alloc() {
+@@ -1306,7 +1307,7 @@ void Engine::prefill_alloc() {
          if (env_int("FNX_PF_DMA_BARRIER", 0) != 0) {
              ckc(cudaSetDevice(p.dev), "set");
              ckc(cudaEventCreateWithFlags(&r.fence_ev, cudaEventDisableTiming), "event");
@@ -8015,7 +8083,7 @@ index 87b1042..b15cb0b 100644
          }
          { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
          r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
-@@ -1344,7 +1345,7 @@ void Engine::prefill_stages() {
+@@ -1345,7 +1346,7 @@ void Engine::prefill_stages() {
          ckc(cudaSetDevice(p.dev), "set");
          pf_card_bytes = p.alloc_bytes;   // palloc's out-of-memory message says what this card's prompt path holds
          pf_carve = pf_lend_ ? &pf_stage_ranges_[(size_t) c] : nullptr;
@@ -8024,7 +8092,7 @@ index 87b1042..b15cb0b 100644
          pf_carve = nullptr;
          p.alloc_bytes = pf_card_bytes;
          if (env_flag("FNX_PF_TIMING"))
-@@ -1426,33 +1427,41 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
+@@ -1430,33 +1431,41 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
      for (int k = 0; k < 2 * K; ++k)
          if (!pf_emb_[k]) {
              ckc(cudaMallocHost(&pf_emb_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned emb");
@@ -8081,7 +8149,7 @@ index 87b1042..b15cb0b 100644
              // rows side by side on both CPUs (FNX_PF_EMBED_THREADS): a row touches only its own part of the buffers
              static const int threads = (int) env_int("FNX_PF_EMBED_THREADS", 12);
              const int n = (int) c.tokens.size(), p0 = h0 + (int) i, nth = n >= 256 ? std::max(1, threads) : 1;
-@@ -1475,17 +1484,17 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
+@@ -1479,17 +1488,17 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
              i += c.tokens.size();
          }
      };
@@ -8105,9 +8173,9 @@ index 87b1042..b15cb0b 100644
 -        ch = std::move(next);
 +        pass = std::move(next);
      }
- }
- 
-@@ -1872,12 +1881,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+ #if FNX_Q35
+     if (d2_) d2_pf_finish();
+@@ -1967,12 +1976,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                          if (lph == lp1) {
                              if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 2, (int) l, C, s);
                              lat_bigrows(p.jobs_gu, p.njobs, pf_jobs_, L.lat_lab, s);
@@ -8122,7 +8190,7 @@ index 87b1042..b15cb0b 100644
                              if (lchk) lat_check(p.part, (size_t) P * LAT_ELL, false, 16, (int) l, C, s);
                              lat_z16(p.part, p.topi, p.topw, L.lat_lab, L.lat_esc, C, reinterpret_cast<uint16_t*>(p.lat16), s);
                              if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 32, (int) l, C, s);
-@@ -1895,10 +1904,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+@@ -1990,10 +1999,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                          moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                          moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                      } else {
@@ -8135,7 +8203,7 @@ index 87b1042..b15cb0b 100644
                      }
                      if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                          if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
-@@ -2091,12 +2100,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+@@ -2189,12 +2198,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                      if (lph == lp1) {
                          if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 2, (int) l, C, s);
                          lat_bigrows(p.jobs_gu, p.njobs, pf_jobs_, L.lat_lab, s);
@@ -8150,7 +8218,7 @@ index 87b1042..b15cb0b 100644
                          if (lchk) lat_check(p.part, (size_t) P * LAT_ELL, false, 16, (int) l, C, s);
                          lat_z16(p.part, p.topi, p.topw, L.lat_lab, L.lat_esc, C, reinterpret_cast<uint16_t*>(p.lat16), s);
                          if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 32, (int) l, C, s);
-@@ -2114,10 +2123,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+@@ -2212,10 +2221,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                      moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                      moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                  } else {
@@ -8192,7 +8260,7 @@ index 89adefb..607e9c8 100644
      int bad = 0;
      for (int t = 0; t < ntok; ++t)
 diff --git a/engine/src/session.cpp b/engine/src/session.cpp
-index d780fe8..3c70415 100644
+index f1cb315..34aa21d 100644
 --- a/engine/src/session.cpp
 +++ b/engine/src/session.cpp
 @@ -1,5 +1,10 @@
@@ -8419,7 +8487,7 @@ index d780fe8..3c70415 100644
  }
  
  Finish Session::generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
-@@ -453,20 +417,22 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -453,20 +417,26 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
      e_.use_lane(lane_);
      if (max_new < 1) throw std::runtime_error("session: max_new must be at least 1");
      const bool sample = s.temperature > 0.f;
@@ -8435,8 +8503,12 @@ index d780fe8..3c70415 100644
      // model's: the verify accepts a draft with min(1, p / q) and otherwise draws from max(0, p - q)
 -    const bool pen_drafts = penalize && env_int("FNX_DRAFT_PEN", 1) != 0;
 -    const bool samp_drafts = sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
-+    const bool pen_drafts = K_ > 0 && penalize && env_int("FNX_DRAFT_PEN", 1) != 0;
-+    const bool samp_drafts = K_ > 0 && sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
++    bool has_draft_layer = K_ > 0;
++#if FNX_Q35
++    has_draft_layer = has_draft_layer || e_.d2_attached();
++#endif
++    const bool pen_drafts = has_draft_layer && penalize && env_int("FNX_DRAFT_PEN", 1) != 0;
++    const bool samp_drafts = has_draft_layer && sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
      // The MTP chain's length follows acceptance: per chain position, how often a draft that got there stood (decayed,
      // so it follows the text), and each round the length 1..K with the most tokens expected per ms. A round costs about
      // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
@@ -8446,7 +8518,7 @@ index d780fe8..3c70415 100644
      const auto cost_env = [](const char* name, double dflt) {
          const char* v = std::getenv(name);
          return v ? std::atof(v) : dflt;
-@@ -476,7 +442,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -476,7 +446,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
      std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
      // a round's measured cost by its drafts, decayed as the acceptance is: a window's time follows the expert misses and the context, the constants only start it
      // (FNX_DRAFT_COST_LIVE=0: the constants alone)
@@ -8455,10 +8527,10 @@ index d780fe8..3c70415 100644
      std::vector<double> cost_sum((size_t) MAXT + 1, 0.0), cost_n((size_t) MAXT + 1, 0.0);
      double chain_draft_ms = 0.0;
      const auto round_cost = [&](int k) {
-@@ -573,22 +539,18 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
-         }
-         return d;
-     };
+@@ -634,22 +604,18 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+     double keep_ema = 0.0;           // the drafts the request's recent blocks kept (decayed)
+     long keep_n = 0, sure_n = 0;     // its blocks so far; its rounds that could have had one
+     double lk_tok = 0.0, all_tok = 0.0;   // the request's recent tokens from lookup runs, and all of them (decayed)
 -    Finish fin = Finish::length;
 -    for (;;) {
 -        if (stop && stop->load()) {
@@ -8482,7 +8554,7 @@ index d780fe8..3c70415 100644
              static const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
              static int dump_n = 0;
              if (dump) {
-@@ -610,7 +572,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -671,7 +637,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
          st.verify_gpu_ms += e_.last_gpu_ms;
          st.launch_ms += e_.last_launch_ms;
          st.embed_ms += e_.last_embed_ms;
@@ -8491,7 +8563,7 @@ index d780fe8..3c70415 100644
          std::vector<double> tr_a;
          if (!sample) {
              if (biased) {   // the greedy pick after the list: each row's best biased logit (verify()'s argmax is without it)
-@@ -619,7 +581,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -680,7 +646,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                  const auto cand = e_.top_tokens((int) rows.size(), pen);
                  for (size_t j = 0; j < rows.size(); ++j) o[j] = cand[j][0].second;
              }
@@ -8500,7 +8572,7 @@ index d780fe8..3c70415 100644
              if (tr_file)
                  for (size_t j = 0; j + 1 < rows.size(); ++j) tr_a.push_back(rows[j + 1] == o[j] ? 1.0 : 0.0);
          } else {
-@@ -644,31 +606,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -705,31 +671,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                      const double pd = pj.prob(dr), qd = qj.ids.empty() ? 1.0 : qj.prob(dr);
                      tr_a.push_back(qd > 0.0 ? std::min(1.0, pd / qd) : 0.0);
                  }
@@ -8534,7 +8606,7 @@ index d780fe8..3c70415 100644
          }
          if (mtp_round) {   // chain position j was reached if every draft before it stood
              const int acc = n - 1;
-@@ -698,21 +637,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -759,21 +702,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
              std::fprintf(tr_file, "#L\t%ld\t%g\t1\t0\t%.3f\t%.3f\n", tr_req, (double) s.temperature, tr_vms, tr_dms);
          }
          // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted
@@ -8557,10 +8629,10 @@ index d780fe8..3c70415 100644
 -        }
 +        }, [&](int, int token) { return is_eos(token) ? Finish::stop : Finish::running; });
 +        const int used = emitted.rows;
-         const auto tc = std::chrono::steady_clock::now();
-         e_.commit(used);
-         st.commit_ms += ms_since(tc);
-@@ -721,29 +650,32 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         lk_tok = lk_tok * 0.9 + (round_arm == 2 ? used : 0), all_tok = all_tok * 0.9 + used;
+         if (round_arm >= 0) {   // FNX_DFLASH2_STATS: the round's tokens and time by its drafts' source
+             ++tot_n[round_arm], tot_tok[round_arm] += used, tot_off[round_arm] += (long) drafts.size(), tot_ms[round_arm] += tr_vms + tr_dms;
+@@ -795,13 +728,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
          st.drafts_accepted += used - 1;
          ctx.insert(ctx.end(), o.begin(), o.begin() + used);
          x = o[used - 1];
@@ -8574,10 +8646,25 @@ index d780fe8..3c70415 100644
          Dist q1;
 +        if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
          tr_q.clear(), tr_p1.clear(), tr_raw.clear();
--        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
-+        if (K_ > 0)
-+            d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
-         const double d1_p1 = dp_p1, d1_q = dp_q;
+-        int d1 = -1;
+         bool d2_have = false;   // FNX_DFLASH2_MODE 3: this round's block ran instead of the draft layer's call, d1 is its first draft
+         std::vector<std::pair<float, int>> d2_c0;
+ #if FNX_Q35
+@@ -849,11 +782,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             std::fprintf(d2_log, "\n");
+             drafts.clear(), qs.clear();
+             mtp_round = false;
+-            continue;
++            return Finish::running;
+         }
+ #endif
+         mtp_d1 = -1, mtp_p1 = 0.0;
+-        if (!d2_have) {
++        if (!d2_have && has_draft_layer) {
+             d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+             mtp_d1 = d1;
+             if (!e_.last_draft_cands.empty()) {
+@@ -866,18 +799,18 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
          mtp_round = false;
          if (!speculate) {
              drafts.clear(), qs.clear();
@@ -8593,14 +8680,26 @@ index d780fe8..3c70415 100644
              // memo_patch.py: the window's row 0 is x = ctx.back(), the run's third token (position match + 2), its drafts the ones after
              if (match >= 0) e_.memo_src(match + LOOKUP_N - 1);
              qs[0] = std::move(q1);
+             round_arm = 2;
 -            continue;
 +            return Finish::running;
          }
+ #if FNX_Q35
+         if (d2_mode > 0 && (d2_have || e_.d2_ready())) {
+@@ -925,10 +858,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 if (drafts.empty() && mtp_d1 >= 0) drafts = {d1}, qs.assign(1, q1), d2_shares = {mtp_p1};   // not even one: the draft layer's (drawn from q1)
+                 round_arm = 1;
+                 if (tr_file) tr_q.clear(), tr_p1.clear(), tr_raw.clear();
+-                continue;
++                return Finish::running;
+             }
+         }
+ #endif
 +        if (K_ == 0) return Finish::running;
          // the MTP chain: each draft from the draft layer's own row for the one before
          // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
          // chain cost prose ~0.9 ms a round)
-@@ -753,7 +685,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -939,7 +873,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
              drafts.clear(), qs.clear();
              if (!chain.keep((float) d1_p1)) {   // not even d1: a window of the one row
                  if (tr_file) tr_q.clear(), tr_p1.clear(), tr_raw.clear();
@@ -8609,7 +8708,7 @@ index d780fe8..3c70415 100644
              }
              chain.drew((float) d1_q);
              drafts = {d1}, qs = {std::move(q1)};
-@@ -769,7 +701,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -955,7 +889,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                  drafts.push_back(d);
                  qs.push_back(std::move(q));
              }
@@ -8618,7 +8717,7 @@ index d780fe8..3c70415 100644
          }
          const int k = !adapt ? K_ : std::min(K_, chain_len() + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
          drafts = {d1}, qs = {std::move(q1)};
-@@ -780,13 +712,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+@@ -966,7 +900,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
              drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
              qs.push_back(std::move(q));
          }
@@ -8626,7 +8725,9 @@ index d780fe8..3c70415 100644
 +        return Finish::running;
 +    });
      if (tr_file) std::fflush(tr_file);
-     prompt_.clear();
+ #if FNX_Q35
+     if (d2_tr) std::fprintf(d2_tr, "#\n"), std::fflush(d2_tr);   // a request's end
+@@ -991,7 +926,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
      timing_ = nullptr;
      st.decode_ms = ms_since(t0);
      e_.noc_report();   // memo_patch.py
@@ -8973,7 +9074,7 @@ index 54af935..446a36d 100644
                          "%.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
                          nl, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0, full ? full_ms / full : 0.0,
 diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
-index 4b68621..35ed4a8 100644
+index 1cd8b75..87493f0 100644
 --- a/engine/tools/sfnx.cpp
 +++ b/engine/tools/sfnx.cpp
 @@ -1,8 +1,10 @@
@@ -8988,7 +9089,7 @@ index 4b68621..35ed4a8 100644
  //
  // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
  // <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified a window at a time),
-@@ -42,10 +44,18 @@
+@@ -42,11 +44,19 @@
  #include <thread>
  #include <vector>
  
@@ -9000,6 +9101,7 @@ index 4b68621..35ed4a8 100644
 +#include "image_embeddings.hpp"
 +#include "integer_list.hpp"
  #include "../src/batch.hpp"
+ #include "../src/dflash2.hpp"
  #include "../src/engine.hpp"
  #include "../src/env.hpp"
  #include "../src/session.hpp"
@@ -9007,7 +9109,7 @@ index 4b68621..35ed4a8 100644
  #include "sfnx_input.hpp"
  
  namespace fnx { void model_loaded(Model& m); void put_report(); void vram_step(const char* what); }   // model.cpp
-@@ -67,7 +77,9 @@ void say(const std::string& line) {
+@@ -68,7 +78,9 @@ void say(const std::string& line) {
  
  struct Args {
      std::string gguf, mtp_dir, draft_vocab;
@@ -9017,7 +9119,7 @@ index 4b68621..35ed4a8 100644
      long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
      bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
  };
-@@ -86,10 +98,28 @@ Args parse_args(int argc, char** argv) {
+@@ -87,10 +99,28 @@ Args parse_args(int argc, char** argv) {
          else if (k == "--mtp") a.mtp_dir = val();
          else if (k == "--draft-vocab") a.draft_vocab = val();
          else if (k == "--max-context") a.max_ctx = std::stoi(val());
@@ -9048,7 +9150,7 @@ index 4b68621..35ed4a8 100644
          else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
          else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
              const std::string s = val();
-@@ -112,7 +142,8 @@ Args parse_args(int argc, char** argv) {
+@@ -113,7 +143,8 @@ Args parse_args(int argc, char** argv) {
          else throw std::runtime_error("unknown argument " + k);
      }
      if (!serve) throw std::runtime_error("sfnx runs as --serve");
@@ -9058,7 +9160,7 @@ index 4b68621..35ed4a8 100644
      if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
      fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
      return a;
-@@ -122,6 +153,7 @@ Args parse_args(int argc, char** argv) {
+@@ -123,6 +154,7 @@ Args parse_args(int argc, char** argv) {
  // (sfnx-vision records) before the ids
  struct GenReq {
      long seq = 0;   // its number among the request lines (Input)
@@ -9066,7 +9168,7 @@ index 4b68621..35ed4a8 100644
      int slot = -1;
      int max_new = 0;
      fnx::Sampling s;
-@@ -153,54 +185,25 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+@@ -154,54 +186,25 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
  // order, each on its run of n image-pad tokens. Each picture's cells get ids of their own from its key (the server's
  // hash of the picture, else its rows') and grid, so the conversation cache matches a picture by what it is
  void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_t>& keys, int pad) {
@@ -9140,7 +9242,7 @@ index 4b68621..35ed4a8 100644
  }
  
  // a request line's fields, each parsed whole (the field named in the error): an int, a float, a 64-bit hex key
-@@ -260,23 +263,28 @@ std::shared_ptr<const fnx::Bias> parse_bias(const std::string& cmd, const std::s
+@@ -261,23 +264,28 @@ std::shared_ptr<const fnx::Bias> parse_bias(const std::string& cmd, const std::s
      return last;
  }
  
@@ -9182,7 +9284,7 @@ index 4b68621..35ed4a8 100644
              if (images && emb_path.empty()) {
                  emb_path = word;
                  continue;
-@@ -284,7 +292,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
+@@ -285,7 +293,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
              ids = word;
              break;
          }
@@ -9191,7 +9293,7 @@ index 4b68621..35ed4a8 100644
          if (k == "img_keys") {
              for (const std::string& h : split_commas(v)) img_keys.push_back(field_hex64(cmd, k, h));
              continue;
-@@ -323,23 +331,23 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
+@@ -324,23 +332,23 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
          }
          else throw std::runtime_error(cmd + ": unknown key " + k);
      }
@@ -9224,7 +9326,7 @@ index 4b68621..35ed4a8 100644
          std::FILE* f = std::fopen(tp, "rb");
          if (!f) throw std::runtime_error(std::string("SFNX_TEST_PROMPT: cannot open ") + tp);
          uint32_t nl = 0, nd = 0;
-@@ -383,9 +391,9 @@ std::vector<int> tail(const std::vector<int>& v, int n) {
+@@ -384,9 +392,9 @@ std::vector<int> tail(const std::vector<int>& v, int n) {
  struct Slot {
      int lane = -1;
      std::unique_ptr<fnx::Session> sess;
@@ -9236,7 +9338,7 @@ index 4b68621..35ed4a8 100644
      int rounds = 0;   // batched windows it was in (after its first token's)
      fnx::Sampling s;
      std::mt19937_64 rng;
-@@ -397,11 +405,10 @@ struct Slot {
+@@ -398,11 +406,10 @@ struct Slot {
      // a page): its request state stays, and so does its lane (never dealt to another slot meanwhile); it resumes from
      // `held` (its conversation, x not among it; kept here, not in the conversation cache, so nothing evicts it) once
      // there is room for it again
@@ -9249,7 +9351,7 @@ index 4b68621..35ed4a8 100644
  };
  
  constexpr int pages_for(int n_pos) { return n_pos / fnx::KVP_POS + 1; }
-@@ -439,7 +446,7 @@ struct Server {
+@@ -440,7 +447,7 @@ struct Server {
              int k = -1;
              for (int i = 0; i < (int) slots.size(); ++i) {
                  const Slot& s = slots[(size_t) i];
@@ -9258,7 +9360,7 @@ index 4b68621..35ed4a8 100644
                  if (k < 0 || s.used < slots[(size_t) k].used) k = i;
              }
              if (k < 0) return false;
-@@ -481,9 +488,13 @@ struct Server {
+@@ -482,9 +489,13 @@ struct Server {
          slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
          // every lane and every window graph now: what they take, taken before the first request
          for (int i = 1; i < a.batch; ++i) lane_for(i);
@@ -9275,7 +9377,7 @@ index 4b68621..35ed4a8 100644
      }
  
      // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
-@@ -499,7 +510,7 @@ struct Server {
+@@ -500,7 +511,7 @@ struct Server {
  
      bool any_decoding() const {
          for (const Slot& s : slots)
@@ -9284,7 +9386,7 @@ index 4b68621..35ed4a8 100644
          return false;
      }
  
-@@ -514,9 +525,8 @@ struct Server {
+@@ -515,9 +526,8 @@ struct Server {
          const auto t_p = std::chrono::steady_clock::now();
          sl.held = sl.sess->unload();
          e.use_lane(was);
@@ -9295,7 +9397,7 @@ index 4b68621..35ed4a8 100644
          std::fprintf(stderr, "sfnx: K/V pool full: slot %d paused, its %zu tokens held in host memory in %.0f ms (%d pages free)\n", k,
                       sl.held->tokens.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p).count(),
                       e.free_pages());
-@@ -529,13 +539,13 @@ struct Server {
+@@ -530,13 +540,13 @@ struct Server {
          for (;;) {
              int k = -1;
              for (int i = 0; i < (int) slots.size(); ++i)
@@ -9311,7 +9413,7 @@ index 4b68621..35ed4a8 100644
              const int need = pages_for((int) sl.held->tokens.size() + fnx::MAXT) + (others ? RESUME_ROOM * (others + 1) : 0) -
                               e.lane_pages(sl.lane);
              if (!make_room(need, k)) return;
-@@ -543,8 +553,7 @@ struct Server {
+@@ -544,8 +554,7 @@ struct Server {
              const auto t_r = std::chrono::steady_clock::now();
              sl.sess->reload(*sl.held);
              e.use_lane(was);
@@ -9321,7 +9423,7 @@ index 4b68621..35ed4a8 100644
              const size_t n = sl.held->tokens.size();
              sl.held.reset();
              std::fprintf(stderr, "sfnx: slot %d resumed: its %zu tokens reloaded in %.0f ms\n", k, n,
-@@ -596,16 +605,16 @@ struct Server {
+@@ -597,16 +606,16 @@ struct Server {
          Slot& sl = slots[(size_t) i];
          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
          char buf[128];
@@ -9342,7 +9444,7 @@ index 4b68621..35ed4a8 100644
                       dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
          save_routes();
      }
-@@ -613,15 +622,14 @@ struct Server {
+@@ -614,15 +623,14 @@ struct Server {
      // one window for every decoding slot: a row each
      void decode_step() {
          for (int i = 0; i < (int) slots.size(); ++i)
@@ -9360,7 +9462,7 @@ index 4b68621..35ed4a8 100644
              if (slot_stopped(i)) {
                  finish_slot(i, fnx::Finish::cancel);
                  continue;
-@@ -676,7 +684,7 @@ struct Server {
+@@ -677,7 +685,7 @@ struct Server {
              pause_one(rows);
              std::vector<int> still;
              for (int i : rows)
@@ -9369,7 +9471,7 @@ index 4b68621..35ed4a8 100644
              rows = still;
          }
          for (int i : rows)
-@@ -685,13 +693,13 @@ struct Server {
+@@ -686,13 +694,13 @@ struct Server {
                  slots[(size_t) i].sat_out = 0;
              }
          if (dec) {
@@ -9388,7 +9490,7 @@ index 4b68621..35ed4a8 100644
              // FNX_BATCH_STATS=1: where a window cycle goes on the host, per 100 windows: the batch decoder's window (verify, draft layer and chain, the rest of it) and what runs
              // between two windows (this loop: upkeep, request polling, page rooms, finishing slots)
              static const bool wstats = fnx::env_flag("FNX_BATCH_STATS");
-@@ -703,9 +711,8 @@ struct Server {
+@@ -704,9 +712,8 @@ struct Server {
                  const double gap = std::chrono::duration<double, std::milli>(tw0 - t_prev_end).count();
                  if (gap < 400.0) acc_out += gap;
              }
@@ -9399,7 +9501,7 @@ index 4b68621..35ed4a8 100644
              });
              if (wstats) {
                  t_prev_end = std::chrono::steady_clock::now();
-@@ -721,8 +728,9 @@ struct Server {
+@@ -722,8 +729,9 @@ struct Server {
              }
              for (size_t r = 0; r < rows.size(); ++r) {
                  const int i = rows[r];
@@ -9411,7 +9513,7 @@ index 4b68621..35ed4a8 100644
              }
              return;
          }
-@@ -754,12 +762,12 @@ struct Server {
+@@ -755,12 +763,12 @@ struct Server {
              // greedy with a logit_bias: the best biased logit (step()'s argmax is without the list)
              const int tok = sl.s.temperature > 0.f ? fnx::sample_token(cand[r], sl.s, sl.rng) : fnx::has_bias(sl.s) ? cand[r][0].second : o[r];
              say("BT " + std::to_string(i) + " " + std::to_string(tok));
@@ -9426,7 +9528,7 @@ index 4b68621..35ed4a8 100644
          }
      }
  
-@@ -935,7 +943,7 @@ struct Server {
+@@ -936,7 +944,7 @@ struct Server {
          // them end
          for (;;) {
              int growing = 0;
@@ -9435,7 +9537,7 @@ index 4b68621..35ed4a8 100644
              const int need = pages_for((int) r.ids.size() + std::min(r.max_new, ADMIT_REPLY) + fnx::MAXT) + 2 * growing -
                               e.lane_pages(sl.lane);
              if (make_room(need, i)) break;
-@@ -954,12 +962,14 @@ struct Server {
+@@ -955,12 +963,14 @@ struct Server {
              decode_step();
          }
          fnx::GenStats st;
@@ -9450,7 +9552,7 @@ index 4b68621..35ed4a8 100644
              if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
              st.prompt_tokens = it.read;
              done_line(st, fnx::Finish::cancel);
-@@ -967,10 +977,12 @@ struct Server {
+@@ -968,10 +978,12 @@ struct Server {
              return;
          } catch (const fnx::Refused& ex) {
              reading = -1;
@@ -9463,7 +9565,7 @@ index 4b68621..35ed4a8 100644
              done_line(st, fnx::Finish::cancel);
              say("BADM " + std::to_string(i) + " 0");
              sl.idle_since = std::chrono::steady_clock::now();
-@@ -992,16 +1004,16 @@ struct Server {
+@@ -993,16 +1005,16 @@ struct Server {
          say("T " + std::to_string(tok));
          st.generated = 1;
          st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
@@ -9484,7 +9586,7 @@ index 4b68621..35ed4a8 100644
          sl.rounds = 0;
          sl.x = tok;
          sl.recent.push_back(tok);
-@@ -1012,7 +1024,7 @@ struct Server {
+@@ -1013,7 +1025,7 @@ struct Server {
          }
          sl.t0 = t1;
          int busy = 0;
@@ -9493,7 +9595,7 @@ index 4b68621..35ed4a8 100644
          std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
                       st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
      }
-@@ -1042,52 +1054,68 @@ struct Server {
+@@ -1043,52 +1055,68 @@ struct Server {
          }
      }
  
@@ -9571,7 +9673,13 @@ index 4b68621..35ed4a8 100644
 -            if (batch && a.batch < 2) {
 -                say("ERR " + cmd + ": sfnx runs without --batch");
 -                continue;
--            }
++            } else {
++                if (pending->batch) admit(*pending);
++                else solo(*pending);
++                // FNX_ADMIT_INTERLEAVE runs one decode window between consecutive batch admissions.
++                if (pending->batch && interleave_ && any_decoding()) decode_step();
++                pending.reset();
+             }
 -            if (images && !a.vision) {
 -                say("ERR this engine was started without --vision");
 -                continue;
@@ -9584,13 +9692,7 @@ index 4b68621..35ed4a8 100644
 -            } catch (const std::exception& ex) {
 -                say(std::string("ERR ") + ex.what());
 -                continue;
-+            } else {
-+                if (pending->batch) admit(*pending);
-+                else solo(*pending);
-+                // FNX_ADMIT_INTERLEAVE runs one decode window between consecutive batch admissions.
-+                if (pending->batch && interleave_ && any_decoding()) decode_step();
-+                pending.reset();
-             }
+-            }
 -            if (batch) admit(r);
 -            else solo(r);
 -            // FNX_ADMIT_INTERLEAVE=1 (default off): a request read takes the engine for 0.2-0.5 s even for a few tokens; the slots already decoding run one window between two
@@ -9602,7 +9704,7 @@ index 4b68621..35ed4a8 100644
      }
      const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 0) != 0;   // off: measured no gain on 4 x R9700 (RESULTS-HIP.md section 8)
  };
-@@ -1102,19 +1130,19 @@ void check_route_env() {
+@@ -1103,19 +1131,19 @@ void check_route_env() {
  
  // SFNX_TEST_PROMPT replaces every text request's tokens: it starts only beside SFNX_TEST_PROMPT_CONFIRM=1, so the one
  // variable leaking into a service's environment cannot turn every answer into the test prompt's
@@ -9626,7 +9728,7 @@ index 4b68621..35ed4a8 100644
  [[noreturn]] void fail(const std::exception& ex) {
      say(std::string("ERR ") + ex.what());
      std::fprintf(stderr, "sfnx: failed: %s\n", ex.what());
-@@ -1123,72 +1151,93 @@ void check_test_prompt() {
+@@ -1124,84 +1152,117 @@ void check_test_prompt() {
      std::_Exit(1);
  }
  
@@ -9639,22 +9741,32 @@ index 4b68621..35ed4a8 100644
 -    Args a;
 -    try {
 -        a = parse_args(argc, argv);
-+    int configure() {
-+        settings = parse_args(argc_, argv_);
-         check_route_env();
+-        check_route_env();
 -        check_test_prompt();
 -    } catch (const std::exception& e) {
 -        std::fprintf(stderr, "sfnx: %s\n", e.what());
 -        return 2;
-+        settings.test_prompt = test_prompt_path();
-+        return 0;
-     }
+-    }
 -    const auto t_load = std::chrono::steady_clock::now();
 -    // made in place and failed like the rest, so a card or link refused at load ends with its reason too
 -    std::optional<fnx::Model> m;
 -    std::optional<fnx::Mtp> mtp;
++    int configure() {
++        settings = parse_args(argc_, argv_);
+ #if FNX_Q35
+-    std::optional<fnx::Dflash2> d2;   // FNX_DFLASH2=<gguf>: the DFlash 2 drafter beside the draft layer (src/dflash2.hpp)
++        if (const char* path = std::getenv("FNX_DFLASH2"); path && *path) {
++            if (settings.mtp_dir.empty())
++                throw std::runtime_error("--mtp is required when FNX_DFLASH2 is set");
++            dflash2_path = path;
++        }
+ #endif
 -    std::optional<fnx::Engine> e;
 -    try {
++        check_route_env();
++        settings.test_prompt = test_prompt_path();
++        return 0;
++    }
 +
 +    int load() {
          fnx::vram_step("zacetek");
@@ -9663,20 +9775,36 @@ index 4b68621..35ed4a8 100644
          fnx::vram_step("model");
 -        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
 -        fnx::vram_step("plast ugibanja");
--        e.emplace(*m, a.max_ctx, a.batch);
-+        if (settings.K > 0) {
++        bool needs_draft_layer = settings.K > 0;
+ #if FNX_Q35
+-        if (const char* f = std::getenv("FNX_DFLASH2"); f != nullptr && f[0] != '\0') {
+-            d2.emplace(*m, f);
++        needs_draft_layer = needs_draft_layer || !dflash2_path.empty();
++#endif
++        if (needs_draft_layer) {
 +            drafter.emplace(*model, settings.mtp_dir, settings.draft_vocab);
 +            fnx::vram_step("plast ugibanja");
 +        }
++#if FNX_Q35
++        if (!dflash2_path.empty()) {
++            d2.emplace(*model, dflash2_path);
+             fnx::vram_step("dflash2");
+         }
+ #endif
+-        e.emplace(*m, a.max_ctx, a.batch);
 +        engine.emplace(*model, settings.max_ctx, settings.batch);
          fnx::vram_step("pogon");
 -        e->mtp_attach(*mtp);
--        fnx::vram_step("pripeta plast ugibanja");
--        fnx::model_loaded(*m);
 +        if (drafter) {
 +            engine->mtp_attach(*drafter);
 +            fnx::vram_step("pripeta plast ugibanja");
 +        }
+ #if FNX_Q35
+-        if (d2) e->d2_attach(*d2);
++        if (d2) engine->d2_attach(*d2);
+ #endif
+-        fnx::vram_step("pripeta plast ugibanja");
+-        fnx::model_loaded(*m);
 +        fnx::model_loaded(*model);
          fnx::vram_step("konec nalaganja");
 -    } catch (const std::exception& ex) {
@@ -9750,6 +9878,10 @@ index 4b68621..35ed4a8 100644
 +    Args settings;
 +    std::optional<fnx::Model> model;
 +    std::optional<fnx::Mtp> drafter;
++#if FNX_Q35
++    std::string dflash2_path;
++    std::optional<fnx::Dflash2> d2;
++#endif
 +    std::optional<fnx::Engine> engine;
 +    std::optional<Input> input;
 +    std::optional<Server> server;
