@@ -57,7 +57,7 @@ target Flash-Next.
 To reproduce that comparison, follow the
 [paired model benchmark instructions](../bench/native/README.md#model-serving).
 Use the original worker in the baseline run file and the optional worker
-in the candidate copy. Save both run files and the benchmark output with
+in the candidate copy and run the harness with `--worker-only`. Save both run files and the benchmark output with
 the results so the model, RAM tier, cache settings, and generated output
 can be checked alongside the timing.
 

@@ -90,20 +90,6 @@ int run_backend(const Backend& backend, int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--check-split-build") == 0) return check_split_build();
-    if (argc == 2 && std::strcmp(argv[1], "--list-backends") == 0) {
-        for (const auto& backend : backends) std::puts(backend.name);
-        return 0;
-    }
-    if (argc >= 3 && std::strcmp(argv[1], "--backend") == 0) {
-        for (const auto& backend : backends) {
-            if (std::strcmp(argv[2], backend.name) == 0) {
-                return run_backend(backend, argc - 2, argv + 2);
-            }
-        }
-        std::fprintf(stderr, "Unknown backend %s\n", argv[2]);
-        return 2;
-    }
     const char* slash = std::strrchr(argv[0], '/');
     const char* executable = slash ? slash + 1 : argv[0];
     for (const auto& backend : backends) {
@@ -118,6 +104,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ink2_1c: %s\n", error.what());
             return 2;
         }
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--check-split-build") == 0) return check_split_build();
+    if (argc == 2 && std::strcmp(argv[1], "--list-backends") == 0) {
+        for (const auto& backend : backends) std::puts(backend.name);
+        return 0;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--backend") == 0) {
+        for (const auto& backend : backends) {
+            if (std::strcmp(argv[2], backend.name) == 0) {
+                return run_backend(backend, argc - 2, argv + 2);
+            }
+        }
+        std::fprintf(stderr, "Unknown backend %s\n", argv[2]);
+        return 2;
     }
     std::fprintf(stderr, "Usage: scream-p100 --backend NAME [worker arguments] (see --list-backends)\n");
     return argc == 2 && std::strcmp(argv[1], "--help") == 0 ? 0 : 2;
