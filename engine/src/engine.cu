@@ -1807,7 +1807,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (cpu_sp) rt.cpu_list = b.cpu_list, rt.cpu_share = cpu_share_t;
     if (cpu_sp || (!cpu && over && dma && (fold & 1)))
         rt.box = p100_dma_box(b.dma), rt.dev = p100_dma_dev(b.dma), rt.gu_bytes = L.gu_e_stride, rt.dn_bytes = L.down_e_stride;
-    if (over && (fold & 2) && !lat) rt.xh = b.xh16;
+    // FNX_FOLD_ALL=1: FNX_FOLD 2 also when no expert is missing (every expert on the cards: the window does not take the
+    // overlap path, and ran p100_f32_f16 as a launch of its own every layer; the router's blocks write the same halves)
+    static const bool fold_all = env_int("FNX_FOLD_ALL", 0) != 0;
+    if ((over || (fold_all && b.xh16 && !sh_in)) && (fold & 2) && !lat) rt.xh = b.xh16;
     prof_mark(b, PK_ROUTER);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
@@ -1911,7 +1914,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     } else if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
     else if (b.xh16) {
         if (lat) lat_in();
-        else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
+        else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
         p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
@@ -1999,8 +2002,14 @@ void Engine::enqueue(int T, bool dumps) {
                 cvec_apply(b.R, b.cvec + (size_t) (l - 1) * N, cvec_.s[(size_t) (l - 1)], cvec_.add, T, b.st);
                 apply = false;
             }
+#if FNX_Q35
+            if (d2_ && !dumps) d2_window_tap(l, c, b, apply, T, 0);   // (FNX_DFLASH2_TAP=0, an experiment: the residual streams' mean)
+#endif
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_Q35
+            if (d2_ && !dumps) d2_window_tap(l, c, b, apply, T, 1);   // the DFlash 2 drafter's context: this layer's mixed input rows
+#endif
             if (!is_attn(l)) {
                 prof_mark(b, PK_QKVZ);
                 const int nv = w.nv(), ch = w.conv_ch();
@@ -2044,6 +2053,9 @@ void Engine::enqueue(int T, bool dumps) {
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         prof_mark(b, PK_HEAD);
+#if FNX_Q35
+        if (d2_ && !dumps) d2_window_join(c, b);   // FNX_DFLASH2_SIDE: the drafter's rows of this window, beside the last layers
+#endif
     });
     prof_begin(0);
     dd("result_norm", -1, cb_[0]->mixed, N);
