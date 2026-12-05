@@ -50,6 +50,10 @@ original engine's mode and keep the model and expert-cache settings the
 same. The ordinary RAM-backed variant builds, but its full-model runtime
 comparison requires a host that can run the original non-SSD profile.
 
+Qwen4-35B-A3B continues to use upstream's `MODEL=q35 bash build.sh` and
+its existing run-file selection. The Unified tensor-split builds above
+target Flash-Next.
+
 To reproduce that comparison, follow the
 [paired model benchmark instructions](../bench/native/README.md#model-serving).
 Use the original worker in the baseline run file and the optional worker
