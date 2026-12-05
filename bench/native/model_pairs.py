@@ -274,6 +274,16 @@ def configuration_files(spec):
     return digests
 
 
+def worker_argument_index(spec):
+    argv = spec["argv"]
+    index = spec.get("worker_argv_index")
+    if index is None:
+        return argv.index("--engine") + 1 if "--engine" in argv else None
+    if type(index) is not int or not 0 < index < len(argv) or not argv[index]:
+        raise ValueError("worker_argv_index must identify an argument after the launcher executable")
+    return index
+
+
 def worker_only_settings(spec, devices):
     """Compare a shared adapter with a worker path supplied explicitly."""
     cwd = Path(spec.get("cwd") or ".").resolve()
@@ -286,11 +296,11 @@ def worker_only_settings(spec, devices):
             raise ValueError("--worker-only requires a worker exe in each run file")
         config = {key: value for key, value in config.items() if key not in ("exe", "log")}
         argv[index] = "<run file>"
-    elif "--engine" in argv:
-        index = argv.index("--engine") + 1
-        argv[index] = "<worker>"
     else:
-        raise ValueError("--worker-only requires --config or --engine in each launch")
+        index = worker_argument_index(spec)
+        if index is None:
+            raise ValueError("--worker-only requires --config, --engine or worker_argv_index in each launch")
+        argv[index] = "<worker>"
     return cwd, argv, config, worker_environment(spec, devices)
 
 
@@ -334,8 +344,11 @@ def launch_artifacts(spec):
             files.add(config_path)
             worker = cwd / (cfg.get("cwd") or ".") / cfg["exe"]
             files.update(unified_worker_artifacts(worker))
-    if "--engine" in argv:
-        files.update(unified_worker_artifacts(cwd / argv[argv.index("--engine") + 1]))
+    index = worker_argument_index(spec)
+    if index is not None:
+        worker = cwd / argv[index]
+        files.add(worker)
+        files.update(unified_worker_artifacts(worker))
     files.update(unified_worker_artifacts(executable))
     files = {path.resolve(strict=True) for path in files}
     return {str(path): sha256(path) for path in sorted(files)}

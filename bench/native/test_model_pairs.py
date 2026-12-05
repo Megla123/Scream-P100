@@ -33,6 +33,14 @@ class ModelPairsTest(unittest.TestCase):
             candidate["args"] = ["--native", "/different-model"]
             self.assertNotEqual(settings("a.json", baseline), settings("b.json", candidate))
 
+    def test_worker_only_supports_positional_worker_in_shared_wrapper(self):
+        baseline = {"argv": ["python", "wrapper.py", "settings.json", "/original"],
+                    "worker_argv_index": 3}
+        candidate = {**baseline, "argv": ["python", "wrapper.py", "settings.json", "/unified"]}
+        self.assertEqual(worker_only_settings(baseline, "GPU-A"), worker_only_settings(candidate, "GPU-A"))
+        with self.assertRaisesRegex(ValueError, "worker_argv_index"):
+            worker_only_settings({**candidate, "worker_argv_index": True}, "GPU-A")
+
     def test_launch_artifacts_follow_the_unified_worker_alias(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
