@@ -107,6 +107,12 @@ engine source trees remain usable independently.
 
 ## Reproduce the performance comparisons
 
+Paul77M prepared this optional build and compared it on two 16 GiB Tesla
+P100s. The Megla and tensor-split controls were built from Scream main
+`60bbae1`. The Strata controls used the unmodified `b28ca95` snapshot
+described above. The RAM-backed high-RAM tensor-split model profile still
+requires runtime qualification on a host with more memory.
+
 Use the pinned standalone Scream revision listed in
 [bench/native/source-pins.json](../bench/native/source-pins.json) for the
 original Megla and tensor-split workers. The unpatched Strata snapshot in
