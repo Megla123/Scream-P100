@@ -398,10 +398,14 @@ def main(argv=None):
     if args.rounds != 1 and args.single_pair_diagnostic:
         cli.error("--single-pair-diagnostic requires --rounds 1")
     plan = parity.read_json(args.plan)
+    plan_worker_only = plan.get("worker_only", False)
+    if not isinstance(plan_worker_only, bool):
+        cli.error("worker_only in the model plan must be a boolean")
+    worker_only = args.worker_only or plan_worker_only
     url, model, devices = (plan[name] for name in ("url", "model", "devices"))
     host, port = origin(url)
     specs = {"baseline": plan["baseline"], "candidate": plan["baseline"] if args.control else plan["candidate"]}
-    if args.worker_only and not args.control:
+    if worker_only and not args.control:
         if worker_only_settings(specs["baseline"], devices) != worker_only_settings(specs["candidate"], devices):
             cli.error("--worker-only launch settings differ between baseline and candidate")
     artifacts = launch_manifests(specs, args.control)
@@ -419,7 +423,7 @@ def main(argv=None):
         "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
         "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
         "requests_sha256": sha256(requests), "source_pins": parity.read_json(HERE / "source-pins.json"),
-        "control": args.control, "worker_only": args.worker_only, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
+        "control": args.control, "worker_only": worker_only, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
         "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
         "artifacts_sha256": artifacts,
         "planned_rounds": args.rounds, "diagnostic_only": args.single_pair_diagnostic, "rounds": [],

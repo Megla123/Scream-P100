@@ -33,6 +33,24 @@ class ModelPairsTest(unittest.TestCase):
             candidate["args"] = ["--native", "/different-model"]
             self.assertNotEqual(settings("a.json", baseline), settings("b.json", candidate))
 
+    def test_plan_worker_only_rejects_mismatched_settings_before_startup(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({
+                "url": "http://127.0.0.1:15489", "model": "fixture", "devices": "GPU-A",
+                "worker_only": True,
+                "baseline": {"argv": ["adapter", "--engine", "/original"], "env": {"FIXTURE": "a"}},
+                "candidate": {"argv": ["adapter", "--engine", "/unified"], "env": {"FIXTURE": "b"}},
+            }))
+            with patch("model_pairs.launch_manifests") as artifacts, patch("sys.stderr") as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    main([str(plan), str(root / "results"), "--rounds", "2"])
+                self.assertEqual(failure.exception.code, 2)
+                diagnostic = "".join(call.args[0] for call in errors.write.call_args_list)
+                self.assertIn("launch settings differ", diagnostic)
+            artifacts.assert_not_called()
+
     def test_worker_only_supports_positional_worker_in_shared_wrapper(self):
         baseline = {"argv": ["python", "wrapper.py", "settings.json", "/original"],
                     "worker_argv_index": 3}
