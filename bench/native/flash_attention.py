@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Compare the production Flash-Next split and QSA attention split-merge kernels."""
 import json
-import re
 
-from paired_cuda import HERE, candidate_sources, benchmark_cli, constants, function, git, staged_strata, wrap, write_bundle
+from paired_cuda import HERE, candidate_sources, benchmark_cli, constants, flash_model_geometry, function, git, staged_strata, wrap, write_bundle
 
 
 SPLIT = ("engine/src/kernels.cu", "engine/src/model.hpp")
@@ -11,18 +10,13 @@ QSA = "src/kernels/cuda/qsa_decode_attn.cu"
 
 
 def split(kernels, geometry):
-    # Flash-Next and the dense Qwen split variant have the same head count and width.
-    dims = []
-    for name in ("HD", "NQH"):
-        sizes = set(re.findall(rf"\b{name}\s*=\s*(\d+)\b", geometry))
-        size, = sizes
-        dims.append(f"constexpr int {name} = {size};\n")
+    dims = constants(flash_model_geometry(geometry), ("HD", "NQH"))
     start = kernels.index("struct AttPart {")
     part = kernels[start:kernels.index("};", start) + 2]
     names = ["sigm", "k_attn_local", "k_attn_combine"]
     if "reduce_attention_splits(" in kernels:
         names.insert(0, "reduce_attention_splits")
-    return "".join(dims) + constants(kernels, ("ATT_SPLITS",)) + part + "\n" + "".join(
+    return dims + constants(kernels, ("ATT_SPLITS",)) + part + "\n" + "".join(
         function(kernels, name) for name in names)
 
 

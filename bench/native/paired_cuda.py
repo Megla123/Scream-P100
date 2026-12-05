@@ -53,6 +53,15 @@ def function(source, name):
     return source[start.start():start.start() + end.end()] + "\n"
 
 
+def flash_model_geometry(source):
+    start = source.index("constexpr int N = 2560")
+    end = source.index("}  // namespace fnx", start)
+    geometry = source[start:end]
+    # PLE geometry has a separate Qwen4 override outside the main model branch.
+    return re.sub(r"^#if FNX_Q35\n.*?^#else\n(.*?)^#endif", r"\1", geometry,
+                  flags=re.MULTILINE | re.DOTALL)
+
+
 def constants(source, names):
     definitions = []
     for name in names:
