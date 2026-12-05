@@ -15,7 +15,10 @@ namespace {
 // executable file it launches. Report only options the alias's module accepts.
 #if defined(SCREAM_STRATA_LAYER_ALIAS)
 [[gnu::used]] constexpr char adapter_options[] =
-    "--prompt-cache-spread --conversation-cache-min-tokens --conversation-cache-mib --draft-costs";
+    "--prompt-cache-spread --conversation-cache-min-tokens --conversation-cache-mib --draft-costs\n"
+    "--draft-fallback\n"
+    "--mtp-draft-vocab FILE (or --mtp DIR\n"
+    "selector codebooks: Q4_0 rows";
 #elif defined(SCREAM_STRATA_SPLIT_ALIAS)
 [[gnu::used]] constexpr char adapter_options[] = "--conversation-cache-mib";
 #endif
