@@ -120,6 +120,17 @@ class ModelPairsTest(unittest.TestCase):
             manifest = launch_artifacts({"argv": [str(dispatcher), "--backend", "strata"]})
             self.assertEqual(set(manifest), {str(dispatcher), str(record), str(module)})
 
+    def test_symbolic_engine_name_is_not_fingerprinted_as_a_worker(self):
+        spec = {"argv": [sys.executable, "--engine", "strata"]}
+        self.assertEqual(set(launch_artifacts(spec)), {str(Path(sys.executable).resolve())})
+
+    def test_explicit_worker_index_cannot_mask_another_named_worker_setting(self):
+        spec = {"argv": [sys.executable, "--model", "/model", "--engine", "/worker"],
+                "worker_argv_index": 2}
+        for check in (launch_artifacts, lambda entry: worker_only_settings(entry, "GPU-A")):
+            with self.assertRaisesRegex(ValueError, "disagrees with the --engine worker path"):
+                check(spec)
+
     def test_worker_only_rejects_repeated_engine_option(self):
         with self.assertRaisesRegex(ValueError, "one worker path"):
             worker_only_settings({"argv": ["launcher", "--engine", "/other", "--engine", "/actual"]}, "GPU-A")

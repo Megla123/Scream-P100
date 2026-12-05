@@ -285,15 +285,20 @@ def config_argument_index(argv):
 def worker_argument_index(spec):
     argv = spec["argv"]
     index = spec.get("worker_argv_index")
-    if index is None:
-        if "--config" in argv or "--engine" not in argv:
-            return None
-        if argv.count("--engine") != 1 or argv[-1] == "--engine":
-            raise ValueError("--engine requires one worker path")
-        return argv.index("--engine") + 1
-    if type(index) is not int or not 0 < index < len(argv) or not argv[index]:
+    if index is not None and (type(index) is not int or not 0 < index < len(argv) or not argv[index]):
         raise ValueError("worker_argv_index must identify an argument after the launcher executable")
-    return index
+    if "--config" in argv or "--engine" not in argv:
+        return index
+    if argv.count("--engine") != 1 or argv[-1] == "--engine":
+        raise ValueError("--engine requires one worker path")
+    named_index = argv.index("--engine") + 1
+    value = argv[named_index]
+    cwd = Path(spec.get("cwd") or ".")
+    if "/" not in value and not (cwd / value).is_file():
+        return index  # Adapter engine-family names do not select executable files.
+    if index is not None and index != named_index:
+        raise ValueError("worker_argv_index disagrees with the --engine worker path")
+    return named_index
 
 
 def worker_only_settings(spec, devices):
