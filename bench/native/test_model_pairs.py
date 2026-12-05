@@ -62,6 +62,31 @@ class ModelPairsTest(unittest.TestCase):
             adapter = {"argv": [sys.executable, "--engine", "strata", "--config", str(config)]}
             self.assertIn(str(module), launch_artifacts(adapter))
 
+    def test_launch_artifacts_hash_run_file_worker_and_card_override(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "original"
+            original.write_text("old")
+            config = root / "run.json"
+            config.write_text(json.dumps({"cwd": tmp, "exe": "original"}))
+            launcher = {"argv": [sys.executable, "--config", str(config)]}
+            before = launch_artifacts(launcher)
+            original.write_text("new")
+            self.assertNotEqual(before, launch_artifacts(launcher))
+            (root / "scream-p100").write_text("dispatcher")
+            (root / "scream-native.path").write_text("native\n")
+            (root / "native").mkdir()
+            module = root / "native/ink2_v1-one-card.so"
+            module.write_text("one-card module")
+            alias = root / "ink2_v1"
+            alias.symlink_to("scream-p100")
+            for opts in (["--inkling-cards", "1"], ["--inkling-cards=1"]):
+                self.assertIn(str(module), launch_artifacts({"argv": [str(alias), *opts]}))
+
+    def test_worker_only_rejects_repeated_engine_option(self):
+        with self.assertRaisesRegex(ValueError, "one worker path"):
+            worker_only_settings({"argv": ["launcher", "--engine", "/other", "--engine", "/actual"]}, "GPU-A")
+
     def test_latency_and_throughput_have_opposite_directions(self):
         pairs = [(self.report(1, 100), self.report(2, 50))] * 7
         case = comparison(pairs)["case"]

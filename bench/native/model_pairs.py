@@ -278,7 +278,11 @@ def worker_argument_index(spec):
     argv = spec["argv"]
     index = spec.get("worker_argv_index")
     if index is None:
-        return argv.index("--engine") + 1 if "--engine" in argv and "--config" not in argv else None
+        if "--config" in argv or "--engine" not in argv:
+            return None
+        if argv.count("--engine") != 1 or argv[-1] == "--engine":
+            raise ValueError("--engine requires one worker path")
+        return argv.index("--engine") + 1
     if type(index) is not int or not 0 < index < len(argv) or not argv[index]:
         raise ValueError("worker_argv_index must identify an argument after the launcher executable")
     return index
@@ -304,7 +308,7 @@ def worker_only_settings(spec, devices):
     return cwd, argv, config, worker_environment(spec, devices)
 
 
-def unified_worker_artifacts(worker):
+def unified_worker_artifacts(worker, args=()):
     """Resolve the worker module the Unified alias will actually load."""
     modules = {
         "ink2_v1": "ink2_v1", "ink2_1c": "ink2_v1-one-card",
@@ -315,10 +319,14 @@ def unified_worker_artifacts(worker):
     if executable.name != "scream-p100" or worker.name not in modules:
         return []
     record = executable.parent / "scream-native.path"
-    directory = record.read_text().splitlines()[0]
+    directory = record.read_text().partition("\n")[0]
     if not directory:
         raise ValueError(f"Empty native module directory in {record}")
-    return [executable, record, executable.parent / directory / (modules[worker.name] + ".so")]
+    module = modules[worker.name]
+    if module == "ink2_v1" and ("--inkling-cards=1" in args or
+                              any(left == "--inkling-cards" and right == "1" for left, right in zip(args, args[1:]))):
+        module = "ink2_v1-one-card"
+    return [executable, record, executable.parent / directory / (module + ".so")]
 
 
 def launch_artifacts(spec):
@@ -343,13 +351,14 @@ def launch_artifacts(spec):
         if cfg.get("exe"):
             files.add(config_path)
             worker = cwd / (cfg.get("cwd") or ".") / cfg["exe"]
-            files.update(unified_worker_artifacts(worker))
+            files.add(worker)
+            files.update(unified_worker_artifacts(worker, cfg.get("args", [])))
     index = worker_argument_index(spec)
     if index is not None:
         worker = cwd / argv[index]
         files.add(worker)
         files.update(unified_worker_artifacts(worker))
-    files.update(unified_worker_artifacts(executable))
+    files.update(unified_worker_artifacts(executable, argv[1:]))
     files = {path.resolve(strict=True) for path in files}
     return {str(path): sha256(path) for path in sorted(files)}
 
