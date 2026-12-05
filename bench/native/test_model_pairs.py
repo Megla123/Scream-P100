@@ -89,6 +89,19 @@ class ModelPairsTest(unittest.TestCase):
             alias.symlink_to("renamed-dispatcher")
             self.assertIn(str(module), launch_artifacts({"argv": [str(alias), "--inkling-cards=1"]}))
 
+    def test_launch_artifacts_include_module_for_resolved_strata_alias(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dispatcher = root / "scream-alias-strata"
+            dispatcher.touch()
+            record = root / "scream-native.path"
+            record.write_text("native\n")
+            (root / "native").mkdir()
+            module = root / "native/strata.so"
+            module.touch()
+            manifest = launch_artifacts({"argv": [str(dispatcher), "--backend", "strata"]})
+            self.assertEqual(set(manifest), {str(dispatcher), str(record), str(module)})
+
     def test_worker_only_rejects_repeated_engine_option(self):
         with self.assertRaisesRegex(ValueError, "one worker path"):
             worker_only_settings({"argv": ["launcher", "--engine", "/other", "--engine", "/actual"]}, "GPU-A")

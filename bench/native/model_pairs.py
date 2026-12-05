@@ -326,10 +326,11 @@ def unified_worker_artifacts(worker, args=()):
     executable = worker.resolve()
     record = executable.parent / "scream-native.path"
     module = modules.get(worker.name)
-    if module is None and executable.name == "scream-p100" and len(args) >= 2 and args[0] == "--backend":
+    dispatchers = {"scream-p100", "scream-alias-strata", "scream-alias-strata-split"}
+    if module is None and executable.name in dispatchers and len(args) >= 2 and args[0] == "--backend":
         module = args[1] if args[1] in modules.values() and args[1] != "ink2_v1-one-card" else None
         args = args[2:]
-    if module is None or (executable.name != "scream-p100" and not record.is_file()):
+    if module is None or (executable.name not in dispatchers and not record.is_file()):
         return []
     directory = record.read_text().partition("\n")[0]
     if not directory:
