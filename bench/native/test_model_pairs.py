@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from model_pairs import (assert_unbound, comparison, group_comparison, launch_artifacts,
-                         main, origin, stop_listener, workload_contract)
+                         main, origin, stop_listener, worker_only_settings, workload_contract)
 
 
 class ModelPairsTest(unittest.TestCase):
@@ -20,6 +20,35 @@ class ModelPairsTest(unittest.TestCase):
             "name": "case", "output_sha256": digest, "finish": "length", "elapsed_s": elapsed,
             "prefill_tokens_per_s": rate, "prompt_tokens": 10, "completion_tokens": 4, "cached_tokens": 0,
         }]}
+
+    def test_worker_only_compares_effective_run_settings(self):
+        with TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            baseline = {"exe": "/original", "log": "old.log", "args": ["--native", "/model"]}
+            candidate = {**baseline, "exe": "/unified", "log": "new.log"}
+            def settings(name, config):
+                (cwd / name).write_text(json.dumps(config))
+                return worker_only_settings({"cwd": tmp, "argv": ["python", "server.py", "--config", name]}, "GPU-A")
+            self.assertEqual(settings("a.json", baseline), settings("b.json", candidate))
+            candidate["args"] = ["--native", "/different-model"]
+            self.assertNotEqual(settings("a.json", baseline), settings("b.json", candidate))
+
+    def test_launch_artifacts_follow_the_unified_worker_alias(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dispatcher = root / "scream-p100"
+            dispatcher.write_text("dispatcher")
+            (root / "scream-native.path").write_text("native\n")
+            (root / "native").mkdir()
+            module = root / "native/strata-split.so"
+            module.write_text("first module")
+            (root / "strata-split-2").symlink_to(dispatcher)
+            spec = {"argv": [str(root / "strata-split-2")]}
+            before = launch_artifacts(spec)
+            self.assertIn(str(root / "scream-native.path"), before)
+            self.assertIn(str(module), before)
+            module.write_text("replacement module")
+            self.assertNotEqual(before, launch_artifacts(spec))
 
     def test_latency_and_throughput_have_opposite_directions(self):
         pairs = [(self.report(1, 100), self.report(2, 50))] * 7

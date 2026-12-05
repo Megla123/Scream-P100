@@ -163,13 +163,15 @@ The OpenAI-compatible harness starts one listener at a time and reuses [parity.p
 }
 ```
 
+Use `--worker-only` when both arms use the same adapter command and differ only by the worker selected through `--config` or `--engine`. The harness checks the working directory, effective environment, adapter arguments, and run-file contents. In a run file, only `exe` and the diagnostic `log` path can differ. Omit the option for intentional settings experiments and treat those timings as comparisons of the complete configurations. Recognized Unified worker aliases add the dispatcher, `scream-native.path`, and selected native module to the artifact hashes. Declare model and helper artifacts explicitly.
+
 The request and optional `token_file` paths are relative to the plan. Each launcher may set `cwd` and `env`. The report records the SHA-256 of each executable. For wrapper commands, list the underlying worker and launcher files in `artifacts`. Relative artifact paths use the launcher's working directory. The harness uses the same explicit physical device order for each launcher. The launcher must start its listener in the foreground on the plan's loopback address and port. Use isolated test launchers and authorized model files. Set `concurrency` to the worker's batch width for `parallel.json`. Select drafting, KV and projector settings in the launch arguments or environment the original and unified workers actually use. If comparing prompt lookup separately, a plan may set `lookup` to override it in every request.
 
 For the Strata layer HTTP comparison, use `flash-layer-http.json` with the same fixed native arguments and tokenizer on both sides. The first two requests measure cold and warm text streaming. The third exercises multichunk prefill. Retain the workers' native startup logs to verify their effective options and resident expert-cache slots. The example performance plan includes a `flash-next-strata-layer-http` entry for this workload.
 
 ```sh
 python3 bench/native/model_pairs.py plan.json /tmp/model-control --control --rounds 7
-python3 bench/native/model_pairs.py plan.json /tmp/model-comparison --rounds 7
+python3 bench/native/model_pairs.py plan.json /tmp/model-comparison --worker-only --rounds 7
 ```
 
 To reuse an earlier standalone control, match `baseline_workload_contract_sha256`,

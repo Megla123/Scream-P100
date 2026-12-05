@@ -274,6 +274,43 @@ def configuration_files(spec):
     return digests
 
 
+def worker_only_settings(spec, devices):
+    """Compare a shared adapter with a worker path supplied explicitly."""
+    cwd = Path(spec.get("cwd") or ".").resolve()
+    argv = list(spec["argv"])
+    config = None
+    if "--config" in argv:
+        index = argv.index("--config") + 1
+        config = parity.read_json(cwd / argv[index])
+        if not isinstance(config.get("exe"), str) or not config["exe"]:
+            raise ValueError("--worker-only requires a worker exe in each run file")
+        config = {key: value for key, value in config.items() if key not in ("exe", "log")}
+        argv[index] = "<run file>"
+    elif "--engine" in argv:
+        index = argv.index("--engine") + 1
+        argv[index] = "<worker>"
+    else:
+        raise ValueError("--worker-only requires --config or --engine in each launch")
+    return cwd, argv, config, worker_environment(spec, devices)
+
+
+def unified_worker_artifacts(worker):
+    """Resolve the worker module the Unified alias will actually load."""
+    modules = {
+        "ink2_v1": "ink2_v1", "ink2_1c": "ink2_v1-one-card",
+        "strata-inkling": "strata-inkling", "strata-split-2": "strata-split",
+        "scream-strata-layer": "strata",
+    }
+    executable = worker.resolve()
+    if executable.name != "scream-p100" or worker.name not in modules:
+        return []
+    record = executable.parent / "scream-native.path"
+    directory = record.read_text().splitlines()[0]
+    if not directory:
+        raise ValueError(f"Empty native module directory in {record}")
+    return [executable, record, executable.parent / directory / (modules[worker.name] + ".so")]
+
+
 def launch_artifacts(spec):
     cwd = Path(spec.get("cwd") or ".").resolve()
     name = spec["argv"][0]
@@ -288,7 +325,19 @@ def launch_artifacts(spec):
     extras = spec.get("artifacts", [])
     if not isinstance(extras, list) or not all(isinstance(path, str) and path for path in extras):
         raise ValueError("benchmark artifacts must be a list of file paths")
-    files = {path.resolve(strict=True) for path in (executable, *(cwd / extra for extra in extras))}
+    files = {executable, *(cwd / extra for extra in extras)}
+    argv = spec["argv"]
+    if "--config" in argv:
+        config_path = cwd / argv[argv.index("--config") + 1]
+        cfg = parity.read_json(config_path)
+        if cfg.get("exe"):
+            files.add(config_path)
+            worker = cwd / (cfg.get("cwd") or ".") / cfg["exe"]
+            files.update(unified_worker_artifacts(worker))
+    if "--engine" in argv:
+        files.update(unified_worker_artifacts(cwd / argv[argv.index("--engine") + 1]))
+    files.update(unified_worker_artifacts(executable))
+    files = {path.resolve(strict=True) for path in files}
     return {str(path): sha256(path) for path in sorted(files)}
 
 
@@ -304,6 +353,7 @@ def main(argv=None):
     cli.add_argument("results", type=Path, help="new directory for reports and worker logs")
     cli.add_argument("--rounds", type=int, default=7)
     cli.add_argument("--control", action="store_true", help="run the original listener on both sides")
+    cli.add_argument("--worker-only", action="store_true", help="require matching adapter settings except worker and log paths")
     args = cli.parse_args(argv)
     if args.rounds < 2:
         cli.error("use at least two rounds")
@@ -311,6 +361,9 @@ def main(argv=None):
     url, model, devices = (plan[name] for name in ("url", "model", "devices"))
     host, port = origin(url)
     specs = {"baseline": plan["baseline"], "candidate": plan["baseline"] if args.control else plan["candidate"]}
+    if args.worker_only and not args.control:
+        if worker_only_settings(specs["baseline"], devices) != worker_only_settings(specs["candidate"], devices):
+            cli.error("--worker-only launch settings differ between baseline and candidate")
     artifacts = launch_manifests(specs, args.control)
     requests = args.plan.parent / plan["requests"]
     list(parity.request_sequence(requests))
@@ -326,7 +379,7 @@ def main(argv=None):
         "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
         "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
         "requests_sha256": sha256(requests), "source_pins": parity.read_json(HERE / "source-pins.json"),
-        "control": args.control, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
+        "control": args.control, "worker_only": args.worker_only, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
         "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
         "artifacts_sha256": artifacts,
         "planned_rounds": args.rounds, "rounds": [],
