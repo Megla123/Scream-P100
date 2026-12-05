@@ -24,6 +24,9 @@ def source(repo, revision):
         "engine/src/engine.cu", "engine/src/model.hpp", "engine/src/tensor_convert.hpp"
     ))
     flash_geometry = geometry[geometry.index("constexpr int N = 2560"):geometry.index("}  // namespace fnx")]
+    # PLE geometry lives outside the main model branch, with a separate Qwen4 override.
+    flash_geometry = re.sub(r"^#if FNX_Q35\n.*?^#else\n(.*?)^#endif", r"\1", flash_geometry,
+                            flags=re.MULTILINE | re.DOTALL)
     turns = constants(flash_geometry, ("N", "PLE_DIM", "PLE_ORDERS", "PLE_HEADS"))
     return turns + '#include "packed_rows_model.hpp"\n' + extract(conversion, "inline float h2f(") + extract(
         kernel, "void Engine::embed_rows("
