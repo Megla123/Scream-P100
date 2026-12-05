@@ -151,6 +151,10 @@ function(scream_native_backend name library entry)
   add_library(${_target} MODULE native_entry.cpp)
   target_compile_definitions(${_target} PRIVATE SCREAM_NATIVE_ENTRY=${entry})
   target_link_libraries(${_target} PRIVATE ${library} CUDA::cudart)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The dispatcher loads each worker independently, so it cannot supply missing symbols.
+    target_link_options(${_target} PRIVATE "LINKER:-z,defs")
+  endif()
   set_target_properties(${_target} PROPERTIES PREFIX "" OUTPUT_NAME "${name}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/native" CUDA_RUNTIME_LIBRARY Shared)
   add_dependencies(scream-p100 ${_target})
