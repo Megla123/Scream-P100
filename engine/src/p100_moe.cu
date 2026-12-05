@@ -605,6 +605,7 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
         case T_NVFP4: P100_JOB(40); break;   // edge0_patch.py
         case T_Q4_K: P100_JOB(12); break;   // q4x_patch.py
         case T_Q5_K: P100_JOB(13); break;
+        case T_Q6_KH: P100_JOB(46); break;   // Qwen4-35B (Q6_K half blocks)
         case T_Q5_1: P100_JOB(7); break;
         case T_Q8_0: P100_JOB(8); break;
         case T_Q4_0: P100_JOB(2); break;

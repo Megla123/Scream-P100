@@ -1,0 +1,198 @@
+# Qwen4-35B-A3B on two Tesla P100
+
+> ⚠️ **Measured on one machine only.** The model came out on 4 Dec 2026 and this port was written
+> the same day. One other machine has run it since, with UD-IQ4_XS and pictures ("Pictures" below); more reports are welcome.
+
+Alibaba's **Qwen4-35B-A3B** is a 35B MoE with about 3B active parameters, 256 experts, 8 of them a token, 40 layers and an
+MTP draft layer. It has a native context of 1,048,576 tokens. Its architecture is Flash-Next's (`qwen4exp`: hyper-connections,
+gated DeltaNet with full attention every fourth layer, the QSA indexer, the n-gram lookup table), only smaller. So it runs on
+the same split engine, `strata-split-2`, built for its sizes:
+
+- both cards work on every layer at once, each on half of every expert;
+- their sums meet in pinned host memory;
+- **here every expert fits on the cards**, so nothing streams over PCIe for a short context.
+
+We run Unsloth's **UD-Q4_K_XL** (36.2 GB: 24.7 GB of weights and the 11.5 GB lookup table). It is the largest
+quantization whose experts all fit on the two cards: 20.4 GiB, about 10.2 GiB a card. With UD-Q5_K_XL about 13 % of the
+experts would wait in RAM, and with Q8_0 about 35 %.
+
+## Numbers
+
+Our server is two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link, at **125 W a card**. Each number is a single run of
+the test set of our Flash-Next builds, through the OpenAI API with the profile `setup.sh` writes (768k):
+
+- 12 fresh answers;
+- code edits in a Python and a Markdown file;
+- a 36,406-token read.
+
+| Test | **Qwen4-35B-A3B, ours** | llama.cpp `72a780e`, same cards (layer split) |
+|---|---|---|
+| Fresh writing (12 prompts) | **121.2** tok/s | 42.3 |
+| Edits, Python / Markdown | **230 / 241** | — |
+| Reading 36,406 tokens | **1,594** | 554 (15,917 tokens) |
+| Writing right after that read | **116** | 35.8 |
+
+At 185 W a card the same read takes 1,767 tok/s.
+
+The other profile we measured (64k, nothing borrowed from the experts) wrote fresh answers at 122.4 and edits at
+231 / 242. For scale, on the same test set Inkling 2 Mini (`ink2`, 256k) does 81.4 / 170.6 / 167.6 and reads 37.6k tokens of
+its own tokenizer at 796.
+
+**Deep in one conversation** (the profile's settings, 125 W). Each step adds to the same conversation, reads the new part
+and writes 200 tokens:
+
+| Conversation | Read (new part) | Writing at that depth |
+|---|---|---|
+| 30,282 tokens | 1,633 tok/s | 107.7 tok/s |
+| 137,446 | 1,543 | 103.4 |
+| 266,044 | 1,367 | 90.5 |
+| 529,364 | 1,136 | 84.2 |
+| 748,048 | 888 | 72.7 |
+
+The cards hold all of the experts at the start. As a conversation grows, its K/V pages take expert slots (`FNX_ARENA=1`),
+and the experts they push out are copied in from RAM when a token picks them. That is part of why writing slows with depth.
+
+## Correctness
+
+The profile has no lossy switches (`FNX_ROUTE_PRIOR=0`). We checked it against llama.cpp `72a780e` on 16 prompts. Both ran
+the same GGUF at temperature 0, and we compared the first token's distribution:
+
+| | Median KL (llama.cpp's top 50) | Mean KL | Same first token |
+|---|---|---|---|
+| Generic attention kernels, 32k | 0.0011 | 0.032 | 15 / 16 |
+| P100 attention kernels, 64k (the profile's) | 0.0013 | 0.033 | 16 / 16 |
+| 1M context | 0.0026 | — | — |
+
+- The two prompts with the largest KL have a flat first-token distribution (llama.cpp's top token at p 0.17).
+- The greedy answers are mostly word for word the same.
+- Our sums are in a different order from llama.cpp's, so the bits are not the same.
+- A few small tensors are converted when the model loads. Each comes close to its original values but is not equal to it:
+  - the output head, from Q6_K to Q8_0;
+  - the token embedding, from IQ4_NL to Q8_0;
+  - the draft layer's dense tensors, from Q5_K to Q8_0.
+
+## Set up and run
+
+You need Linux, two Tesla P100 16 GB, **64 GB of RAM** (the engine holds about 40 GiB once loaded) and CUDA 12. Plan for
+about 40 GB of disk.
+
+```bash
+git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
+MODEL=q35 bash build.sh                          # Qwen4-35B-A3B's engine, into build-q35/ (the sizes are compiled in)
+bash setup.sh /data/qwen4-35b --model qwen4_35b  # Strata v0.2.9, the model (36 GB), tokenizer, run config
+bash run.sh /data/qwen4-35b                      # OpenAI-compatible API on http://127.0.0.1:8080/v1, loaded in about a minute
+```
+
+- `build.sh` without `MODEL` still builds the Flash-Next engine into `build/`. The two builds sit side by side.
+- `setup.sh --model qwen4_35b` downloads the two shards from `unsloth/Qwen4-35B-A3B-GGUF` (pinned revision
+  `85a51187`) and checks them against SHA-256. It also:
+  - makes the tokenizer folder from the GGUF;
+  - teaches Strata's server Qwen4's chat template (`engine-q35/serve_qwen4.py`, below);
+  - writes `profile.json` from `profile/qwen4-35b-q4_k_xl-768k.template.json`.
+- There is no MTP preparation: the draft layer is in the GGUF (`blk.40`, `--mtp nextn`).
+- It downloads the projector (`mmproj-F16.gguf`, 0.9 GB) and builds Strata's picture encoder, unless `--no-pictures`
+  (see "Pictures").
+- There is one profile so far, so `--ram`, `--coder`, `--fast`, `--cpu-experts`, `--pictures-gpu` and `--route-prior` are
+  refused.
+
+### Pictures
+
+Unsloth's `mmproj-F16.gguf` (same pinned revision as the model) and Strata's `strata-vision`, on the CPU, up to 1,024
+tokens a picture. The engine needed no change. The encoder needed one: the pinned llama.cpp does not know the model's
+pre-tokenizer `qwen4`, so `engine-q35/serve_qwen4.py` makes the encoder load the vocabulary as `qwen35` (it only uses
+it to mark where the picture goes). A `profile.json` written before this has no pictures: delete it and run `setup.sh`
+again.
+
+Pictures are danieldiaspt's work ([#26](https://github.com/Megla123/Scream-P100/pull/26)). Their test, 4 Dec 2026, on
+2 x P100 with 30 GB of RAM and a Xeon E5-2690 v4, with **UD-IQ4_XS, not UD-Q4_K_XL**, at 256k (`FNX_ARENA=0`,
+`FNX_EXPERT_RAM_GIB=off`):
+
+- Correct: text transcription, a bar chart, shapes and colours, two pictures in one request, a follow-up question, a
+  picture before and after a long text (47k tokens in all), a tool call made from a screenshot.
+- Time to the whole short answer: about 3 s for a small picture, 12 s for a 1920 x 1080 one.
+- VRAM use is the same as without pictures.
+- One slip: in one answer it called a white background black; asked directly, it says white. llama.cpp (a newer
+  P100 build, same model and projector) did not add that sentence.
+- Not tested there: UD-Q4_K_XL and 768k with pictures (below), a full `setup.sh` run.
+
+Our test of the same day with **UD-Q4_K_XL at 768k**, the profile `setup.sh` writes (2 x P100 at 125 W a card, two Xeon
+Bronze 3106, 99 GiB of RAM):
+
+- `setup.sh` on a fresh data folder, first with `--no-pictures`, then again after deleting `profile.json`: the encoder
+  builds in about 6 minutes (`JOBS=12`), and `--check` then has nothing left to do. The projector was on the disk already,
+  so its download did not run.
+- 12 of 12 requests answered correctly: a receipt's number, date and total; shapes with their colours and text (the white
+  background came out white); a bar chart, also with thinking on; two pictures in one request; a follow-up question; a
+  1920 x 1080 screenshot and a tool call made from it; a dense 1600 x 900 infographic; a picture between the two halves of
+  a 60k-token prompt.
+- Time to the whole short answer: 9 to 11 s for a small picture (350 to 450 prompt tokens), about 36 s for 1920 x 1080 and
+  for 1600 x 900 (about 1,050 prompt tokens). Nearly all of it is the encoder on these slower processors. A question about
+  a picture the server has already encoded takes about a second.
+- Each card holds 15,901 MiB before and after the pictures. The encoder takes 1.3 GB of RAM.
+- Text speed with pictures in the profile, measured after those requests: 121.2 tok/s fresh, 230.0 / 241.8 on edits, 1,582
+  reading 36k tokens. The same build without pictures: 120.7, 230.1 / 240.3 and 1,592.
+
+Not tested on either machine: photographs, handwriting.
+
+### Reasoning effort
+
+Qwen4's template knows four levels: `off`, `low`, `high` (its default) and `xhigh`. `engine-q35/serve_qwen4.py` maps a
+client's `reasoning_effort` onto them:
+
+| Client | Template |
+|---|---|
+| `none`, `off`, `minimal` | `off` (an empty think block) |
+| `low` | `low` |
+| `medium`, `high` | `high` |
+| `xhigh`, `max` | `xhigh` |
+
+The patch also drops transformers' `{% generation %}` tags, which plain Jinja does not know. The rendered text stays the
+same. Everything in the patch sits behind the config's `"family": "qwen4"`, so the same Strata checkout still serves
+Flash-Next as before.
+
+## What changed in the engine
+
+| Change | Where |
+|---|---|
+| **The sizes as a build option.** `SCREAM_MODEL=q35` (`MODEL=q35 bash build.sh`) compiles Qwen4-35B-A3B's sizes: N 2048, D 8192, 40 layers, 256 experts top-8, FF 512, 32 value heads, 16 query heads, PLE 16 × 128. It also sets the split tables for 16 query heads and the hyper-connection slices from D (320 columns; Flash-Next's 384 would read past the weights). | `model.hpp`, `card_split.hpp`, `hc.cuh`, `CMakeLists.txt`, `build.sh` |
+| **Merged tensors read as their parts.** The newer GGUF converter merges `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject`. The loader adds row views under the old names, so the rest of the engine sees Flash-Next's layout. | `gguf.cpp` |
+| **Q6_K experts, repacked for Pascal.** Layers 16-39 keep their down experts in Q6_K. One 210-byte group of 128 rows does not fit the P100's 48 KB of shared memory, so the loader repacks each super-block into two half blocks (`T_Q6_KH`, 106 bytes each, the same values). The expert kernels read them in decode and prompt paths. | `tensor_convert.hpp`, `p100_iq_gemm.cuh`, `p100_moe_rows.cuh`, `p100_moe.cu`, `kernels.cu` |
+| **Down experts split by whole super-blocks.** Half of a down row is 256 values, one K-quant super-block. | `model.cpp` |
+| **The draft layer from the GGUF.** The draft layer is `blk.40`. Its `eh_proj` splits into the embedding and hidden halves, and `hc_head` is the mixer (`--mtp nextn`). | `model.cpp` |
+| **P100 attention kernels for 8 query heads a KV head.** Flash-Next has 12. Reading went from 1,240 to 1,596 tok/s against the generic kernels. | `p100_attn.cuh` |
+| **`FNX_ROWS_G1`**: the decode expert kernels give a row 4 lanes when it is short (gate and up: 512 values) and 1 lane when it is one super-block (down). Fresh writing went from 118.3 to 122.4. | `p100_moe_rows.cuh` |
+| **An expert-use profile** (`engine/data/expert-routes-q35.bin`, `FNX_EXPERT_PROFILE`): which experts the cache keeps on the cards when a long context takes slots, counted on our test set with `FNX_ROUTE_COUNT`. | `engine/data/` |
+| Switches for debugging: `FNX_DD_SYNC` (unrecorded windows with a sync before each dump point) and `FNX_WARM_PF=0` (no prompt-path warm-up, for compute-sanitizer). | `engine.cu`, `engine_common.cu` |
+
+Flash-Next's build does not change. Every Qwen4 path is behind `FNX_Q35` or a tensor type Flash-Next's files do not have.
+
+### Profile settings that matter
+
+| Switch | Value | Why |
+|---|---|---|
+| `FNX_ARENA` | 1 | K/V pages borrow expert slots as the context grows, so 786,432 positions fit (827,520 at most with `FNX_PF_ROWS` 4096, 984,000 with 2048, which reads about 10 % slower) |
+| `FNX_EXPERT_RAM_GIB` | 0 | every expert starts on the cards (2 GiB in RAM only: writing −10 %) |
+| `FNX_PF_LEND`, `FNX_PF_STAGE_ALL` | 0, 0 | lending the prompt path's buffers from expert slots dropped writing after a read to 27 tok/s here, where no expert waits in RAM |
+| `FNX_PF_PASS` | 4 | reading 1,597 → 1,627 (3: 1,563) |
+| `FNX_ROWS_G1`, `FNX_ROWS_BT`, `FNX_HC1` | 4, 128, 5 | fresh writing 117.5 → 122.4 together |
+| `--spec 4 --lookup 15` | | the MTP drafter and prompt lookup as in Flash-Next's profiles. With lookup 3, fresh writing was 2 % faster but edits were 18 % slower. |
+
+Tried and dropped on 4 Dec:
+
+- the sub-chunk GDN prompt path at 16 columns (`FNX_PF_GDN_CHUNK=1`): 1,504 tok/s instead of 1,599;
+- f16 hyper-connection sums;
+- 28 hyper-connection blocks;
+- `FNX_PF_JOBV=7`;
+- `FNX_PF_ROWS=8192`, which does not fit;
+- other draft vocabularies;
+- a stop table for drafts;
+- other draft cost constants.
+
+## Not done yet
+
+- **More on pictures.** No photographs or handwriting yet. The encoder on a card (`--pictures-gpu`) is still refused, and
+  on the CPU a 1920 x 1080 picture takes 12 to 36 s.
+- **Faster kernels.** In a decode window the expert and hyper-connection kernels run at 120-170 GB/s, well below the
+  P100's bandwidth. They wait on latency, not on bytes. Writing at 130+ and reading at 2,000+ need work there.
+- **Other quantizations.** A larger one would put experts in RAM, as Flash-Next's do.
+- **Several conversations at once, and other machines.**

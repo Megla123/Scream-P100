@@ -7,80 +7,120 @@ The [optional Unified Engine](engine-unified/README.md) has its own build and ca
 
 **Big MoE models on two retired Tesla P100s. Loud fans, fast tokens.**
 
-[![Inkling 2 Mini on two Tesla P100: 97 tok/s writing, 1,031 tok/s reading, an engine of its own](docs/inkling2-banner.jpg)](#-inkling-2-mini-an-engine-of-its-own)
-
-Qwen3.8-Flash-Next and Edge0-145B with a 512k context on a pair of 2016 server cards,<br>
-and Thinking Machines' **Inkling 2 Mini** on an engine of its own, `ink2`.<br>
-Built and measured for exactly **two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link**.<br>
-Flash-Next IQ3_S: **~67 tok/s writing · 110+ tok/s edits · ~1,000 tok/s reading a 38k-token prompt**.<br>
-Inkling 2 Mini (`ink2`, exact): **~97 tok/s writing · ~100 tok/s Koda edits · ~1,030 tok/s reading · a chat's next turn in under a second · 256k or 512k context · pictures**.
+[![Scream P100: Qwen4-35B-A3B at 121 tok/s writing and 1,594 reading, Inkling 2 Mini at 97 and 1,031 on its own engine, Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012, all on two Tesla P100 16 GB](docs/scream-p100-engines.jpg)](#-engines-and-models-at-a-glance)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![GPU: 2× Tesla P100](https://img.shields.io/badge/GPU-2%C3%97%20Tesla%20P100%2016%20GB-76b900?logo=nvidia&logoColor=white)
 ![PCIe 3.0 x16 per card](https://img.shields.io/badge/PCIe-3.0%20x16%20per%20card-76b900)
 ![CUDA 12 · sm_60](https://img.shields.io/badge/CUDA-12.x%20%C2%B7%20sm__60-76b900)
-![Context 512k](https://img.shields.io/badge/context-524%2C288%20tokens-orange)
+![Context up to 768k](https://img.shields.io/badge/context-up%20to%20786%2C432%20tokens-orange)
 ![API: OpenAI-compatible](https://img.shields.io/badge/API-OpenAI--compatible-412991)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20work-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/megla123)
 
-[🦑 **Inkling 2 engine**](#-inkling-2-mini-an-engine-of-its-own) · [Quick start](#-quick-start) · [Speed](#-speed) · [Models](#-models) · [2× M40 test build](#-test-build-two-tesla-m40-24-gb) · [Hy4 test build](#-test-build-tencent-hy4-flash) · [How it works](#-how-it-works) · [Full guide](docs/GUIDE.md)
+[🏁 **Engines at a glance**](#-engines-and-models-at-a-glance) · [🆕 **Qwen4-35B-A3B**](docs/QWEN4-35B.md) · [🦑 **Inkling 2 engine**](#-inkling-2-mini-an-engine-of-its-own) · [Quick start](#-quick-start) · [Speed](#-speed) · [Models](#-models) · [2× M40 test build](#-test-build-two-tesla-m40-24-gb) · [Hy4 test build](#-test-build-tencent-hy4-flash) · [How it works](#-how-it-works) · [Full guide](docs/GUIDE.md)
 
 </div>
 
-> 🦑 **New: Inkling 2 Mini on the same two P100s**, with an engine of its own (`ink2`): the whole model in VRAM, every sum
-> exact, ~97 tok/s writing with its DSpark drafter (15 % faster since 26 Nov), ~1,030 tok/s reading (5 % faster since 26 Nov, midday), a 256k or a 512k context and pictures; llama.cpp
-> did 13 / 143 on the same cards. **A chat keeps its place:** the next turn reads only its new messages (0.76 s to the first
-> byte instead of ~20 s on a 16k chat), other conversations wait in RAM, and **since 23 Nov such short reads are 18-22 %
-> faster** (128 new tokens in 336 ms instead of 409). **And since 23 Nov on one P100 too** ([`ink2_1c`](docs/INKLING2.md#one-p100-27--faster-writing-the-same-bits-26-nov-evening)): 49 tok/s
-> writing exactly since 26 Nov (40 before), 48 with a lossy option within 6 GB. **And since 24 Nov several chats at once** (test
-> builds [`ink2_tpb` / `ink2_pp`](docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)): 121-136 tok/s in all for 2-4 agents, 162-166 for 6,
-> every answer the same as alone. On `main` since 29 Nov: [what it is and how to run it](#-inkling-2-mini-an-engine-of-its-own).
+## 🏁 Engines and models at a glance
 
-> 🧪 **Tencent Hy4 flash on the same two P100s**, with an engine of its own: 27 tok/s writing, 337 tok/s reading (442
-> with f16 sums). A test build on branch [`hy4-test`](https://github.com/Megla123/Scream-P100/tree/hy4-test):
-> [what it is and how to run it](#-test-build-tencent-hy4-flash).
+Every number is from one machine: two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link. The figures are tok/s at
+temperature 0, one request at a time, with the MTP drafter and prompt lookup on. Each row ran the same kinds of test:
 
----
+- fresh answers;
+- code edits in a Python and a Markdown file;
+- one long prompt read at once, 36-39k tokens (Hy4: 14k).
 
-Scream P100 holds **two different engines**, and only the Flash-Next one comes from Strata:
+| Engine | Model | ✍️ Writing | ✏️ Edits (Py / Md) | 📖 Reading | Context | RAM | Answers |
+|---|---|---:|---:|---:|---|---|---|
+| 🆕 **`strata-split-2` · q35**<br>`MODEL=q35 bash build.sh` | [**Qwen4-35B-A3B**](docs/QWEN4-35B.md) · UD-Q4_K_XL<br>Alibaba, 35B MoE, 3B active | **121.2** | **230 / 241** | **1,594** | 768k | 64 GB | no lossy switch ¹ |
+| **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ² | 170.6 / 167.6 | 796 ² | 256k / 512k | small: the model is in VRAM | exact |
+| **`strata-split-2`**<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
+| | Qwen3.8-Flash-Next 125B · UD-Q4_K_XL<br>Unsloth | 55.5 | 67.6 / 71.5 | 958 | 512k | 96 GB, or 64 GB | exact |
+| | ⚠️ Qwen3.8-Flash-Next 125B · **fast** UD-Q4_K_XL<br>the Coder's experts, for code and English | 73.9 | 125.1 / 126.4 | 1,007 | 512k | 96 GB, or 32 GB | lossy |
+| | **Edge0-145B** · NVFP4<br>Edge0, Flash-Next with latent experts | 55.0 | 96.6 / 98.9 | 691 | 512k | 96 GB | exact |
+| 🧪 `engine-hy4`, branch [`hy4-test`](#-test-build-tencent-hy4-flash) | Tencent **Hy4 flash** · IQ3_XXS | 27-28 | 28-35 | 337-442 ³ | 64k | 96 GB | |
+| 🧪 `strata-split-2`, branch [`m40-2x`](#-test-build-two-tesla-m40-24-gb) | Flash-Next · IQ3_XXS on **2× Tesla M40 24 GB** | 45.7 | 62.9 / 66.7 | 420 | 256k | 32 GB | |
 
-| Engine | Models | Where it comes from |
-|---|---|---|
-| **`ink2`** (`engine-inkling2/`) | Inkling 2 Mini | **Not a Strata fork.** Written from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. No Strata code; llama.cpp only as a library for the tokenizer and the picture encoder (mtmd, on the CPU). |
-| **`strata-split-2`** (`engine/`) | Qwen3.8-Flash-Next, Edge0-145B | A port of [Strata](https://github.com/Niko1221/Strata)'s all-cards split engine (from [sFNX](https://github.com/johnfink8/sfnx)) to the P100, served by Strata v0.2.9's server. What is ours and what is Strata's: [docs/PROVENANCE.md](docs/PROVENANCE.md). |
+On the same two P100s, llama.cpp writes Qwen4-35B-A3B at 42 tok/s and reads at 554. It does Inkling 2 Mini at 13 and 143.
+Our setup before the split engine (Strata 0.2.9's layer split with our P100 kernels) wrote Flash-Next IQ3_S at 47-55 tok/s and read it at 620-650.
 
-The rest of this part is about the Flash-Next engine. `strata-split-2` runs on the **NVIDIA Tesla P100** (Pascal, sm_60),
-a card that engine was never built for. Both cards work on every layer at once, the experts that do not fit in VRAM stream in from RAM over PCIe,
-and two drafters (the model's own MTP layer and prompt lookup) let the cards check several tokens per step.
+¹ Qwen4-35B-A3B was measured at 125 W a card; at 185 W it reads at 1,767 tok/s. The Flash-Next UD-Q4_K_XL and Inkling rows
+ran at 185 W. Qwen4-35B-A3B's first tokens match llama.cpp's to a median KL of 0.0013. ([docs/QWEN4-35B.md](docs/QWEN4-35B.md))<br>
+² Inkling 2 Mini's own numbers: 97.2 tok/s writing on its 56-prompt set and 1,031 tok/s reading a 4k prompt. It also runs
+on one P100 at 49 tok/s, and 4-6 chats at once write 136-166 tok/s in all. ([docs/INKLING2.md](docs/INKLING2.md))<br>
+³ A 14,302-token prompt. With its f16 sums (`HY4_PF_F16=7`) it reads at 442.
 
-On the same two cards, our previous setup (Strata 0.2.9's layer-split engine with our P100 kernels, where one card
-waits while the other works) wrote at 47-55 tok/s and read long prompts at 620-650 tok/s. It writes at **66.5**
-and reads at about **1,000**.
+The engines come from three places:
+
+| Engine | Where it comes from |
+|---|---|
+| **`strata-split-2`** (`engine/`) | A port of [Strata](https://github.com/Niko1221/Strata)'s all-cards split engine (from [sFNX](https://github.com/johnfink8/sfnx)) to the P100, served by Strata v0.2.9's server. One source, two builds: Flash-Next's (`bash build.sh`) and Qwen4-35B-A3B's (`MODEL=q35 bash build.sh`). What is ours and what is Strata's: [docs/PROVENANCE.md](docs/PROVENANCE.md). |
+| **`ink2`** (`engine-inkling2/`) | **Not a Strata fork.** We wrote it from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. It uses llama.cpp only as a library, for the tokenizer and the picture encoder (mtmd, on the CPU). |
+| **`engine-hy4`** (branch `hy4-test`) | Also written from scratch, for Hy4's Engram tables, indexed sparse attention and latent experts, on the split engine's idea. |
+
+**Which one?**
+
+- **Qwen4-35B-A3B** is the fastest. All of its experts fit on the cards, it has the longest context, and it needs only 64 GB of RAM.
+- **Flash-Next 125B** is the biggest model. Its experts stream from RAM over PCIe, and it reads pictures.
+- **Inkling 2 Mini** runs on our own engine.
+  - The whole model sits in VRAM.
+  - It reads pictures.
+  - A chat's next turn starts in under a second.
+  - It runs on one card, or with several chats at once.
+
+The rest of this page is mostly about `strata-split-2`.
+
+- It runs on the **NVIDIA Tesla P100** (Pascal, sm_60), a card that Strata's engine was never built for.
+- Both cards work on every layer at once.
+- The experts that do not fit in VRAM stream in from RAM over PCIe.
+- Two drafters let the cards check several tokens per step: the model's own MTP layer, and prompt lookup.
 
 > *Why "Scream"?* Under full load, the fans cooling two P100s in a 2U server scream. The tokens come out fast anyway.
 
 ## ✨ Highlights
 
+- 🆕 **Qwen4-35B-A3B on the day it came out (4 Dec 2026):** the split engine built for its sizes, with every expert on the cards.
+  - **121 tok/s writing**, **230-241 on code edits** and **1,594 tok/s reading** at 125 W a card.
+  - A 768k context in 64 GB of RAM.
+  - llama.cpp does 42 / 554 on the same two cards.
+  - [What it is and how to run it](docs/QWEN4-35B.md).
 - 🦑 **Inkling 2 Mini on an engine of its own (`ink2`):** the whole model in VRAM, every sum exact, **97.2 tok/s writing,
   1,031 tok/s reading, ~100 tok/s on code edits**, 256k or 512k context, pictures, and a chat's next turn in 0.76 s. llama.cpp
   does 13.0 / 143 on the same two cards. [Numbers](#inkling-2-mini-ink2-on-the-same-two-cards) · [what it is](#-inkling-2-mini-an-engine-of-its-own).
-- 🧠 **Big MoE on old iron:** Qwen3.8-Flash-Next (IQ3_S or UD-Q4_K_XL) and Edge0-145B (6.6B active) on two 16 GB cards.
+- 🧠 **Big MoE on old iron:** Qwen3.8-Flash-Next 125B (IQ3_S or UD-Q4_K_XL) and Edge0-145B (6.6B active) on two 16 GB cards.
 - ⚡ **Fast drafting:** the MTP draft layer plus prompt lookup of up to 15 tokens. On IQ3_S with 96 GB of RAM, code and
   text edits run at over 100 tok/s.
 - 🎯 **Exact by default:** each step was checked against the build before it, with the same first-token logits (KL 0)
   and the same answers at temperature 0. A few kernel switches change only rounding. The lossy options
   (`FNX_ROUTE_PRIOR`, the Coder mask and the fast UD-Q4_K_XL profile) are off unless you set them.
 - 🔌 **No NVLink, no P2P:** plain PCIe. The cards exchange their sums through pinned host memory.
-- 🖼️ **Pictures, a 524,288-token context and an OpenAI-compatible API** through Strata v0.2.9's server.
+- 🖼️ **Pictures, contexts of 524,288 tokens (786,432 for Qwen4-35B-A3B) and an OpenAI-compatible API** through Strata v0.2.9's server.
 - 🧰 **Tools for your machine:** `tune/check.py` finds what limits it, and `tune/tune.py` measures the exact switches on it.
 
 ## 🚀 Quick start
 
-You need Linux, two Tesla P100 16 GB, 96 GB of RAM and CUDA 12 ([requirements](#-requirements)).
-`/data/flash-next` is any folder with about 95 GB free.
+You need Linux, two Tesla P100 16 GB and CUDA 12 ([requirements](#-requirements)). Each `/data/...` below is any folder.
+
+🆕 **Qwen4-35B-A3B** needs 64 GB of RAM and about 40 GB free ([guide](docs/QWEN4-35B.md)):
 
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
+MODEL=q35 bash build.sh                          # Qwen4-35B-A3B's engine, into build-q35/
+bash setup.sh /data/qwen4-35b --model qwen4_35b  # Strata v0.2.9, the model (36 GB), tokenizer, run config
+bash run.sh /data/qwen4-35b                      # OpenAI-compatible API on http://127.0.0.1:8080/v1 after about a minute
+```
+
+🦑 **Inkling 2 Mini** runs on its own engine ([guide](docs/INKLING2.md)):
+
+```bash
+bash engine-inkling2/build.sh && bash engine-inkling2/setup.sh /data/inkling2
+bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k
+```
+
+🧠 **Qwen3.8-Flash-Next 125B** (IQ3_S) needs 96 GB of RAM and about 95 GB free. The other files and modes are under
+[Models](#-models):
+
+```bash
 bash build.sh                    # the engine, about 20 minutes
 bash setup.sh /data/flash-next   # Strata v0.2.9, the model (85 GB), tokenizer, MTP layer, pictures, run config
 bash run.sh /data/flash-next     # OpenAI-compatible API on http://127.0.0.1:8080/v1 after about 5 minutes
@@ -201,6 +241,8 @@ Every number, including deep contexts, conversation reads and pictures, is in th
 | **Coder UD-Q4_K_XL, 32 GB** | **32 GB** + the model on an SSD (uses up to 22.5 GiB) | 512k | the Coder's, exact | `build.sh --32g`, then `setup.sh /data/flash-next-q4-coder-32 --models /data/flash-next-q4/models --model q4_k_xl --coder --ram 32` | none | The Coder mask on UD-Q4_K_XL without the fast profile's lossy switches, on the low-RAM engine: the Coder's answers of 96 GB bit for bit (KL 0). Pins 19.6 GiB, at most 22.5 GiB with the engine's own memory. Writing 50.1 tok/s, code edits 70-75, a 36k read 987; 45 of 45 functions, 26 of 26 edits, 16 of 16 English questions. As the Coder, worse outside code. [Details](docs/GUIDE.md#32-gb-of-ram). |
 | ⚠️ **Fast UD-Q4_K_XL** | 96 GB | 512k | ⚠️ lossy | `setup.sh /data/flash-next-q4-fast --models /data/flash-next-q4/models --model q4_k_xl --fast` | none | The UD-Q4_K_XL file with the Coder mask, `FNX_ROUTE_PRIOR=1.0` and `FNX_ONEHOP=2`: 1.4x fresh writing, 2x code edits. **Answers are worded differently** from the exact profile; in our 87 code, edit and English tasks it did about as well (four loads: 0, 0, 2 and 0 failed tasks, the exact profile 1), but it may ignore instructions in other languages and is not repeatable at temperature 0. For code and English. [Details and warning](docs/GUIDE.md#fast-ud-q4_k_xl). |
 | ⚠️ **Fast UD-Q4_K_XL, 32 GB** | **32 GB** + the model on an SSD (uses up to 22.5 GiB) | 512k | ⚠️ lossy | `build.sh --32g`, then `setup.sh /data/flash-next-q4-32 --models /data/flash-next-q4/models --model q4_k_xl --fast --ram 32` | none | The fast profile on a 32 GB machine, with an engine of its own (`build-32g/`; the other profiles' engine is not touched): no expert pinned in RAM, the ones the cards do not hold come from the model files through a 17 GiB RAM tier. About as fast as with 96 GB when writing, reads 17 % slower; 45 of 45 functions, 16 of 16 English questions. Pins 19.6 GiB. 1.4x the Coder profile's fresh writing on 32 GB, 1.7-1.9x its code edits. [Details](docs/GUIDE.md#32-gb-of-ram). |
+
+| 🆕 [Unsloth **Qwen4-35B-A3B UD-Q4_K_XL**](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **64 GB** | 768k | no lossy switch; KL 0.001 against llama.cpp | `MODEL=q35 bash build.sh`, then `setup.sh /data/qwen4-35b --model qwen4_35b` | 36 GB | A different model (35B, 3B active, 256 experts) with Flash-Next's architecture, on an engine build of its own. Every expert fits on the cards: 121 tok/s writing, 230-241 on edits, ~1,600 reading at 125 W. Pictures, with the encoder on the CPU. [Details](docs/QWEN4-35B.md). |
 
 ³ 28.8 GB of it is the IQ3_S's second shard: point `--models` at the IQ3_S folder to share it.
 
@@ -324,12 +366,12 @@ The build-by-build story, with the gain of each step, is in [docs/HISTORY.md](do
   compute capability 6.0 and refuses other cards. P40 and GTX 10x0 (sm_61) are not supported. Two Tesla M40 24 GB: only
   the [test build](#-test-build-two-tesla-m40-24-gb) on branch `m40-2x`.
 - **Above 4G Decoding** on in the BIOS, so each card gets its 16 GiB BAR1. The engine refuses a card without one.
-- **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or
+- **64 GB of RAM** for Qwen4-35B-A3B. For Flash-Next, **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or
   32 GB with UD-Q4_K_XL's 32 GB mode, the Coder's experts exact or the fast profile (lossy), model files on an SSD.
 - **CUDA 12.x** (CUDA 13 dropped sm_60) with a host compiler it accepts (CUDA 12.4: gcc 13 at most), CMake 3.22+,
   git and Python 3.10+. The driver must support both CUDA 12 and Pascal (the 580 branch is NVIDIA's last for Pascal).
-- **Disk:** about 95 GB for IQ3_S, 112 GB of files for UD-Q4_K_XL, and 87 GB for Edge0-145B (less when it shares the
-  IQ3_S shard).
+- **Disk:** about 40 GB for Qwen4-35B-A3B, 95 GB for IQ3_S, 112 GB of files for UD-Q4_K_XL, and 87 GB for Edge0-145B (less
+  when it shares the IQ3_S shard).
 - On Intel boards with VT-d, set **`iommu=pt`**: with translation on, our copies to the cards ran at 7.6-8 GB/s instead
   of about 12.
 
@@ -346,6 +388,7 @@ settles. What has and has not been tested is in [Known limitations](docs/GUIDE.m
 | [tune/README.md](tune/README.md) | `check.py` and `tune.py`: diagnose and tune your own machine |
 | [Branch `poc-4x-p100`](https://github.com/Megla123/Scream-P100/tree/poc-4x-p100/docs/POC-4X.md) | ⚠️ **Unverified proof of concept**, never run on four cards: a build for four P100 behind one PCIe switch (`build.sh --4x`) |
 | [Branch `m40-2x`](https://github.com/Megla123/Scream-P100/blob/m40-2x/docs/M40.md) | ⚠️ **Test build** for two Tesla M40 24 GB (sm_52), measured on one machine only: IQ3_XXS, 256k, 32 GB of RAM (`build.sh --m40`) |
+| [docs/QWEN4-35B.md](docs/QWEN4-35B.md) | 🆕 Alibaba's Qwen4-35B-A3B on the same two P100, the split engine built for its sizes (`MODEL=q35`), measured on one machine only: UD-Q4_K_XL with every expert on the cards, 121 tok/s writing, ~1,600 tok/s reading, 768k context, 64 GB of RAM |
 | [docs/INKLING2.md](docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~97 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
 | [Branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md) | ⚠️ **Test build** for Tencent Hy4 flash on the same two P100, an engine of its own, measured on one machine only: IQ3_XXS, 64k, 96 GB of RAM, 337 / 442 tok/s reading (`engine-hy4/`) |
 | [NOTICE.md](NOTICE.md) · [docs/PROVENANCE.md](docs/PROVENANCE.md) · [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) | What is ours and what is Strata's, file by file and line by line |
@@ -353,6 +396,22 @@ settles. What has and has not been tested is in [Known limitations](docs/GUIDE.m
 Our scripts and docs refer to sections as *(README, "Section")*. Those sections are now in [docs/GUIDE.md](docs/GUIDE.md).
 
 ## 📰 News
+
+- **4 Dec 2026:** 🆕 **Qwen4-35B-A3B, on the day it came out.** Alibaba's new 35B MoE has Flash-Next's architecture, only
+  smaller, so the split engine runs it in a build of its own (`MODEL=q35 bash build.sh`, `setup.sh --model qwen4_35b`).
+  - Unsloth's UD-Q4_K_XL fits on the two cards with every expert, so nothing streams over PCIe for a short context.
+  - On our two P100 at 125 W a card: **121 tok/s** fresh writing, **230 / 241** on code edits (Python / Markdown), **1,594**
+    tok/s reading a 36,406-token prompt (1,767 at 185 W). llama.cpp did 42 / 554 on the same cards.
+  - A 768k context. Deeper in one conversation, reading and writing slow down: at 529k tokens, a read runs at 1,136 tok/s
+    and writing at 84; at 748k, 888 and 73.
+  - New in the engine: Q6_K experts repacked into half blocks for Pascal's 48 KB of shared memory, the GGUF's merged
+    tensors read as their parts, the draft layer from the GGUF, and P100 attention kernels for 8 query heads a KV head.
+  - First tokens against llama.cpp: median KL 0.0013 on 16 prompts, the same first token in 16.
+  - Measured on one machine only: [docs/QWEN4-35B.md](docs/QWEN4-35B.md).
+  - **Later the same day:** pictures, by danieldiaspt ([#26](https://github.com/Megla123/Scream-P100/pull/26)):
+    Unsloth's projector, with the encoder on the CPU. They tested UD-IQ4_XS on their two P100; on ours, with UD-Q4_K_XL at
+    768k, 12 of 12 picture requests came back right and text speeds did not change. A 1920 x 1080 picture takes 12 to 36 s,
+    by the processor. [Details](docs/QWEN4-35B.md#pictures).
 
 - **3 Dec 2026:** 🤝 **A community port to AMD: the split engine on two Radeon Instinct MI25.** bicktwister's
   [Scream-GFX900](https://github.com/bicktwister/Scream-GFX900) builds `strata-split-2` for gfx900 (Vega 10) through HIP.

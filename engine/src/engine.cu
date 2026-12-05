@@ -113,6 +113,9 @@ void Engine::load_cvec() {
 }
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+    // FNX_DD_SYNC=1 (debugging, the Qwen4-35B port): windows run unrecorded with a sync of card 0 before every per-layer dump point
+    // (dump_dev), the dumps themselves dropped: a kernel fault then names the stage and layer it came before
+    if (env_flag("FNX_DD_SYNC")) dump = [](const std::string&, int, int, int, const std::vector<float>&) {};
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",

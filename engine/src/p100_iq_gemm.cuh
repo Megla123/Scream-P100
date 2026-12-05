@@ -152,9 +152,10 @@ template <> struct RunWords<29> { static constexpr int n = 3; };   // IQ1_M: the
 // d | m << 16 (Q5_1) or d (Q8_0), [9] the K-quant sub-block's scale | min << 8 (ggml get_scale_min_k4)
 template <> struct RunWords<12> { static constexpr int n = 10; };   // Q4_K
 template <> struct RunWords<13> { static constexpr int n = 10; };   // Q5_K
+template <> struct RunWords<46> { static constexpr int n = 10; };   // Q6_K half block (Qwen4-35B): [0..7] the run's 32 values one a byte (q, 0..63), [8] d, [9] its two scales
 template <> struct RunWords<7> { static constexpr int n = 9; };     // Q5_1
 template <> struct RunWords<8> { static constexpr int n = 9; };     // Q8_0
-template <int TY> inline constexpr bool kQX = TY == 12 || TY == 13 || TY == 7 || TY == 8;
+template <int TY> inline constexpr bool kQX = TY == 12 || TY == 13 || TY == 46 || TY == 7 || TY == 8;
 #define P100_U32(p, off) (P100_U16(p, off) | (P100_U16(p, (off) + 2) << 16))
 // bit b of the low nibble of x to bit 4 of byte b
 __device__ __forceinline__ uint32_t kq_spread4(uint32_t x) { return ((x & 1u) << 4) | ((x & 2u) << 11) | ((x & 4u) << 18) | ((x & 8u) << 25); }
@@ -176,6 +177,13 @@ __device__ __forceinline__ void kq_words(const uint8_t* x, const int ib, uint32_
         if (ib < 4) s = q[ib] & 63, m = q[ib + 4] & 63;
         else s = (q[ib + 4] & 15) | ((q[ib - 4] >> 6) << 4), m = (q[ib + 4] >> 4) | ((q[ib] >> 6) << 4);
         w[9] = s | (m << 8);
+    } else if constexpr (TY == 46) {   // Q6_K half block [ql 64 | qh 32 | scales 8 | d]: run ib = quarter ib (dequantize_row_q6_K's y[l + 32 ib])
+        const int ql = 32 * (ib & 1), nsh = 4 * (ib >> 1), hsh = 2 * ib;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            w[k] = ((P100_U32(x, ql + 4 * k) >> nsh) & 0x0F0F0F0Fu) | (((P100_U32(x, 64 + 4 * k) >> hsh) & 0x03030303u) << 4);
+        w[8] = P100_U16(x, 104);
+        w[9] = P100_U16(x, 96 + 2 * ib);   // int8 scales of values 0-15 (low byte) and 16-31
     } else if constexpr (TY == 7) {
         const uint32_t qh = P100_U32(x, 4);
 #pragma unroll
@@ -203,6 +211,16 @@ __device__ __forceinline__ void kq_finish(const uint32_t (&w)[RunWords<TY>::n], 
         for (int j = 0; j < 4; ++j)
             out[j] = make_uint4(as_u32(__hfma2(kq_h2(w[2 * j], 0x4140u), a, b)), as_u32(__hfma2(kq_h2(w[2 * j], 0x4342u), a, b)),
                                 as_u32(__hfma2(kq_h2(w[2 * j + 1], 0x4140u), a, b)), as_u32(__hfma2(kq_h2(w[2 * j + 1], 0x4342u), a, b)));
+    } else if constexpr (TY == 46) {   // Q6_K: d sc (q - 32), q - 32 exact in f16, a scale a 16 values (out[0..1] the first, out[2..3] the second)
+        const float d = h2f(uint16_t(w[8]));
+        const half2 a0 = dup_f(d * float(int8_t(w[9] & 255u))), a1 = dup_f(d * float(int8_t((w[9] >> 8) & 255u)));
+        const half2 o = as_half2(0x50005000u);   // 32
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const half2 a = j < 2 ? a0 : a1;
+            out[j] = make_uint4(as_u32(__hmul2(__hsub2(kq_h2(w[2 * j], 0x4140u), o), a)), as_u32(__hmul2(__hsub2(kq_h2(w[2 * j], 0x4342u), o), a)),
+                                as_u32(__hmul2(__hsub2(kq_h2(w[2 * j + 1], 0x4140u), o), a)), as_u32(__hmul2(__hsub2(kq_h2(w[2 * j + 1], 0x4342u), o), a)));
+        }
     } else if constexpr (TY == 7) {   // d q + m
         const half2 a = dup_u16(w[8] & 0xffffu), b = dup_u16(w[8] >> 16);
 #pragma unroll
@@ -225,6 +243,8 @@ template <int TY>
 __device__ __forceinline__ void run_load(const uint8_t* __restrict__ row, const int run, uint32_t (&w)[RunWords<TY>::n]) {
     if constexpr (TY == 12 || TY == 13) {   // q4x_patch.py
         kq_words<TY>(row + (run >> 3) * (TY == 12 ? 144 : 176), run & 7, w);
+    } else if constexpr (TY == 46) {   // Q6_K half blocks: 4 runs each
+        kq_words<TY>(row + (run >> 2) * 106, run & 3, w);
     } else if constexpr (TY == 7 || TY == 8) {
         kq_words<TY>(row + run * (TY == 7 ? 24 : 34), 0, w);
     } else if constexpr (TY == 18) {   // IQ3_XXS
@@ -461,14 +481,16 @@ __global__ void gemm_kernel(Args a) {
 // ---- gemm4: a lane owns a row.  A warp reading 2-byte fields of 32 different rows fetches a cache line for each: 47 times the traffic of the
 // weights, which on the card's L2 costs as much as the products.  So a lane first reads its row's next IQ block with aligned 16-byte loads into
 // shared memory (the bytes in flight, one round trip) and decodes from there.
-template <int TY> inline constexpr int kSU = TY == 12 ? 10 : TY == 13 ? 12 : TY == 7 ? 7 : TY == 8 ? 10 : TY == 23 ? 10 : TY == 18 || TY == 21 ? 8 : TY == 22 ? 7 : TY == 20 || TY == 2 || TY == 40 ? 6 : TY == 16 || TY == 29 ? 5 : 4;
-template <int TY> inline constexpr int kRunsGr = TY == 20 || TY == 2 || TY == 42 || TY == 7 || TY == 8 || TY == 40 ? 4 : 8;
-template <int TY> inline constexpr int kGrBytes = TY == 12 ? 144 : TY == 13 ? 176 : TY == 7 ? 96 : TY == 8 ? 136 : TY == 18 ? 98 : TY == 21 ? 110 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 20 || TY == 2 || TY == 40 ? 72 : TY == 16 ? 66 : TY == 29 ? 56 : 36;
+template <int TY> inline constexpr int kSU = TY == 12 ? 10 : TY == 13 ? 12 : TY == 46 ? 8 : TY == 7 ? 7 : TY == 8 ? 10 : TY == 23 ? 10 : TY == 18 || TY == 21 ? 8 : TY == 22 ? 7 : TY == 20 || TY == 2 || TY == 40 ? 6 : TY == 16 || TY == 29 ? 5 : 4;
+template <int TY> inline constexpr int kRunsGr = TY == 20 || TY == 2 || TY == 42 || TY == 7 || TY == 8 || TY == 40 || TY == 46 ? 4 : 8;
+template <int TY> inline constexpr int kGrBytes = TY == 12 ? 144 : TY == 13 ? 176 : TY == 46 ? 106 : TY == 7 ? 96 : TY == 8 ? 136 : TY == 18 ? 98 : TY == 21 ? 110 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 20 || TY == 2 || TY == 40 ? 72 : TY == 16 ? 66 : TY == 29 ? 56 : 36;
 
 template <int TY>
 __device__ __forceinline__ void run_load_s(const uint8_t* p, const int run, uint32_t (&w)[RunWords<TY>::n]) {
     if constexpr (TY == 12 || TY == 13) {   // q4x_patch.py: a group is one super-block
         kq_words<TY>(p, run & 7, w);
+    } else if constexpr (TY == 46) {   // a Q6_K half block
+        kq_words<TY>(p, run & 3, w);
     } else if constexpr (TY == 7 || TY == 8) {   // four blocks
         kq_words<TY>(p + (run & 3) * (TY == 7 ? 24 : 34), 0, w);
     } else if constexpr (TY == 18) {
@@ -549,6 +571,7 @@ template <> struct TabU<29> { static constexpr int n = 8; };     // IQ1_M: its 6
 // q4x_patch.py: no tables, and none of their room either: Q8_0's 256-lane job kernels (down's mode 5) need exactly Pascal's 48 KiB
 template <> struct TabU<12> { static constexpr int n = 0; };
 template <> struct TabU<13> { static constexpr int n = 0; };
+template <> struct TabU<46> { static constexpr int n = 0; };
 template <> struct TabU<7> { static constexpr int n = 0; };
 template <> struct TabU<8> { static constexpr int n = 0; };
 

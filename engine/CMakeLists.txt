@@ -61,6 +61,17 @@ elseif(NOT STRATA_SPLIT_ARCH)
   endif()
 endif()
 
+# the model a build is for: fnx (Qwen3.8-Flash-Next, the default) or q35 (Qwen4-35B-A3B, src/model.hpp's second geometry;
+# VODNIK-qwen4-35b.md). One geometry a binary: model.hpp refuses a build without FNX_Q35
+set(SCREAM_MODEL "fnx" CACHE STRING "the model the engine is built for: fnx or q35")
+if(SCREAM_MODEL STREQUAL "q35")
+  set(_fnx_q35 1)
+elseif(SCREAM_MODEL STREQUAL "fnx")
+  set(_fnx_q35 0)
+else()
+  message(FATAL_ERROR "SCREAM_MODEL: fnx or q35, not ${SCREAM_MODEL}")
+endif()
+
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/elastic.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/p100_moe.cu ${_sp}/src/engine.cu
@@ -102,7 +113,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
     # HIP: src/hip first (cuda.h, mma.h stand-ins), the force-included fnx_hip.h after the tree's cuda_runtime.h shim
     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda
                                ${STRATA_GGML_DIR}/ggml/src ${STRATA_GGML_DIR}/ggml/include)
-    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1 GGML_USE_HIP=1
+    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_HIP=1 GGML_USE_HIP=1
                                FNX_DIR="${_sp}")
     target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
     target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
@@ -113,7 +124,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   endif()
   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
                              ${STRATA_GGML_DIR}/ggml/include)
-  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
                              FNX_DIR="${_sp}")
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
@@ -132,7 +143,7 @@ if(STRATA_BUILD_TESTS)
   foreach(_tt batch_plan_test pf_ring_plan_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test stop_iso_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
-    target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
+    target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_Q35=${_fnx_q35})
     target_compile_features(split_${_tt} PRIVATE cxx_std_17)
     set_target_properties(split_${_tt} PROPERTIES CUDA_ARCHITECTURES OFF)
     find_package(Threads REQUIRED)
@@ -156,7 +167,7 @@ if(STRATA_BUILD_TESTS)
   # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
   add_executable(split_convert_dump ${_sp}/tools/convert_dump.cpp ${_sp}/src/gguf.cpp)
   target_include_directories(split_convert_dump PRIVATE ${_sp}/src ${_sp}/tools)
-  target_compile_definitions(split_convert_dump PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
+  target_compile_definitions(split_convert_dump PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_Q35=${_fnx_q35})
   target_compile_features(split_convert_dump PRIVATE cxx_std_17)
   set_target_properties(split_convert_dump PROPERTIES CUDA_ARCHITECTURES OFF)
   target_link_libraries(split_convert_dump PRIVATE Threads::Threads)
@@ -164,7 +175,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(split_moe_tile_test ${_sp}/tools/moe_tile_test.cu ${_sp}/src/gguf.cpp)
   target_include_directories(split_moe_tile_test PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
                              ${STRATA_GGML_DIR}/ggml/include)
-  target_compile_definitions(split_moe_tile_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0)
+  target_compile_definitions(split_moe_tile_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35})
   target_compile_options(split_moe_tile_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(split_moe_tile_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
   target_link_libraries(split_moe_tile_test PRIVATE Threads::Threads)
@@ -175,7 +186,7 @@ if(STRATA_BUILD_TESTS)
   set_source_files_properties(${_sp}/tools/fnx_run.cpp PROPERTIES LANGUAGE CUDA)
   target_include_directories(split_fnx_run PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
                              ${STRATA_GGML_DIR}/ggml/include)
-  target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_DIR="${_sp}")
+  target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_DIR="${_sp}")
   target_compile_options(split_fnx_run PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(split_fnx_run PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
   find_package(CUDAToolkit REQUIRED)
@@ -185,7 +196,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(split_cpu_exact_gpu_test ${_sp_run_src} ${_sp}/tools/cpu_exact_gpu_test.cu ${_sp_kparts})
   target_include_directories(split_cpu_exact_gpu_test PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
                              ${STRATA_GGML_DIR}/ggml/include)
-  target_compile_definitions(split_cpu_exact_gpu_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_DIR="${_sp}")
+  target_compile_definitions(split_cpu_exact_gpu_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_DIR="${_sp}")
   target_compile_options(split_cpu_exact_gpu_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(split_cpu_exact_gpu_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17
                         CUDA_RUNTIME_LIBRARY Shared)

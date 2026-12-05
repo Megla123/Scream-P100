@@ -41,6 +41,15 @@ __device__ __forceinline__ void run_words(const uint32_t (&W)[kGrW<TY>], uint32_
         w[8] = g16<0>(W) | (g16<2>(W) << 16);
         if constexpr (IB < 4) w[9] = (g8<4 + IB>(W) & 63u) | ((g8<8 + IB>(W) & 63u) << 8);
         else w[9] = ((g8<8 + IB>(W) & 15u) | ((g8<IB>(W) >> 6) << 4)) | (((g8<8 + IB>(W) >> 4) | ((g8<4 + IB>(W) >> 6) << 4)) << 8);
+    } else if constexpr (TY == 46) {   // Q6_K half block: ql[64], qh[32], scales[8], d; run IB = quarter IB
+        constexpr int QL = 32 * (IB & 1), NSH = 4 * (IB >> 1), QH = 64, HSH = 2 * IB;
+#define P100_K6(k) \
+        w[k] = (((g16<QL + 4 * k>(W) | (g16<QL + 4 * k + 2>(W) << 16)) >> NSH) & 0x0F0F0F0Fu) | \
+               ((((g16<QH + 4 * k>(W) | (g16<QH + 4 * k + 2>(W) << 16)) >> HSH) & 0x03030303u) << 4);
+        P100_K6(0) P100_K6(1) P100_K6(2) P100_K6(3) P100_K6(4) P100_K6(5) P100_K6(6) P100_K6(7)
+#undef P100_K6
+        w[8] = g16<104>(W);
+        w[9] = g16<96 + 2 * IB>(W);
     } else if constexpr (TY == 7) {   // Q5_1: blocks of d, m, qh, qs[16]
         constexpr int B = 24 * IB;
         const uint32_t qh = g16<B + 4>(W) | (g16<B + 6>(W) << 16);
@@ -388,6 +397,24 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
             return;
         }
     }
+    // FNX_ROWS_G1=4 or 8 (Qwen4-35B, 4 Dec 2026): phases 0 and 1 in blocks of 128 threads with the lanes a row chosen by its length: a long
+    // row (K >= 1024, gate|up) takes G1 lanes, a row of one group (K <= 256: Qwen4-35B's K-quant down, a card's 256 of 512 values) one.
+    // By type alone (kRowG) a Q5_K down row took 2 lanes of which one had nothing, and the gate|up launch had ~32 blocks for 56 SMs.
+    // Tables (IQ types) keep their launch: these instantiations are for the table-free types
+    static const int g1 = [] {
+        const char* e = std::getenv("FNX_ROWS_G1");
+        const int v = e ? std::atoi(e) : 0;
+        if (v != 0 && v != 4 && v != 8) throw std::runtime_error("FNX_ROWS_G1: 0, 4 or 8 lanes a gate|up row");
+        return v;
+    }();
+    if constexpr (TabU<TY>::n == 0) {
+        if (g1 && a.phase != 2) {
+            if (a.K <= 256) rows_launch_bt<TY, 128, 1>(a, T, njobs_cap, s);
+            else if (a.K < 1024 || g1 == 4) rows_launch_bt<TY, 128, 4>(a, T, njobs_cap, s);
+            else rows_launch_bt<TY, 128, 8>(a, T, njobs_cap, s);
+            return;
+        }
+    }
     const int bt = a.phase == 2 ? bt2 : bt1;
     if (bt == 64) rows_launch_bt<TY, 64>(a, T, njobs_cap, s);
     else if (bt == 128) rows_launch_bt<TY, 128>(a, T, njobs_cap, s);
@@ -450,6 +477,7 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
         case T_IQ1_M: rows_launch<29>(a, T, njobs_cap, s); break;
         case T_Q4_K: rows_launch<12>(a, T, njobs_cap, s); break;   // q4x_patch.py
         case T_Q5_K: rows_launch<13>(a, T, njobs_cap, s); break;
+        case T_Q6_KH: rows_launch<46>(a, T, njobs_cap, s); break;   // Qwen4-35B (Q6_K half blocks)
         case T_Q5_1: rows_launch<7>(a, T, njobs_cap, s); break;
         case T_Q8_0: rows_launch<8>(a, T, njobs_cap, s); break;
         default: throw std::runtime_error("p100 moe rows: expert type " + std::to_string(A.type) + " not handled");

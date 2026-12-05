@@ -3,10 +3,12 @@
 #
 #   DATA/strata-v0.2.9    Strata's server and tools at v0.2.9, with their Python environment (.venv)
 #   DATA/models           the model's two IQ3_S shards (or with --model q4_k_xl the four UD-Q4_K_XL parts, or with --model edge0
-#                         Edge0's four files in edge0-145b/ and the IQ3_S's second shard) and the picture projector (85 GB,
-#                         112 GB, or 87 GB), checked against SHA-256
+#                         Edge0's four files in edge0-145b/ and the IQ3_S's second shard, or with --model qwen4_35b
+#                         Qwen4-35B-A3B's two UD-Q4_K_XL shards) and the picture projector (85 GB, 112 GB, 87 GB, or 36 GB
+#                         without one), checked against SHA-256
 #   DATA/prep/tokenizer   the tokenizer folder, from the GGUF's metadata (Strata's tools/strata_tokenizer.py)
-#   DATA/prep/mtp-rt      the MTP draft layer: 5.2 GB read from Qwen's checkpoint and packed (Strata's tools/mtp_*.py)
+#   DATA/prep/mtp-rt      the MTP draft layer: 5.2 GB read from Qwen's checkpoint and packed (Strata's tools/mtp_*.py); not for
+#                         Qwen4-35B-A3B, whose draft layer is in its GGUF
 #   DATA/strata-v0.2.9/build-vision/bin/strata-vision   the picture encoder (not with --no-pictures)
 #   DATA/profile.json     the run config (profile/fill_profile.py); an existing one is kept
 #
@@ -18,6 +20,7 @@
 #   bash setup.sh /data/flash-next --ram 64                   # a machine with 64 GB of RAM (README, "64 GB of RAM")
 #   bash setup.sh /data/flash-next-q4 --model q4_k_xl         # Unsloth's UD-Q4_K_XL (README, "Unsloth's UD-Q4_K_XL")
 #   bash setup.sh /data/edge0 --model edge0                   # Edge0's Edge0-145B-NVFP4 (README, "Edge0-145B")
+#   bash setup.sh /data/qwen4-35b --model qwen4_35b           # Qwen4-35B-A3B, Unsloth's UD-Q4_K_XL (docs/QWEN4-35B.md)
 #   bash setup.sh /data/flash-next-coder --models /data/flash-next/models --coder   # the Coder's experts only (README, "Coder")
 #   bash setup.sh /data/flash-next-q4-fast --models /data/flash-next-q4/models --model q4_k_xl --fast   # the fast UD-Q4_K_XL, lossy
 #   bash setup.sh /data/flash-next-q4-32 --models /data/flash-next-q4/models --model q4_k_xl --fast --ram 32   # the same with 32 GB of RAM
@@ -26,7 +29,9 @@
 #
 # Options:
 #   --model M        iq3_s (default): ISTA-DASLab's GSQ-RCO IQ3_S; q4_k_xl: Unsloth's UD-Q4_K_XL (512k, needs 96 GB of RAM, or
-#                    64 GB with --ram 64); edge0: Edge0's Edge0-145B-NVFP4 (512k, needs 96 GB of RAM)
+#                    64 GB with --ram 64); edge0: Edge0's Edge0-145B-NVFP4 (512k, needs 96 GB of RAM); qwen4_35b: Qwen4-35B-A3B,
+#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; an engine of its own: run 'MODEL=q35 bash build.sh' first; of the
+#                    options below that change the profile only --no-pictures; docs/QWEN4-35B.md)
 #   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
 #   --strata DIR     an existing Strata checkout at v0.2.9 instead of DATA/strata-v0.2.9
 #   --no-pictures    no projector download, no encoder build, a profile without pictures
@@ -69,17 +74,21 @@ STRATA_COMMIT=c62d5e3a15b40ea51c96aae9e8d36928965f53ab
 ISTA=https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09   # Strata's pin
 UNSLOTH=https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/084c631ac221016019d6e0a863afe92d90edd3b0/UD-Q4_K_XL
 EDGE0=https://huggingface.co/Edge0/Edge0-145B-NVFP4/resolve/cf9b3679e7da201a658a694e1730607193f2b032
+QWEN4=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL
 IQ3_S=(Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf)
 Q4_K_XL=(Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf
          Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf)
 # Edge0: the skeleton GGUF (dense layers, router, tokenizer), the latent experts (NVFP4), D/U (Q8_0) and the experts' groups; its
 # lookup table is the IQ3_S's second shard (the same table)
 EDGE0_FILES=(edge0-145b/model-skeleton.gguf edge0-145b/experts.bin edge0-145b/latent_dense_q8.bin edge0-145b/labels.bin)
+QWEN4_FILES=(Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf)
 MMPROJ=mmproj-Qwen3.8-Flash-Next-BF16.gguf   # ISTA-DASLab's projector, also for UD-Q4_K_XL and Edge0 (ours runs it with all three)
+QWEN4_MMPROJ=mmproj-F16.gguf   # Unsloth's projector, from Qwen4-35B-A3B's repository (the revision of QWEN4)
 declare -A SIZE=([${IQ3_S[0]}]=54817524224 [${IQ3_S[1]}]=28800138432
                  [${Q4_K_XL[0]}]=10946618 [${Q4_K_XL[1]}]=49720539552 [${Q4_K_XL[2]}]=32803030176 [${Q4_K_XL[3]}]=28800138432
                  [${EDGE0_FILES[0]}]=5991569248 [${EDGE0_FILES[1]}]=47563800576 [${EDGE0_FILES[2]}]=3743416320 [${EDGE0_FILES[3]}]=98304
-                 [$MMPROJ]=907543008)
+                 [${QWEN4_FILES[0]}]=24719106144 [${QWEN4_FILES[1]}]=11520258240
+                 [$MMPROJ]=907543008 [$QWEN4_MMPROJ]=899283200)
 declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3
                 [${IQ3_S[1]}]=316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113
                 [${Q4_K_XL[0]}]=acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858
@@ -90,22 +99,26 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
                 [${EDGE0_FILES[1]}]=a39b0c127983b85d07326c8bad49260d6b475293b46e4166428c91a765ee593a
                 [${EDGE0_FILES[2]}]=fbb25caaa0dcf45ef62f1a4945dcf98a53a166934a3b461b166fbafa831d87ca
                 [${EDGE0_FILES[3]}]=ce9b4a20b92c5c866e65d84a3884c104986522471cf11cc5f797a153affbcc06
-                [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0)
+                [${QWEN4_FILES[0]}]=c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
+                [${QWEN4_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+                [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
+                [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
 
-[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--check]"
+[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 CODER=0 FAST=0 CHECK=0 GPU=''
+MODEL=iq3_s MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU=''
 while [ $# -gt 0 ]; do
   case "$1" in
-    --model) MODEL=${2:?--model iq3_s, q4_k_xl or edge0}; case "$MODEL" in iq3_s|q4_k_xl|edge0) ;; *) die "--model: iq3_s, q4_k_xl or edge0" ;; esac; shift 2 ;;
+    --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
+             case "$MODEL" in iq3_s|q4_k_xl|edge0|qwen4_35b) ;; *) die "--model: iq3_s, q4_k_xl, edge0 or qwen4_35b" ;; esac; shift 2 ;;
     --models) MODELS=${2:?--models DIR}; shift 2 ;;
     --strata) STRATA=${2:?--strata DIR}; shift 2 ;;
     --no-pictures) PICTURES=0; shift ;;
     --pictures-gpu) PICTURES_GPU=1; shift ;;
     --cpu-experts) CPU_EXPERTS=1; shift ;;
     --route-prior) PRIOR=${2:?--route-prior X}; shift 2 ;;
-    --ram) RAM=${2:?--ram 96, 64 or 32}; [ "$RAM" = 96 ] || [ "$RAM" = 64 ] || [ "$RAM" = 32 ] || die "--ram: 96, 64 or 32"; shift 2 ;;
+    --ram) RAM=${2:?--ram 96, 64 or 32}; RAM_SET=1; [ "$RAM" = 96 ] || [ "$RAM" = 64 ] || [ "$RAM" = 32 ] || die "--ram: 96, 64 or 32"; shift 2 ;;
     --coder) CODER=1; shift ;;
     --fast) FAST=1; shift ;;
     --gpu) GPU=${2:?--gpu A,B}; echo "$GPU" | grep -Eq '^[0-9]+,[0-9]+$' && [ "${GPU%,*}" != "${GPU#*,}" ] ||
@@ -125,6 +138,10 @@ done
 [ "$PICTURES_GPU" = 0 ] || [ "$RAM" = 96 ] || die "--pictures-gpu: the default 96 GB mode only (docs/GUIDE.md, \"Pictures on a card\")"
 [ "$FAST" = 0 ] || [ "$MODEL" = q4_k_xl ] || die "--fast: only with --model q4_k_xl (the settings were measured on UD-Q4_K_XL only)"
 [ "$FAST" = 0 ] || [ "$PRIOR" = 0 ] || die "--fast sets FNX_ROUTE_PRIOR=1.0 itself: leave --route-prior out"
+if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
+  [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
+    die "--model qwen4_35b: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"
+fi
 abspath() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 DATA=$(abspath "$DATA")
 MODELS=$(abspath "${MODELS:-$DATA/models}")
@@ -134,18 +151,25 @@ EXE=$HERE/build/split/strata-split-2
 BUILD_CMD="bash build.sh"
 if [ "$RAM" = 32 ] || { [ "$RAM" = 64 ] && [ "$MODEL" = q4_k_xl ]; }; then   # the low-RAM engine
   EXE=$HERE/build-32g/split/strata-split-2; BUILD_CMD="bash build.sh --32g"
+elif [ "$MODEL" = qwen4_35b ]; then   # Qwen4-35B-A3B's geometry is compiled in: its own build
+  EXE=$HERE/build-q35/split/strata-split-2; BUILD_CMD="MODEL=q35 bash build.sh"
 fi
 GG=$HERE/third_party/llama.cpp
-declare -A URL=([$MMPROJ]=$ISTA/$MMPROJ)
+declare -A URL=([$MMPROJ]=$ISTA/$MMPROJ [$QWEN4_MMPROJ]=${QWEN4%/*}/$QWEN4_MMPROJ)
 for f in "${IQ3_S[@]}"; do URL[$f]=$ISTA/IQ3_S/$f; done   # the shards sit in the IQ3_S folder at this revision (found by Kenzu)
 for f in "${Q4_K_XL[@]}"; do URL[$f]=$UNSLOTH/$f; done
 for f in "${EDGE0_FILES[@]}"; do URL[$f]=$EDGE0/${f#edge0-145b/}; done
+for f in "${QWEN4_FILES[@]}"; do URL[$f]=$QWEN4/$f; done
 case $MODEL in
   iq3_s) NEEDED=("${IQ3_S[@]}") ;;
   q4_k_xl) NEEDED=("${Q4_K_XL[@]}") ;;
   edge0) NEEDED=("${EDGE0_FILES[@]}" "${IQ3_S[1]}") ;;   # the skeleton first: the tokenizer comes from it
+  qwen4_35b) NEEDED=("${QWEN4_FILES[@]}") ;;
 esac
+NEXTN=0   # the draft layer inside the model's GGUF (Qwen4-35B-A3B's blk.40), not prepared from Qwen's checkpoint
+[ "$MODEL" = qwen4_35b ] && NEXTN=1
 SHARD1=${NEEDED[0]}
+[ "$MODEL" = qwen4_35b ] && MMPROJ=$QWEN4_MMPROJ
 [ "$PICTURES" = 1 ] && NEEDED+=("$MMPROJ")
 TODO=0
 todo() { TODO=$((TODO + 1)); say "to do: $*"; }
@@ -199,7 +223,11 @@ else
   say "WARNING: no nvidia-smi; the profile names cards 0,1"
 fi
 mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576)}' /proc/meminfo)
-if [ "$RAM" = 96 ] && [ "$MODEL" = q4_k_xl ] && [ "$mem_gib" -lt 88 ]; then
+if [ "$MODEL" = qwen4_35b ] && [ "$mem_gib" -lt 60 ]; then
+  say "WARNING: $mem_gib GiB of RAM; Qwen4-35B-A3B's profile needs 64 GB (about 40 GiB once loaded)"
+elif [ "$MODEL" = qwen4_35b ]; then
+  ok "$mem_gib GiB of RAM"
+elif [ "$RAM" = 96 ] && [ "$MODEL" = q4_k_xl ] && [ "$mem_gib" -lt 88 ]; then
   say "WARNING: $mem_gib GiB of RAM; this profile needs 96 GB; with 64 GB use --ram 64 (with --coder or --fast: --ram 32)"
 elif [ "$RAM" = 96 ] && [ "$MODEL" != iq3_s ] && [ "$mem_gib" -lt 88 ]; then
   say "WARNING: $mem_gib GiB of RAM; this model needs 96 GB; with 64 GB use the IQ3_S file and --ram 64"
@@ -219,8 +247,10 @@ for f in "${NEEDED[@]}"; do
   have=$(stat -L -c %s "$MODELS/$f" 2>/dev/null || stat -L -c %s "$MODELS/$f.part" 2>/dev/null || echo 0)
   need=$((need + ${SIZE[$f]} - have))
 done
-[ -f "$PREP/mtp-rt/experts.bin" ] || need=$((need + 7 * 1024 * 1024 * 1024))
-[ -f "$PREP/mtp-rt/experts-q4_0.bin" ] || need=$((need + 2 * 1024 * 1024 * 1024))
+if [ "$NEXTN" = 0 ]; then
+  [ -f "$PREP/mtp-rt/experts.bin" ] || need=$((need + 7 * 1024 * 1024 * 1024))
+  [ -f "$PREP/mtp-rt/experts-q4_0.bin" ] || need=$((need + 2 * 1024 * 1024 * 1024))
+fi
 avail_on() { local d=$1; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; df -Pk "$d" | awk 'NR == 2 {print $4 * 1024}'; }
 if [ "$need" -gt 0 ]; then
   for d in "$MODELS" "$PREP"; do
@@ -249,6 +279,17 @@ fi
 if strata_ok; then
   head=$(git -C "$STRATA" rev-parse HEAD)
   [ "$head" = "$STRATA_COMMIT" ] || die "$STRATA is at $head, not Strata $STRATA_TAG ($STRATA_COMMIT)"
+fi
+# Qwen4-35B-A3B's chat template and reasoning-effort words in Strata's server (engine-q35/serve_qwen4.py: behind the config's
+# "family": "qwen4", so the same checkout still serves Flash-Next as before), and its pre-tokenizer in the picture encoder
+if [ "$MODEL" = qwen4_35b ]; then
+  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h"; then
+    ok "Strata's server knows Qwen4"
+  elif [ "$CHECK" = 1 ]; then
+    todo "teach Strata's server Qwen4's template (engine-q35/serve_qwen4.py)"
+  else
+    python3 "$HERE/engine-q35/serve_qwen4.py" "$STRATA"
+  fi
 fi
 
 # ------------------------------------------------------------------ the model files
@@ -303,7 +344,9 @@ else
   run_tool tools/strata_tokenizer.py --gguf "$MODELS/$SHARD1" --out "$PREP"
 fi
 
-if [ -f "$PREP/mtp-rt/dense.bin" ] && [ -f "$PREP/mtp-rt/dense.txt" ] && [ -f "$PREP/mtp-rt/experts.bin" ]; then
+if [ "$NEXTN" = 1 ]; then
+  ok "MTP draft layer: in the model's GGUF"
+elif [ -f "$PREP/mtp-rt/dense.bin" ] && [ -f "$PREP/mtp-rt/dense.txt" ] && [ -f "$PREP/mtp-rt/experts.bin" ]; then
   ok "MTP draft layer at $PREP/mtp-rt"
 elif [ "$CHECK" = 1 ]; then
   todo "the MTP draft layer $PREP/mtp-rt (5.2 GB from Qwen's checkpoint)"
@@ -324,7 +367,9 @@ else
 fi
 # its experts as Q4_0 from the BF16 tensors (scripts/mtp_q4.py; the UD-Q4_K_XL profiles use them: writing +10 %, the same
 # answers): the expert tensors are fetched again if mtp-bf16 is gone
-if [ -f "$PREP/mtp-rt/experts-q4_0.bin" ]; then
+if [ "$NEXTN" = 1 ]; then
+  :
+elif [ -f "$PREP/mtp-rt/experts-q4_0.bin" ]; then
   ok "Q4_0 draft experts at $PREP/mtp-rt/experts-q4_0.bin"
 elif [ "$CHECK" = 1 ]; then
   todo "the Q4_0 draft experts $PREP/mtp-rt/experts-q4_0.bin (5 GB from Qwen's checkpoint unless $PREP/mtp-bf16 is there)"
@@ -343,7 +388,7 @@ fi
 VISION=$STRATA/build-vision/bin/strata-vision
 if [ "$PICTURES" = 0 ]; then
   ok "no pictures"
-elif [ -x "$VISION" ]; then
+elif [ -x "$VISION" ] && ! [ "$STRATA/tools/vision/gguf_meta.h" -nt "$VISION" ]; then   # newer: patched since, build again
   ok "picture encoder at $VISION"
 elif [ "$CHECK" = 1 ]; then
   todo "build the picture encoder $VISION"
@@ -378,7 +423,9 @@ else
   coder=()
   [ "$CODER" = 1 ] && coder=(--coder)
   [ "$FAST" = 1 ] && coder+=(--fast)
-  python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$PREP/mtp-rt" --tokenizer "$PREP/tokenizer" \
+  mtp=$PREP/mtp-rt
+  [ "$NEXTN" = 1 ] && mtp=nextn
+  python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
     --gpu "$GPU_LIST" --exe "$EXE" --out "$CFG"
 fi

@@ -383,9 +383,13 @@ void Engine::warm_graphs() {
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
-    std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
-    prefill(std::vector<int>(1100, tok), tok);
-    std::fprintf(stderr, "fnx: warm: prompt path done\n");
+    // FNX_WARM_PF=0 (debugging, the Qwen4-35B port): no prompt-path read here, so compute-sanitizer (which serialises the cards' launches,
+    // and the prompt path's exchange waits on the other card) reaches the windows
+    if (env_int("FNX_WARM_PF", 1)) {
+        std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
+        prefill(std::vector<int>(1100, tok), tok);
+        std::fprintf(stderr, "fnx: warm: prompt path done\n");
+    }
     vram_step("ogrevanje: branje");
     reset();
     for (CardBuf* b : cb_) {

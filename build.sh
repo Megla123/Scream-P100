@@ -5,6 +5,7 @@
 #   bash build.sh                                   # nvcc from PATH, host compiler g++-13 if present
 #   CUDA=/usr/local/cuda-12.4 JOBS=8 bash build.sh   # a toolkit root and the parallel jobs
 #   PF_JOB=64 bash build.sh                         # the default until 17 Nov 2026: prompt-path jobs of 64 rows
+#   MODEL=q35 bash build.sh                         # Qwen4-35B-A3B's engine (build-q35/split/strata-split-2)
 #   bash build.sh --32g                             # the low-RAM engine (32 GB and 64 GB modes), build-32g/split/strata-split-2
 #
 # --32g: a fresh copy of engine/ in build-32g/engine-32g with engine-32g/'s patches applied (FNX_SSD_EXPERTS: the experts the
@@ -34,7 +35,9 @@ case "${1:-}" in
   "") ;;
   *) echo "build.sh: unknown option $1 (the only one is --32g)" >&2; exit 1 ;;
 esac
-if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; else B=${B:-$HERE/build}; fi
+MODEL=${MODEL:-fnx}
+case $MODEL in fnx|q35) ;; *) echo "build.sh: MODEL=$MODEL: fnx (Qwen3.8-Flash-Next) or q35 (Qwen4-35B-A3B)" >&2; exit 1;; esac
+if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
 JOBS=${JOBS:-8}
 PF_JOB=${PF_JOB:-96}
 GG=${GG:-$HERE/third_party/llama.cpp}
@@ -84,7 +87,7 @@ fi
 # --- configure and build (the production build: Release, sm_60, 2 cards, prompt-path jobs of 96 rows)
 cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSCREAM_ENGINE_DIR="$ENGINE" \
   -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_CXX_COMPILER="$HOSTCXX" \
-  -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_PF_JOB="$PF_JOB" \
+  -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_PF_JOB="$PF_JOB" -DSCREAM_MODEL="$MODEL" \
   -DSTRATA_GGML_DIR="$GG" ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"}
 say "building with $JOBS jobs, prompt-path jobs of $PF_JOB rows (a full build took about 20 minutes on 2 x Xeon Bronze 3106; kernels_p2.cu alone about 17)"
 nice -n 10 cmake --build "$B" --target strata-split-2 -j "$JOBS"

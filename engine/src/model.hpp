@@ -24,6 +24,12 @@ constexpr int NCARD = FNX_NCARD;
 #ifndef FNX_27B
 #error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
 #endif
+#ifndef FNX_Q35
+#error "FNX_Q35 is unset: build through CMake (-DSCREAM_MODEL=fnx or q35)"
+#endif
+#if FNX_27B && FNX_Q35
+#error "FNX_27B and FNX_Q35: one model a build"
+#endif
 #if FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -34,6 +40,14 @@ constexpr int FFD = 17408;                             // the dense FFN's width
 constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
 constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
+#elif FNX_Q35
+// Qwen4-35B-A3B (make SCREAM_MODEL=q35; VODNIK-qwen4-35b.md): Flash-Next's architecture (qwen4exp) at a smaller size. Its draft
+// layer is the GGUF's own (blk.40, nextn.*), its experts' down are Q5_K and Q6_K, the merged tensors of the newer converter
+// (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) are read as the separate ones (model.cpp, merged_rows)
+constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
+constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
+constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
+constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -47,7 +61,11 @@ constexpr int MAXT = 16;                               // rows per window
 constexpr int QSA_KEY = 128;
 constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
 constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
+#if FNX_Q35
+constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 128;
+#else
 constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
+#endif
 
 }  // namespace fnx
 

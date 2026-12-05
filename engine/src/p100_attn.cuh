@@ -5,13 +5,15 @@
 #pragma once
 #include <cfloat>
 
+
 namespace fnx {
 namespace {
 
 constexpr int PA_G = NQH / NKVH, PA_OWN = NQH / NCARD, PA_W = HD + 2;
 constexpr int PA_CHUNK = 64, PA_THREADS = 256, PA_WARPS = PA_THREADS / 32, PA_NSC = HD / KV8_GROUP;
 constexpr int PA_NCM = 33;   // chunks the value kernel keeps (the selection's 2051 cells)
-static_assert(PA_G == 12 && HD == 256 && KV8_GROUP == 32, "laid out for 12 query heads a KV head, 256 dimensions, a scale per 32");
+static_assert((PA_G == 12 || PA_G == 8) && HD == 256 && KV8_GROUP == 32,
+              "laid out for 12 (Flash-Next) or 8 (Qwen4-35B) query heads a KV head, 256 dimensions, a scale per 32");
 // floats per (row, KV head, chunk): e [G][CHUNK], the cells' K/V row and scale offsets (int64 each), m [G], l [G]
 constexpr int PA_BLK = PA_G * PA_CHUNK + 4 * PA_CHUNK + 2 * PA_G;
 constexpr int PA_BATCH = 128;   // rows a launch pair; the scratch holds their blocks
@@ -35,7 +37,10 @@ __device__ __forceinline__ int pa_owned(int p, int card) {   // kv_owned (kernel
 }
 
 // slot i of lane L holds head 6 ((i / 6) ^ b3) + ((i % 6 + 3 b2) % 6) (b_k: bit k of L): every lane keeps and sends the same slots, the reduce needs no selects
+// 8 heads (Qwen4-35B): slot i of lane L holds head i ^ ((L >> 1) & 7), so each xor step of the reduce (8, 4, 2) keeps the lower half of the
+// slots and adds the partner's upper half, which holds the same heads; lane L ends with head (L >> 1) & 7
 __device__ __forceinline__ int pa_head(int i, int lane) {
+    if constexpr (PA_G == 8) return i ^ ((lane >> 1) & 7);
     const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
     return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
 }
@@ -148,6 +153,18 @@ __global__ void __launch_bounds__(PA_THREADS, 2) k_pa_score(const float* __restr
 #pragma unroll
                 for (int s = 0; s < PA_G; ++s) r[s] = pa_dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
             }
+            const bool vmine = h16 ? vb : va;
+            if constexpr (PA_G == 8) {   // Qwen4-35B: 8 -> 4 -> 2 -> 1 slots, then the pair (pa_head)
+                float r4[4];
+#pragma unroll
+                for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
+                float r2[2];
+#pragma unroll
+                for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
+                const float x = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
+                const float o = x + __shfl_xor_sync(0xffffffffu, x, 1);
+                if (even && vmine) sp[(lane >> 1) & 7][c1] = o * scale;
+            } else {
             float r6[6];
 #pragma unroll
             for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
@@ -158,10 +175,10 @@ __global__ void __launch_bounds__(PA_THREADS, 2) k_pa_score(const float* __restr
             const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
             const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
             const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
-            const bool vmine = h16 ? vb : va;
             if (even && vmine) {
                 sp[h0][c1] = o0 * scale;
                 if (!h2) sp[h1][c1] = o1 * scale;
+            }
             }
             if (lane < PA_G) {
                 if (!va) sp[lane][ca] = -FLT_MAX;
@@ -248,8 +265,12 @@ __global__ void __launch_bounds__(64) k_pa_value(const int8_t* __restrict__ vq, 
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
             const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-            const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-            const float ww[PA_G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
+            float ww[PA_G];   // the cell's weights of the KV head's PA_G query heads: PA_G / 4 float4 reads
+#pragma unroll
+            for (int q = 0; q < PA_G / 4; ++q) {
+                const float4 x = w4[q];
+                ww[4 * q] = x.x, ww[4 * q + 1] = x.y, ww[4 * q + 2] = x.z, ww[4 * q + 3] = x.w;
+            }
 #pragma unroll
             for (int h = 0; h < PA_G; ++h) {
                 a[0][h] = fmaf(ww[h], v0, a[0][h]);
@@ -335,8 +356,12 @@ __global__ void __launch_bounds__(64) k_pa_value_chunk(const int8_t* __restrict_
         const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
         const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
         const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-        const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-        const float ww[PA_G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
+        float ww[PA_G];   // the cell's weights of the KV head's PA_G query heads: PA_G / 4 float4 reads
+#pragma unroll
+        for (int q = 0; q < PA_G / 4; ++q) {
+            const float4 x = w4[q];
+            ww[4 * q] = x.x, ww[4 * q + 1] = x.y, ww[4 * q + 2] = x.z, ww[4 * q + 3] = x.w;
+        }
 #pragma unroll
         for (int h = 0; h < PA_G; ++h) {
             a[0][h] = fmaf(ww[h], v0, a[0][h]);

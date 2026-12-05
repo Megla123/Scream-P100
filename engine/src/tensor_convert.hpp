@@ -336,9 +336,15 @@ inline void quantize_q8_0(const float* x, size_t n, uint8_t* dst) {
     }
 }
 
-// the type the engine reads a tensor of this name as (what UD-Q4_K_XL carries), or 0xFFFFFFFF for a tensor that is left alone
-inline uint32_t wanted_type(const std::string& name) {
+// the type the engine reads a tensor of this name as (what UD-Q4_K_XL carries), or 0xFFFFFFFF for a tensor that is left alone.
+// draft: the GGUF's own draft layer's prefix ("blk.40." in Qwen4-35B-A3B), or empty: its indexer projections and the nextn
+// mixes are read as Q8_0 like every projection of the draft layer (model.cpp, Mtp from the GGUF)
+inline uint32_t wanted_type(const std::string& name, const std::string& draft = std::string()) {
     auto ends = [&](const char* s) { const size_t l = std::strlen(s); return name.size() >= l && name.compare(name.size() - l, l, s) == 0; };
+    if (!draft.empty() && name.compare(0, draft.size(), draft) == 0 &&
+        (ends(".indexer.q_proj.weight") || ends(".indexer.k_proj.weight") || ends(".nextn.eh_proj.weight") ||
+         ends(".nextn.hc_head_down.weight") || ends(".nextn.hc_head_up.weight")))
+        return T_Q8_0;
     static const char* q8[] = {".attn_gate.weight", ".attn_k.weight", ".attn_output.weight", ".attn_q.weight", ".attn_qkv.weight", ".attn_v.weight",
                                ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight", ".hc_attn_down.weight",
                                ".hc_attn_up.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".ple_key.weight", ".ple_value.weight",
@@ -375,6 +381,30 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     t.data = out.data();
     t.nbytes = out.size();
     t.shard = -1;   // not in a GGUF file any more: readers that stage from the file by offset must take the bytes at t.data
+    t.offset = 0;
+}
+
+// Q6_K (ql[128], qh[64], int8 scales[16], f16 d: 210 bytes a 256 values) as two halves of 128 values, [ql 64 | qh 32 | scales 8 | d 2] =
+// 106 bytes each: half h takes ql[64 h ..], qh[32 h ..], scales[8 h ..] and the block's d. Lossless (the same bytes, d twice); the P100
+// expert kernels stage a half (8 units of 16 bytes) where a whole block (14 units, 2-byte aligned) would pass Pascal's 48 KB
+inline void repack_q6_k_halves(Tensor& t, std::vector<uint8_t>& out) {
+    if (t.ne[0] % 256) throw std::runtime_error(t.name + ": rows are not a whole number of Q6_K blocks");
+    const size_t nb = t.nbytes / 210;
+    out.resize(nb * 212);
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* in = t.data + b * 210;
+        for (int h = 0; h < 2; ++h) {
+            uint8_t* o = out.data() + b * 212 + (size_t) h * 106;
+            std::memcpy(o, in + 64 * h, 64);
+            std::memcpy(o + 64, in + 128 + 32 * h, 32);
+            std::memcpy(o + 96, in + 192 + 8 * h, 8);
+            std::memcpy(o + 104, in + 208, 2);
+        }
+    }
+    t.type = T_Q6_KH;
+    t.data = out.data();
+    t.nbytes = out.size();
+    t.shard = -1;
     t.offset = 0;
 }
 

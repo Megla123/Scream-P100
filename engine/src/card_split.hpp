@@ -80,10 +80,23 @@ constexpr bool all_sound() {
     return true;
 }
 }  // namespace split_check
+#if FNX_Q35
+namespace split_check {
+// Qwen4-35B-A3B on two cards: key heads 0-7 / 8-15, each with its two value heads (k and k + 16), FF 256 each
+constexpr int K2Q[2][2] = {{0, 8}, {8, 8}};
+constexpr int V2Q[2][16] = {{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23}, {8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31}};
+constexpr int F2Q[2][2] = {{0, 256}, {256, 512}};
+}  // namespace split_check
+static_assert(split_check::matches(split_check::K2Q, split_check::V2Q, split_check::F2Q), "the split rule moves two cards' split");
+static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
+static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && !ncard_ok(9),
+              "Qwen4-35B's 16 query heads: 2, 4 and 8 cards");
+#else
 static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
 static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
 static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
+#endif
 
 }  // namespace fnx

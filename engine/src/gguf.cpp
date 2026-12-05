@@ -44,7 +44,8 @@ TypeInfo type_info(uint32_t t) {
         case T_Q2_0: return {64, 18};
         case T_I8: return {1, 1};
         case T_I32: return {1, 4};
-        case T_NVFP4: return {64, 36};   // edge0_patch.py: 4 UE4M3 scales (one a 16 values), 32 bytes of e2m1 codes
+        case T_NVFP4: return {64, 36};
+        case T_Q6_KH: return {128, 106};   // a Q6_K half block (conv::repack_q6_k_halves)   // edge0_patch.py: 4 UE4M3 scales (one a 16 values), 32 bytes of e2m1 codes
     }
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
 }
@@ -114,7 +115,54 @@ Gguf::Gguf(const std::string& first) {
         load_shard(first, true);
     }
     if (const char* d = std::getenv("FNX_LATENT")) add_latent(d);   // edge0_patch.py
+    split_merged_tensors();
     convert_small_tensors();
+}
+
+// The newer llama.cpp converter (Qwen4-35B-A3B, Dec 2026) writes three pairs of matrices that read the same input as one
+// tensor, [a | b] by output rows, which llama.cpp's qwen4exp loader takes as either form (create_merged in
+// src/models/qwen4exp.cpp): attn_qkv_gate = [attn_qkv | attn_gate], ssm_beta_alpha = [ssm_beta | ssm_alpha] and
+// hc_{attn,ffn}_down_inject = [hc_*_down | hc_*_inject]. Each is given here as the two separate tensors the loader reads,
+// views of its rows in the file (whole rows: every block stays as it is), before the conversion below.
+void Gguf::split_merged_tensors() {
+    struct M { const char *merged, *a, *b; };
+    static const M ms[] = {{"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight"},
+                           {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"},
+                           {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight"},
+                           {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"}};
+    std::vector<Tensor> add;
+    for (const auto& kv : tensors_) {
+        const std::string& nm = kv.first;
+        for (const M& m : ms) {
+            const size_t l = std::strlen(m.merged);
+            if (nm.size() <= l || nm.compare(nm.size() - l, l, m.merged) != 0 || nm.compare(0, 4, "blk.") != 0) continue;
+            const std::string pre = nm.substr(0, nm.size() - l);
+            const Tensor& t = kv.second;
+            if (t.ne[2] != 1 || t.ne[3] != 1) throw std::runtime_error("gguf: " + nm + " is not a matrix");
+            // the b part's rows: attn_gate is the value width, beta/alpha one each, the inject rows the stream count
+            int64_t nb = 0;
+            if (m.merged[0] == 'a') nb = (int64_t) i(s("general.architecture") + ".ssm.inner_size");
+            else if (m.merged[0] == 's') nb = t.ne[1] / 2;
+            else nb = (int64_t) i(s("general.architecture") + ".hyper_connection.count");
+            if (nb <= 0 || nb >= t.ne[1]) throw std::runtime_error("gguf: " + nm + ": cannot split its " + std::to_string(t.ne[1]) + " rows");
+            const size_t rb = t.row_bytes();
+            for (int part = 0; part < 2; ++part) {
+                Tensor v = t;
+                const int64_t r0 = part ? t.ne[1] - nb : 0, nr = part ? nb : t.ne[1] - nb;
+                v.name = pre + (part ? m.b : m.a);
+                v.ne[1] = nr;
+                v.n_dims = 2;
+                v.data = t.data + (size_t) r0 * rb;
+                v.nbytes = (size_t) nr * rb;
+                if (t.shard >= 0) v.offset = t.offset + (uint64_t) r0 * rb;
+                if (tensors_.count(v.name)) throw std::runtime_error("gguf: " + nm + " and " + v.name + " are both in the file");
+                add.push_back(v);
+            }
+            ++merged_;
+        }
+    }
+    for (Tensor& v : add) tensors_[v.name] = v;
+    if (merged_) std::fprintf(stderr, "gguf: %d merged tensors read as their two parts\n", merged_);
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
@@ -127,7 +175,25 @@ void Gguf::convert_small_tensors() {
         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0 ||
                  kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ1_M;
     mixed |= latent_;   // edge0_patch.py: Edge0's skeleton keeps ISTA's BF16 tensors (the same bytes): converted as there
+    // Qwen4-35B-A3B (the newer converter's merged tensors): IQ4_NL token_embd, Q6_K output, BF16 PLE projections, F16 PLE conv,
+    // Q8_0 beta/alpha and inject rows, a Q5_K draft layer: what the engine does not read goes to Q8_0 / F32 the same way
+    mixed |= merged_ > 0;
     if (!mixed) return;
+    // the draft layer inside the file (the newer converter: blk.<block_count - nextn_predict_layers>, Qwen4-35B-A3B's blk.40)
+    std::string draft;
+    if (merged_ > 0) {
+        const std::string a = s("general.architecture");
+        if (has(a + ".nextn_predict_layers") && i(a + ".nextn_predict_layers") > 0)
+            draft = "blk." + std::to_string(i(a + ".block_count") - i(a + ".nextn_predict_layers")) + ".";
+    }
+    // Qwen4-35B-A3B's routed experts in Q6_K (its down experts of layers 16-39): by default repacked as half blocks (T_Q6_KH, the
+    // same values, conv::repack_q6_k_halves), which the P100 expert kernels read. FNX_Q6K_Q8=1: as Q8_0 instead, which every expert
+    // path reads. Not exact: Q8_0's one scale a 32 values cannot hold two Q6_K groups' scales, so each value moves by up to half a Q8_0
+    // step (a quarter of the Q6_K step at most), and the bytes grow by 30 %
+    const char* q6e = std::getenv("FNX_Q6K_Q8");
+    const bool q6_q8 = merged_ > 0 && q6e && std::atoi(q6e) != 0;
+    int q6h = 0;
+    int q6n = 0;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
         // the routed down experts of some layers: the same values as Q4_0 blocks (a shared expert in Q2_0, as five of the IQ2_XS
@@ -138,13 +204,21 @@ void Gguf::convert_small_tensors() {
             ++converted_;
             continue;
         }
-        const uint32_t want = conv::wanted_type(t.name);
+        if (merged_ > 0 && t.type == T_Q6_K && t.name.find("_exps.") != std::string::npos) {
+            owned_.emplace_back();
+            if (q6_q8) conv::convert(t, T_Q8_0, owned_.back()), ++q6n;
+            else conv::repack_q6_k_halves(t, owned_.back()), ++q6h;
+            continue;
+        }
+        const uint32_t want = conv::wanted_type(t.name, draft);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
         conv::convert(t, want, owned_.back());
         ++converted_;
     }
     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+    if (q6n) std::fprintf(stderr, "gguf: FNX_Q6K_Q8: %d Q6_K expert tensors read as Q8_0 (not exact)\n", q6n);
+    if (q6h) std::fprintf(stderr, "gguf: %d Q6_K expert tensors repacked as half blocks (the same values)\n", q6h);
 }
 
 // ---- FNX_LATENT (edge0_patch.py): Edge0-145B's latent MoE (VODNIK-edge0.md). The skeleton GGUF holds every tensor but the routed

@@ -167,8 +167,27 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
 // gfx12 has 64 KB of LDS a block: k_gdn_ch_rec takes 16 state columns (58 KB) in 128 threads, twice the blocks a head; every output's sum
 // runs in the same order as with 32 columns, so the results are bit-identical to the CUDA build's layout
 constexpr int GCH = 32, GCB = 16, GCH_THREADS = 256, GCR_THREADS = 128, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
+#define GCH_KQ_HALF 0
+#elif FNX_ARCH < 70
+// Pascal has 48 KB a block (Qwen4-35B port, 4 Dec 2026): 16 state columns in 128 threads as on gfx12, and the sub-chunk's k and q rows
+// kept in f16 in shared memory (GCH_KQ_HALF; the products and sums stay f32): 41.6 KB. Not the f32 layout's bits: each k and q value
+// is rounded to f16 (11 bits) before its products
+constexpr int GCH = 32, GCB = 16, GCH_THREADS = 256, GCR_THREADS = 128, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
+#define GCH_KQ_HALF 1
 #else
 constexpr int GCH = 32, GCB = 32, GCH_THREADS = 256, GCR_THREADS = 256, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
+#define GCH_KQ_HALF 0
+#endif
+#if GCH_KQ_HALF
+using gch_kq_t = __half;   // the k and q rows' type in shared memory, a row padded to HS + 2 (odd words: no bank conflicts)
+constexpr int GCH_KQ_W = HS + 2;
+__device__ __forceinline__ float gch_kq(__half v) { return __half2float(v); }
+__device__ __forceinline__ __half gch_kq_put(float v) { return __float2half_rn(v); }
+#else
+using gch_kq_t = float;
+constexpr int GCH_KQ_W = HS + 1;
+__device__ __forceinline__ float gch_kq(float v) { return v; }
+__device__ __forceinline__ float gch_kq_put(float v) { return v; }
 #endif
 constexpr int GCR_CG = GCB / 4;   // column groups of 4 in a block's columns
 // the decays from sums of up to GCH logs: --use_fast_math makes expf __expf, whose error grows with the argument (2 +
@@ -251,7 +270,11 @@ __global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __rest
     if (tid == 0) o[2 * GCH * GCH + 3 * GCH] = gch_exp(lgam[GCH - 1]);
 }
 
-constexpr size_t GCH_REC_SMEM = sizeof(float) * (2 * GCH * (HS + 1) + HS * GCB + 4 * GCH * GCB + GCH_PREP_FLOATS);
+constexpr size_t GCH_KQ_BYTES = (sizeof(gch_kq_t) * 2 * GCH * GCH_KQ_W + 15) / 16 * 16;   // the f32 arrays after it 16-byte aligned
+constexpr size_t GCH_REC_SMEM = GCH_KQ_BYTES + sizeof(float) * (HS * GCB + 4 * GCH * GCB + GCH_PREP_FLOATS);
+#if !FNX_HIP && FNX_ARCH < 70
+static_assert(GCH_REC_SMEM <= 48 * 1024, "k_gdn_ch_rec: Pascal's 48 KB of shared memory a block");
+#endif
 // a thread's share of a sub-chunk's inputs, fetched into registers while the sub-chunk before computes
 constexpr int GCH_KQ_PER = GCH * HS / GCR_THREADS, GCH_V_PER = GCH * GCB / GCR_THREADS,
               GCH_PRE_PER = (GCH_PREP_FLOATS + GCR_THREADS - 1) / GCR_THREADS;
@@ -262,10 +285,10 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
                                                            const int* __restrict__ vmap, int C) {
     const int lv = blockIdx.x / GCH_REC_BLOCKS_PER_HEAD, c0 = (blockIdx.x % GCH_REC_BLOCKS_PER_HEAD) * GCB;
     const int kh = vmap[lv] & 255, tid = threadIdx.x, ch = (2 * nk + nv) * HS;
-    extern __shared__ float gsm[];
-    float(*ks)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm);
-    float(*qs)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm + GCH * (HS + 1));
-    float* ss = gsm + 2 * GCH * (HS + 1);   // [HS][GCB]: the state's columns c0.. (rows: the key dimension)
+    extern __shared__ __align__(16) unsigned char gsm_b[];
+    gch_kq_t(*ks)[GCH_KQ_W] = reinterpret_cast<gch_kq_t(*)[GCH_KQ_W]>(gsm_b);
+    gch_kq_t(*qs)[GCH_KQ_W] = reinterpret_cast<gch_kq_t(*)[GCH_KQ_W]>(gsm_b + sizeof(gch_kq_t) * GCH * GCH_KQ_W);
+    float* ss = reinterpret_cast<float*>(gsm_b + GCH_KQ_BYTES);   // [HS][GCB]: the state's columns c0.. (rows: the key dimension)
     float* vv = ss + HS * GCB;              // [GCH][GCB] each: v; R; Y; U
     float* rr = vv + GCH * GCB;
     float* yy = rr + GCH * GCB;
@@ -304,8 +327,8 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
 #pragma unroll
         for (int j = 0; j < GCH_KQ_PER; ++j) {
             const int e = tid + j * GCR_THREADS;
-            qs[e / HS][e % HS] = kq[0][j];
-            ks[e / HS][e % HS] = kq[1][j];
+            qs[e / HS][e % HS] = gch_kq_put(kq[0][j]);
+            ks[e / HS][e % HS] = gch_kq_put(kq[1][j]);
         }
 #pragma unroll
         for (int j = 0; j < GCH_V_PER; ++j) vv[tid + j * GCR_THREADS] = vr[j];
@@ -331,7 +354,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
                 const float sv[4] = {s.x, s.y, s.z, s.w};
 #pragma unroll
                 for (int a = 0; a < 2; ++a) {
-                    const float k = ks[i0 + a][r], q = qs[i0 + a][r];
+                    const float k = gch_kq(ks[i0 + a][r]), q = gch_kq(qs[i0 + a][r]);
 #pragma unroll
                     for (int b = 0; b < 4; ++b) w[a][b] = fmaf(k, sv[b], w[a][b]), y[a][b] = fmaf(q, sv[b], y[a][b]);
                 }
@@ -393,7 +416,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
                 const float uv[4] = {u.x, u.y, u.z, u.w}, d = dec[i];
 #pragma unroll
                 for (int a = 0; a < 4; ++a) {
-                    const float kd = d * ks[i][r0 + a];
+                    const float kd = d * gch_kq(ks[i][r0 + a]);
 #pragma unroll
                     for (int b = 0; b < 4; ++b) s[a][b] = fmaf(kd, uv[b], s[a][b]);
                 }
