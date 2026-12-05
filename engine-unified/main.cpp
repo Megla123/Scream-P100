@@ -36,6 +36,21 @@ int load_worker(const char* name, int argc, char** argv) {
     if (handle == nullptr) throw std::runtime_error(dlerror());
     auto run = reinterpret_cast<int (*)(int, char**)>(dlsym(handle, "scream_run_native"));
     if (run == nullptr) throw std::runtime_error("cannot resolve scream_run_native in " + library.string());
+    if (std::strcmp(name, "strata") == 0) {
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::strcmp(argv[i], "--draft-costs-key") != 0) continue;
+            const auto launcher_key = "engine file " + std::to_string(std::filesystem::file_size(executable)) + " bytes";
+            if (argv[i + 1] != launcher_key) continue;
+            // The adapter derives this key from exe. Match that policy using
+            // the native engine's size, since the launcher has no draft code.
+            auto worker_key = "engine file " + std::to_string(std::filesystem::file_size(library)) + " bytes";
+            char* original_key = argv[i + 1];
+            argv[i + 1] = worker_key.data();
+            const int status = run(argc, argv);
+            argv[i + 1] = original_key;
+            return status;
+        }
+    }
     return run(argc, argv);
 }
 
