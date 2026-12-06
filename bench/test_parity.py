@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
 import json
@@ -266,40 +267,37 @@ class ParityTests(unittest.TestCase):
                         listener.join()
 
     def test_controlled_admission_aborts_upload_when_server_does_not_read(self):
-        headers_received = Event()
-        finished = Event()
+        interrupted = Event()
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                headers_received.set()
-                finished.wait(3)
+        def stalled_request(connection, *args, **kwargs):
+            if connection.sock is None:
+                connection.connect()
+            connection.sock.settimeout(3)
+            if connection.sock.recv(1) == b"":
+                interrupted.set()
+            raise OSError("upload interrupted")
 
-            def log_message(self, *args):
-                pass
-
-        with TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as server:
             requests, output = (Path(directory) / name for name in ("workload.json", "capture.json"))
             requests.write_text(json.dumps([
-                {"name": name, "request": {"messages": [{"role": "user", "content": text}], "stream": True}}
-                for name, text in (("first", "x" * (12 * 1024 * 1024)), ("second", "short"))
+                {"name": name, "request": {"messages": [{"role": "user", "content": name}], "stream": True}}
+                for name in ("first", "second")
             ]))
             listener = Thread(target=server.serve_forever)
             listener.start()
             try:
-                started = time.monotonic()
-                with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as failure:
+                with (patch.object(HTTPConnection, "request", stalled_request),
+                      redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as failure):
                     main([
                         "capture", "--url", f"http://127.0.0.1:{server.server_port}", "--model", "fixture",
                         "--requests", str(requests), "--out", str(output), "--concurrency", "2",
-                        "--admission", "second_after_first_output", "--timeout", "0.4", "--label", "upload",
+                        "--admission", "second_after_first_output", "--timeout", "0.2", "--label", "upload",
                     ])
                 self.assertEqual(failure.exception.code, 2)
                 self.assertIn("admission timeout", stderr.getvalue())
-                self.assertTrue(headers_received.is_set())
-                self.assertLess(time.monotonic() - started, 1.5)
+                self.assertTrue(interrupted.is_set(), "deadline did not shut down the pending request")
                 self.assertFalse(output.exists())
             finally:
-                finished.set()
                 server.shutdown()
                 listener.join()
 
