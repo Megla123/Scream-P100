@@ -38,6 +38,7 @@
  ],
  "env": {
   "FNX_ARENA": "1",
+  "FNX_ARENA_ALL": "1",
   "FNX_CKPTS": "12",
   "FNX_CKPT_EVERY": "16384",
   "FNX_CLOCK_K": "3",
@@ -83,6 +84,7 @@
   "FNX_ROUTE_PRIOR": "0",
   "FNX_ROWS_BT": "128",
   "FNX_ROWS_G1": "4",
+  "FNX_ROWS_P2_G1": "1",
   "FNX_ROWS_W": "1",
   "FNX_SH_IN": "0"
  }
