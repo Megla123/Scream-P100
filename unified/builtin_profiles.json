@@ -5,6 +5,14 @@
     }
   },
   "qwen": {},
+  "qwen-4-35b-q4e": {
+    "extends": "qwen",
+    "settings": {"backend": "q4e"}
+  },
+  "qwen-4-35b-split": {
+    "extends": "qwen",
+    "settings": {"backend": "strata-split"}
+  },
   "qwen-3.8": {
     "extends": "qwen",
     "settings": {

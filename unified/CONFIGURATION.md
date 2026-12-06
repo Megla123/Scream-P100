@@ -379,3 +379,48 @@ This example selects a saved Flash-Next split run and gives the validation profi
 ```
 
 See the [shared and fallback worker settings](README.md#backend-specific-settings) for a Strata split run with `split_fallback`.
+
+## Qwen 4
+
+Use the run file from upstream Qwen 4 setup as `strata_config`. The Unified
+launcher selects its own worker from the same build and keeps the model shards,
+tokenizer, adapter options, and draft assets from that run file.
+
+- Use `qwen-4-35b-q4e` for concurrent text serving. Build Unified with
+  `-DSCREAM_UNIFIED_Q4E=ON` and use the upstream Q4E run file.
+- Use `qwen-4-35b-split` for tensor split, including vision if the upstream
+  profile enables it. Build Unified with `-DSCREAM_MODEL=q35` in a separate
+  build directory and use the upstream split run file.
+
+Use the external Strata adapter prepared by upstream Qwen 4 setup. Point
+`server_directory` at that adapter or set `data_dir` to the setup directory
+that contains `strata-v0.2.9`. Runtime settings that require patched adapter
+support depend on the adapter used. Startup settings are resolved by Unified.
+
+```json
+{
+  "profile": "qwen-4-35b-q4e",
+  "settings": {
+    "strata_config": "/data/qwen4-q4e/profile.json",
+    "server_directory": "/data/qwen4-q4e/strata-v0.2.9",
+    "engine_options": {"batch": 4},
+    "env": {"q4e_slot_ctx": 8192, "q4e_kv_keep_tier_mib": 1500, "q4e_kv_min_cache": 20480}
+  }
+}
+```
+
+Set option overrides with `--set engine_options.batch=4` or
+`SP100_ENGINE_OPTIONS__BATCH=4`. Set worker environment overrides with
+`--set env.q4e_slot_ctx=8192` or `SP100_ENV__Q4E_SLOT_CTX=8192`.
+Use lowercase snake case under `settings.env`. The launcher translates
+`q4e_*` names to the worker's native variables at launch. Enable
+`--legacy-names` or `"legacy_names": true` to use bare `Q4E_*` overrides
+or legacy worker flags. An imported upstream run file is an adapter input
+and already contains worker-native names and flags. These remain its baseline
+defaults, with Unified settings layered above them.
+
+For Q4E's direct prompt-file mode, set `mode` to `native`, provide `model`
+and `engine_options.prompts`, and optionally set `engine_options.greedy`.
+Use `context` to override the native context. HTTP mode uses the upstream
+worker profile's context unless overridden. See the
+[settings reference](SETTINGS.md) and [paired benchmarks](../bench/native/README.md#qwen4).

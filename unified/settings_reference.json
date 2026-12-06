@@ -122,7 +122,7 @@
     "backend": {
       "kind": "setting",
       "summary": "Choose the worker implementation.",
-      "values": "ink2_v1, strata-inkling, strata, or strata-split. Availability depends on the build. The internal default is null. A model-specific profile usually selects it.",
+      "values": "ink2_v1, strata-inkling, strata, strata-split, or q4e. Availability depends on the build. The internal default is null. A model-specific profile usually selects it.",
       "related": [
         "profile",
         "mode",
@@ -458,6 +458,36 @@
         "strata_settings",
         "strata_config"
       ]
+    },
+    "env.q4e_slot_ctx": {
+      "kind": "setting",
+      "summary": "Set the context capacity for secondary Q4E slots.",
+      "values": "Positive token count. The upstream Qwen 4 profile uses 8192."
+    },
+    "env.q4e_kv_keep_tier_mib": {
+      "kind": "setting",
+      "summary": "Reserve device memory when sizing the Q4E KV tier.",
+      "values": "Size in MiB. The upstream Qwen 4 profile uses 1500."
+    },
+    "env.q4e_kv_min_cache": {
+      "kind": "setting",
+      "summary": "Set the Q4E minimum KV cache capacity.",
+      "values": "Token positions. The upstream Qwen 4 profile uses 20480."
+    },
+    "env.q4e_slot_keep_mib": {
+      "kind": "setting",
+      "summary": "Reserve device memory when allocating extra Q4E slots.",
+      "values": "Size in MiB. The worker default is 150."
+    },
+    "engine_options.prompts": {
+      "kind": "setting",
+      "summary": "Set the Q4E native prompt-file input.",
+      "values": "Path to a JSON file containing token-ID arrays. Used in Q4E native mode."
+    },
+    "engine_options.greedy": {
+      "kind": "setting",
+      "summary": "Set the Q4E native generation length.",
+      "values": "Integer token count for the prompt-file worker."
     },
     "engine_options.parallel": {
       "kind": "setting",

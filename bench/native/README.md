@@ -227,8 +227,10 @@ python3 bench/native/model_pairs.py /tmp/qwen4-q4e-plans/fresh-4-plan.json \
   /tmp/qwen4-q4e-paired --rounds 4
 ```
 
-Repeat for fresh loads of 1 and 2 concurrent requests and the long-read
-plan, then generate plans for the split profile with `bin/strata-split-2`.
+Repeat for fresh loads of 1 and 2 concurrent requests, the long-read plan, and the warm-prefix plan.
+Then generate plans for the split profile with `bin/strata-split-2`. For a
+vision-enabled split profile, pass `--image /path/to/image.jpg` to add a
+paired image workload.
 Use the model ID exposed by the adapter. The harness alternates launch order
 and reports exact output and work parity, streaming latency, and aggregate
 completion throughput. Treat work-count or output differences as diagnostic.

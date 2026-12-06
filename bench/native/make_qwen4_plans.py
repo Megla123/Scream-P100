@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Generate matched Qwen4 HTTP plans from an existing setup.sh run file."""
 import argparse
+from base64 import b64encode
+import mimetypes
 import json
 from pathlib import Path
 
@@ -17,6 +19,7 @@ def main():
     parser.add_argument("--model", required=True, help="model ID exposed by the adapter")
     parser.add_argument("--devices", required=True, help="the two GPU UUIDs in worker order")
     parser.add_argument("--port", type=int, default=18080)
+    parser.add_argument("--image", type=Path, help="optional image for a vision-enabled tensor-split profile")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text())
@@ -28,6 +31,10 @@ def main():
         parser.error(f"select an existing Unified bin/{expected} worker")
     if not 1 <= args.port <= 65535:
         parser.error("port must be in the range 1–65535")
+    image_type = mimetypes.guess_type(args.image.name)[0] if args.image else None
+    if args.image and (expected != "strata-split-2" or not config.get("vision")
+                       or image_type not in {"image/jpeg", "image/png"}):
+        parser.error("--image requires a vision-enabled split profile and a JPEG or PNG")
     repo = Path(__file__).resolve().parents[2]
     out = args.directory.resolve()
     out.mkdir(parents=True)
@@ -39,7 +46,18 @@ def main():
     write(out, "fresh", fresh)
     text = ("The inventory contains six boxes, each holding four numbered envelopes. "
             "Record the labels and check the totals before moving the boxes.\n") * 180
-    write(out, "long-read", [request("long_read", text + "Summarize the instructions.", 96, stream=True)])
+    long_prompt = text + "Summarize the instructions."
+    write(out, "long-read", [request("long_read", long_prompt, 96, stream=True)])
+    write(out, "warm-prefix", [
+        request("prefix_seed", long_prompt, 96, stream=True),
+        request("prefix_extension", long_prompt + " Include a reminder about labels.", 96, stream=True),
+    ])
+    if args.image:
+        image = b64encode(args.image.read_bytes()).decode("ascii")
+        write(out, "vision", [request("vision", [
+            {"type": "text", "text": "Describe what is shown in the image."},
+            {"type": "image_url", "image_url": {"url": f"data:{image_type};base64,{image}"}},
+        ], 96, stream=True)])
 
     url = f"http://127.0.0.1:{args.port}"
     specs = {}
@@ -49,7 +67,10 @@ def main():
             "--port", str(args.port), "--strata", str(args.strata.resolve()),
             "--config", str(out / (name + ".json")),
         ]}
-    for workload, concurrency in [("fresh", 1), ("fresh", 2), ("fresh", 4), ("long-read", 1)]:
+    workloads = [("fresh", 1), ("fresh", 2), ("fresh", 4), ("long-read", 1), ("warm-prefix", 1)]
+    if args.image:
+        workloads.append(("vision", 1))
+    for workload, concurrency in workloads:
         write(out, f"{workload}-{concurrency}-plan", {
             **specs, "url": url, "model": args.model, "devices": args.devices,
             "requests": workload + ".json", "concurrency": concurrency, "worker_only": True,

@@ -35,7 +35,7 @@ LEGACY_SERVER_FLAGS = {
     "--offline", "--open", "--queue-timeout", "--ready-file", "--replicas", "--shutdown-timeout",
     "--slot-save-path", "--split-serve", "--strict-model", "--tok", "--tokenizer", "--vis",
 }
-LEGACY_BACKEND_PREFIXES = ("INK2_", "INK_", "IK2_", "FNX_", "SFNX_", "STRATA_", "HY4_", "HY4S_")
+LEGACY_BACKEND_PREFIXES = ("INK2_", "INK_", "IK2_", "FNX_", "SFNX_", "STRATA_", "HY4_", "HY4S_", "Q4E_")
 # Service-manager inputs, backend policy and transport must survive a change in user-facing names.
 SERVICE_ENV = {"STRATA_API_KEY", "STRATA_NO_PRESET", "STRATA_OFFLINE", "STRATA_OWNER_ATTEST_KEY",
                "STRATA_TELEMETRY_KEY"}

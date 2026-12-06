@@ -202,7 +202,7 @@ Choose the worker implementation.
 - **JSON paths** `settings.backend, profiles.<profile>.settings.backend`
 - **Command line** `--backend VALUE`
 - **Environment** `SP100_BACKEND`
-- **Valid values** ink2_v1, strata-inkling, strata, or strata-split. Availability depends on the build. The internal default is null. A model-specific profile usually selects it.
+- **Valid values** ink2_v1, strata-inkling, strata, strata-split, or q4e. Availability depends on the build. The internal default is null. A model-specific profile usually selects it.
 - **Legacy names and notes** SCREAM_BACKEND
 - **Related settings** `profile, mode, model`
 
@@ -535,6 +535,26 @@ Configure any option supported by the selected worker.
 - **Environment** `SP100_ENGINE_OPTIONS__<OPTION>`
 - **Valid values** Use the worker flag's snake_case name and its documented operands. Worker options and ranges are specific to the backend and build. Use raw backend help or the pinned source for the complete native interface.
 - **Related settings** `engine_options, backend`
+
+### `engine_options.prompts`
+
+Set the Q4E native prompt-file input.
+
+- **JSON paths** `settings.engine_options.prompts, profiles.<profile>.settings.engine_options.prompts`
+- **Command line** `--set 'engine_options.prompts=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__PROMPTS`
+- **Valid values** Path to a JSON file containing token-ID arrays. Used in Q4E native mode.
+- **Legacy names and notes** --prompts
+
+### `engine_options.greedy`
+
+Set the Q4E native generation length.
+
+- **JSON paths** `settings.engine_options.greedy, profiles.<profile>.settings.engine_options.greedy`
+- **Command line** `--set 'engine_options.greedy=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__GREEDY`
+- **Valid values** Integer token count for the prompt-file worker.
+- **Legacy names and notes** --greedy
 
 ### `engine_options.parallel`
 
@@ -1118,6 +1138,46 @@ Configure any supported worker or adapter environment variable.
 - **Environment** `SP100_ENV__<VARIABLE>`
 - **Valid values** Use the variable name in lowercase in JSON and uppercase after ENV__. The selected component defines the interpretation and range.
 - **Related settings** `env, environment_prefix, legacy_names`
+
+### `env.q4e_slot_ctx`
+
+Set the context capacity for secondary Q4E slots.
+
+- **JSON paths** `settings.env.q4e_slot_ctx, profiles.<profile>.settings.env.q4e_slot_ctx`
+- **Command line** `--set 'env.q4e_slot_ctx=JSON'`
+- **Environment** `SP100_ENV__Q4E_SLOT_CTX`
+- **Valid values** Positive token count. The upstream Qwen 4 profile uses 8192.
+- **Legacy names and notes** Q4E_SLOT_CTX
+
+### `env.q4e_kv_keep_tier_mib`
+
+Reserve device memory when sizing the Q4E KV tier.
+
+- **JSON paths** `settings.env.q4e_kv_keep_tier_mib, profiles.<profile>.settings.env.q4e_kv_keep_tier_mib`
+- **Command line** `--set 'env.q4e_kv_keep_tier_mib=JSON'`
+- **Environment** `SP100_ENV__Q4E_KV_KEEP_TIER_MIB`
+- **Valid values** Size in MiB. The upstream Qwen 4 profile uses 1500.
+- **Legacy names and notes** Q4E_KV_KEEP_TIER_MIB
+
+### `env.q4e_kv_min_cache`
+
+Set the Q4E minimum KV cache capacity.
+
+- **JSON paths** `settings.env.q4e_kv_min_cache, profiles.<profile>.settings.env.q4e_kv_min_cache`
+- **Command line** `--set 'env.q4e_kv_min_cache=JSON'`
+- **Environment** `SP100_ENV__Q4E_KV_MIN_CACHE`
+- **Valid values** Token positions. The upstream Qwen 4 profile uses 20480.
+- **Legacy names and notes** Q4E_KV_MIN_CACHE
+
+### `env.q4e_slot_keep_mib`
+
+Reserve device memory when allocating extra Q4E slots.
+
+- **JSON paths** `settings.env.q4e_slot_keep_mib, profiles.<profile>.settings.env.q4e_slot_keep_mib`
+- **Command line** `--set 'env.q4e_slot_keep_mib=JSON'`
+- **Environment** `SP100_ENV__Q4E_SLOT_KEEP_MIB`
+- **Valid values** Size in MiB. The worker default is 150.
+- **Legacy names and notes** Q4E_SLOT_KEEP_MIB
 
 ### `env.strata_api_key`
 

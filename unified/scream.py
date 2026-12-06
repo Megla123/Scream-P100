@@ -23,7 +23,7 @@ MEGLA_DRAFT = "dspark-Inkling-2-Mini-Q8_0.gguf"
 MEGLA_DFLASH = "dflash2-Inkling-2-Mini-Q8_0.gguf"
 MEGLA_PROJECTOR = "mmproj-Inkling-2-Mini-BF16.gguf"
 MEGLA_BUILD = MEGLA / "build"
-ALIASES = {"strata": "scream-strata-layer", "strata-split": "strata-split-2", "strata-inkling": "strata-inkling"}
+ALIASES = {"strata": "scream-strata-layer", "strata-split": "strata-split-2", "strata-inkling": "strata-inkling", "q4e": "q4e"}
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 sys.path.insert(0, str(MEGLA / "serve"))
@@ -70,9 +70,10 @@ def engine_options(settings):
     if overlap:
         raise ValueError(f"use model, context, num_passes, sampler or sampling for {', '.join(sorted(overlap))}")
     options = {}
+    q4e_native = backend == "q4e" and settings["mode"] == "native"
     if settings["model"] is not None:
-        options["--model" if backend == "ink2_v1" else "--native"] = str(Path(settings["model"]).absolute())
-    if settings["context"] is not None:
+        options["--model" if backend == "ink2_v1" or q4e_native else "--native"] = str(Path(settings["model"]).absolute())
+    if settings["context"] is not None and not q4e_native:
         options["--ctx" if backend == "ink2_v1" else "--max-context"] = settings["context"]
     if backend == "ink2_v1" and settings["sampler"] == "strata-inkling":
         options["--sampler"] = settings["sampler"]
@@ -90,6 +91,10 @@ def engine_options(settings):
     elif backend in ("strata", "strata-split") and settings["sampling"].get("seed") == 0:
         # The HTTP adapter omits a zero seed from request frames. Set the explicit profile seed at startup.
         options["--sampling"] = sampling_fields({"seed": 0}, sparse=True)
+    if backend == "q4e" and settings["mode"] == "native" and settings["sampling"]:
+        raise ValueError("q4e native prompt-file mode does not accept sampling settings")
+    if backend == "q4e" and settings["num_passes"] is not None:
+        raise ValueError("num_passes is an Inkling setting")
     if settings["num_passes"] is not None:
         if backend in ("strata", "strata-split"):
             if settings["num_passes"] != 1:
@@ -360,6 +365,8 @@ def serve_strata(settings, binary, options, controls, cli, environ, run_config, 
     adapter = server_options(settings, {"--engine", "--config"})
     cfg = strata_run_config(run_config, settings["strata_settings"])
     clear_deferred_fields(cfg, runtime_plan["state"]["next_start"])
+    if backend == "q4e" and (cfg.get("family") != "qwen4" or cfg.get("vision")):
+        raise ValueError("q4e serving requires a text-only Qwen4 run configuration")
     external_inkling = backend == "strata-inkling" and bool(cfg.get("vision"))
     strata_vision(cfg, settings["vision_device"], backend)
     managed_projector = strata_vision_residency(cfg, settings["vision_residency"])
@@ -492,7 +499,13 @@ def main(argv=None):
             if settings["tool_streaming"] != "native":
                 env["INK2_STREAM_TOOL_ARGUMENTS"] = "1" if settings["tool_streaming"] == "incremental" else "0"
         if settings["mode"] == "native":
-            if strata:
+            if backend == "q4e":
+                if not settings["model"] or not options.get("--prompts"):
+                    raise ValueError("q4e native mode requires model and engine_options.prompts")
+                if settings["context"] is not None:
+                    env["Q4E_CTX"] = str(settings["context"])
+                native_args = list(option_args(options))
+            elif strata:
                 native_args, cwd = strata_native_run(settings, binary, options, run_config)
                 os.chdir(cwd)
             else:

@@ -12,7 +12,7 @@ from config_names import (DEFAULT_ENVIRONMENT_PREFIX, ENV_NAME, FLAG, LEGACY_LAU
                           setting_env, setting_flag)
 from runtime_settings import FLOAT32_MAX
 
-BACKENDS = ("ink2_v1", "strata-inkling", "strata", "strata-split")
+BACKENDS = ("ink2_v1", "strata-inkling", "strata", "strata-split", "q4e")
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 ENTRY_BINARY = os.environ.get("SCREAM_ENTRY_BINARY")
 DEFAULTS = {
@@ -399,6 +399,14 @@ def strata_sampling_flags(layer, named_temperature, legacy_wins):
     return {**layer, "engine_options": kept, "sampling": {**named, **sampling} if legacy_wins else {**sampling, **named}}
 
 
+def check_q4e_environment_names(layer, controls):
+    if controls["legacy_names"]:
+        return
+    for name in mapping(layer.get("env", {}), "env"):
+        if name.startswith("Q4E_"):
+            raise ValueError(f"use env.{name.lower()} or enable legacy_names for {name}")
+
+
 def configuration_sources(document, cli, environ):
     document = mapping(document, "configuration")
     check_keys(document, {*CONTROL_DEFAULTS, *NAMING_DEFAULTS, "settings", "profiles"}, "configuration field")
@@ -407,6 +415,9 @@ def configuration_sources(document, cli, environ):
     named = launcher_environment(environ, naming, keys)
     settings = mapping(document.get("settings", {}), "settings")
     check_keys(settings, DEFAULTS.keys(), "setting")
+    for layer in (settings, cli, *(p.get("settings", {}) for p in mapping(document.get("profiles", {}), "profiles").values()
+                                    if isinstance(p, dict))):
+        check_q4e_environment_names(layer, naming)
     profiles = profiles_from(document, naming["legacy_name_precedence"] == "legacy")
     for name in profiles:
         tuple(lineage(profiles, name))
@@ -559,6 +570,8 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
     env_values = merge(env_values, members)
     bindings = NATIVE_ENV_FLAGS.get(values["backend"], {}) if isinstance(values["backend"], str) else {}
     inherited = {key: environ[key] for key in bindings if key in environ and controls["legacy_names"]}
+    if values["backend"] == "q4e" and controls["legacy_names"]:
+        inherited.update({key: value for key, value in environ.items() if key.startswith("Q4E_")})
     explicit_env = worker_environment_map(environ, controls, json_value(named["env"]) if "env" in named else {})
     env_options = env_values.get("engine_options", {})
     for legacy, flags in bindings.items():
@@ -614,6 +627,7 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
 
 def worker_environment_map(environ, controls, whole, *, warn=True):
     legacy_wins = controls["legacy_name_precedence"] == "legacy"
+    check_q4e_environment_names({"env": whole}, controls)
     explicit = normalize_map("env", whole, legacy_wins, warn=warn)
     members = environment_members(environ, controls, {"env"}, json_value, warn=warn).get("env", {})
     if controls["legacy_names"]:
