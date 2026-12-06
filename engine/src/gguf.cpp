@@ -210,6 +210,12 @@ void Gguf::convert_small_tensors() {
             else conv::repack_q6_k_halves(t, owned_.back()), ++q6h;
             continue;
         }
+        if (merged_ > 0 && (t.type == T_BF16 || t.type == T_F16) && t.name.find("_exps.") != std::string::npos) {
+            owned_.emplace_back();
+            conv::convert(t, T_Q8_0, owned_.back());
+            ++converted_;
+            continue;
+        }
         const uint32_t want = conv::wanted_type(t.name, draft);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();

@@ -777,7 +777,7 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
 // into base. Flags [set][0]: the rows are in; [set][1]: the receiver has them (the sender's next use of the set waits for that). Every
 // card makes the same calls in the same order (seq)
 void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_gather: two cards");
+    if (NCARD != 2) throw std::runtime_error("pf_gather: two cards only");
     const unsigned seq = ++p.gseq;
     const int set = (int) (seq & 1u), own = (g + 1) % NCARD, oth = g;
     auto r0 = [&](int k) { return k * C / NCARD; };
@@ -812,7 +812,7 @@ __global__ void k_lat_zadd(const __half* __restrict__ z, __half* __restrict__ r,
 // of this card's groups into lrx (pf_lat_zadd adds this card's, a pass later). Every card makes the same calls in the same order (lseq), and
 // the exchange is the last thing a card queues in its pass: the other card's send must be queued before this card queues more
 void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_lat_swap: two cards");
+    if (NCARD != 2) throw std::runtime_error("pf_lat_swap: two cards only");
     if (!p.lrx || !p.lflags || !p.lnflags) throw std::runtime_error("FNX_LAT_SPLIT: the prompt path's latent exchange buffers");
     const unsigned seq = ++p.lseq;
     const int set = (int) (seq & 1u), own = h * LAT_HW, oth = (1 - h) * LAT_HW;   // lat16's columns: this card's groups, the other's
@@ -1537,7 +1537,7 @@ void Engine::d2_pf_finish() {
     if (from < 0 || n <= 0) return;
     for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt sync");
     // what a card did not sum itself comes from the other one
-    static_assert(NCARD == 2, "d2_pf_finish: two cards");
+    if (NCARD != 2) throw std::runtime_error("d2_pf_finish: two cards only");
     bool whole = true;
     for (int c = 0; c < NCARD && whole; ++c) {
         std::vector<char> have((size_t) n, 0), oth((size_t) n, 0);
