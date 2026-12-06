@@ -263,7 +263,8 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
                 const uintptr_t a0 = ((uintptr_t) t.data + lo + PG - 1) / PG * PG, e0 = ((uintptr_t) t.data + lo + n) / PG * PG;
                 if (e0 <= a0) continue;
                 madvise((void*) a0, e0 - a0, MADV_DONTNEED);
-                if (fd >= 0 && at_offset) posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
+                if (fd >= 0 && at_offset && !env_flag("FNX_KEEP_PAGE_CACHE"))
+                    posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
             }
         });
     for (auto& x : th) x.join();
@@ -433,6 +434,8 @@ struct Up {
                 if (b > most) most = b, ec.arena_pool = p;
             }
         }
+        ec.arena_all = arena_score && env_flag("FNX_ARENA_ALL");
+        if (ec.arena_all && !perm.empty()) throw std::runtime_error("FNX_ARENA_ALL: not with FNX_EXPERT_DYN_GIB");
         std::vector<int> owner, slot_of((size_t) NL * NEXP, -1);
         auto permanent = [&](int l, int e) { return !perm.empty() && perm[(size_t) l][(size_t) e]; };
         for (int p = 0; p < ec.n_pools; ++p) {
@@ -441,7 +444,7 @@ struct Up {
                 if (ec.pool_of[l] == p)
                     for (int e = 0; e < NEXP; ++e)
                         if (res[(size_t) l][(size_t) e] && !permanent(l, e)) owner.push_back(l * NEXP + e);
-            if (p == ec.arena_pool)
+            if (p == ec.arena_pool || ec.arena_all)
                 std::stable_sort(owner.begin() + ec.s0[p], owner.end(),
                                  [&](int a, int b) { return (*arena_score)[(size_t) a] < (*arena_score)[(size_t) b]; });
             for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
@@ -451,7 +454,7 @@ struct Up {
                                          std::to_string(2 * MAXT * TOPK) + " (fewer experts in RAM)");
             ec.dn_off[p] = sizes[(size_t) p].first;
             ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
-            if (p == ec.arena_pool) continue;
+            if (p == ec.arena_pool || ec.arena_all) continue;
             ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
             if (track) track->push_back(ec.pool[p]);
             c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
@@ -477,7 +480,7 @@ struct Up {
         ec.arena_full = arena_score && ec.n_slots == NL * NEXP;
         for (int s = 0; s < ec.n_dyn; ++s) {
             const int i = owner[(size_t) s], p = ec.pool_of[i / NEXP];
-            if (p == ec.arena_pool) continue;
+            if (p == ec.arena_pool || ec.arena_all) continue;
             const LayerW& L = c.L[(size_t) (i / NEXP)];
             char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
             ck(cudaMemcpy(at, hgu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "expert cache: fill");
@@ -1974,7 +1977,10 @@ void model_loaded(Model& m) {
             continue;
         }
         madvise((void*) m.g.shard_base(s), m.g.shard_size(s), MADV_DONTNEED);
-        const int fd = ::open(m.g.shard_path(s).c_str(), O_RDONLY);
+        // FNX_KEEP_PAGE_CACHE=1: the files' pages stay in the page cache (a box with RAM to spare whose model sits on a slow disk
+        // loads again from RAM), and the stager reads through it (gguf.cpp)
+        static const bool keep_cache = env_flag("FNX_KEEP_PAGE_CACHE");
+        const int fd = keep_cache ? -1 : ::open(m.g.shard_path(s).c_str(), O_RDONLY);
         if (fd >= 0) {
             posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(fd);

@@ -209,6 +209,105 @@ blocks are tried before the rules below send it back to the chain. The edits and
   (`FNX_DFLASH2_Q8=0`: a float kernel, 3.7 ms). Half precision would not be faster on a P100: cuBLAS over f16 weights at 8
   rows takes 0.153 ms for a layer's gate | up and 0.125 for its down, the Q8_0 kernel with its quantization 0.144 and 0.116.
 - Not done: `setup.sh` neither downloads the drafter nor writes the two settings; the Flash-Next build has no drafter.
+## The Q8_0 file
+
+Q8_0 (60 GB with its lookup table) does not fit: with the profile below 2,268 of its 10,240 experts wait in RAM. `FNX_CPU_EXPERTS=1` computes a
+window's missing experts on the CPU instead of copying them in, and three additions make that path cheaper here:
+
+- the Q8_0 gate|up rows on the CPU in AVX2 (`gu_chunk_q8`), as Q4_K and Q5_K already were;
+- `FNX_CPU_TAKE1=3` with `FNX_CPU_POST_RR=1`: the hand-off runs in every layer of every window once an expert is in RAM,
+  whether the layer misses one or not. The router's last block now posts the CPU's list (no post kernel, no fork and join
+  on a third stream), and the CPU's rows are taken by extra blocks of the down rows' launch (no wait and scatter launches);
+- `FNX_KEEP_PAGE_CACHE=1`: the files stay in the page cache after a load. Without it a load drops them and the next one
+  reads 37 GB from the disk again (ours is an HDD).
+
+`profile/qwen4-35b-q8_0-256k.template.json` is the profile these were measured with (6 GiB of the experts in RAM by
+`engine/data/expert-routes-qwen4-35b.bin`, tallies of our own requests; 262,144 positions; the lookup table and the token embedding, 22.3 GB, locked in RAM).
+`setup.sh` does not write it yet, and its picture settings are the 4-bit template's,
+untested with this file.
+
+2 x P100 at 150 W a card (two Xeon E5-2696 v3, 16 threads a card), that profile on main (675afa93, built with the
+page-cache switch alone) and with the three, three rounds, interleaved, tok/s:
+
+| | six questions through the server | fresh (12 prompts) | edits, Python / Markdown | reading 38,844 tokens | writing right after it |
+|---|---:|---:|---|---:|---:|
+| main | 112.1 | 106.6 | 219 / 240 | 1,741 | 94.4 |
+| with the three | **120.8** | **116.4** | 223 / 243 | 1,739 | 112.1 |
+
+The same values: the yardstick on the CPU path is byte-identical with `FNX_CPU_TAKE1=3 FNX_CPU_POST_RR=1` and without them,
+for this file and for UD-Q4_K_XL with 2 GiB of its experts in RAM and `FNX_ROWS_W=1` (whose down kernels step aside for a
+launch that carries the CPU's rows).
+
+### UD-Q4_K_XL once a long conversation has taken expert slots
+
+For UD-Q4_K_XL the CPU path needed a decoder for the Q6_K half blocks its down experts are repacked into (`ref_q6_kh`,
+`simd_q6_kh`: the Q6_K decoder's values). Without it the path switched itself off for that file, and an expert whose slot
+the K/V pool had taken was copied in when picked. The 768k profile with `--vram-elastic`, expert slots lent as a long
+conversation takes them (POST /v1/vram; eight greedy prompts of 300 tokens at each step, then `bench.py` at the last one),
+2 x P100 at 150 W, three rounds, interleaved, tok/s:
+
+| experts off the cards | main (675afa93) | with `FNX_CPU_EXPERTS=1 FNX_CPU_POST_RR=1 FNX_CPU_TAKE1=1` |
+|---:|---:|---:|
+| 0 | 156.5 | 158.0 |
+| 1,427 | 136.0 | 138.8 |
+| 2,768 | 108.7 | **127.5** |
+| 2,768, `bench.py` fresh | 109.9 | **118.6** |
+| 2,768, edits Python / Markdown | 172 / 209 | **236 / 264** |
+
+With `FNX_ROWS_W=1` this file's take is `FNX_CPU_TAKE1=1`, not 3 (123.2 at 2,768): a launch that carries the CPU's rows
+keeps the old down kernel. The 768k template does not set the three: whether the path pays depends on the box's CPUs.
+
+## A long conversation's memory from every expert pool, and lending that changes no value
+
+UD-Q4_K_XL's experts sit in three pools by size: layers 0-15 (0.91 MiB a card's half), 16-23 (0.97) and 24-39 (1.10). As a
+conversation grows its K/V pages borrow expert slots (`FNX_ARENA`), but only from the largest pool, so a long conversation
+pushes out experts of layers 24-39 that are still used while colder ones elsewhere stay. And a lent expert, copied in for a
+window or computed on the CPU, added its sums in another order than a resident one: the answers changed with what was lent
+(a long conversation's pages, or the slots the picture encoder takes with `--vram-elastic`).
+
+- `FNX_ARENA_ALL=1`: all three pools are in the card's arena, each coldest first, and the K/V pool borrows the coldest slot
+  a byte of any pool next (a plan made at load). The borrowed pages are no longer one run, so the K/V pool's top is a count
+  and a step's page is looked up; with `--vram-elastic` the encoder's pages go back to the driver a run at a time (a run a
+  pool). Not with `FNX_PF_LEND` or more than one lane.
+- `FNX_ROWS_P2_G1=1`: the experts copied in for a window (phase 2) run on the lanes `FNX_ROWS_G1` gives phases 0 and 1, so a
+  copied-in expert's rows add their parts in a resident one's order.
+- `FNX_CPU_EXACT` now covers Qwen4's down rows (Q5_K, and the Q6_K half blocks the loader repacks), and takes its gate|up
+  lanes from `FNX_ROWS_G1` (4 in the Qwen4 profile, where it assumed `FNX_ROW_G`'s 2). Written by a second machine's session
+  (two P100, one on PCIe x4, a 4-core i7); its tests: `split_cpu_exact_test`, and `split_cpu_exact_gpu_test` against the
+  card's row kernels with `FNX_ROWS_G1=4` and `FNX_ROWS_W=1` (1,843,200 values, 0 differ).
+- `FNX_ARENA_PRELEND_FILE=<file>` (a test): the number in the file is how many borrowed pages are held unused, as a long
+  conversation's would be, read before every window.
+
+The 768k template sets `FNX_ARENA_ALL=1` and `FNX_ROWS_P2_G1=1`.
+
+**The same values.** The yardstick (5 texts, 4,995 positions through decode windows) with the two switches is byte-identical
+with nothing lent and with 3,000 borrowed pages held; without them, 3,000 pages held change it. With 4,000 MiB given to the
+driver and taken back before every window (`FNX_VRAM_CHURN=4000`, 320 times, 1.86 GiB a card each time) it stays
+byte-identical. Six greedy answers through the server are the same with nothing given up, with the encoder's 1,623 MiB held
+and with 3,000 pages held (without the switches: three of six change with the pages held). In our own build, with the CPU path
+exact, a real 690,970-token conversation got the same answer with one pool lending and with all three (without the exact
+paths the two answers parted after 49 characters).
+
+**Speed.** The template's profile with `--vram-elastic`, 2 x P100 at 150 W, eight greedy prompts of 300 tokens at each step
+with memory given up as the encoder or a long conversation would take it; three rounds, interleaved, tok/s:
+
+| memory given up | as main does | `FNX_ARENA_ALL=1 FNX_ROWS_P2_G1=1` |
+|---|---:|---:|
+| nothing | 157.5 | 157.6 |
+| the encoder's 1,623 MiB | 135.6 | 137.3 |
+| 1,300 borrowed pages (a conversation about 400k tokens long) | 134.4 | 137.8 |
+| 2,600 (about 650k) | 97.4 | **124.6** |
+| 3,200 (about 760k) | 66.7 | **117.7** |
+
+With every pool lending the K/V pool reaches 1,621,440 positions with the template's 4,096-row prompt chunks, so
+`--max-context 1048576` needs no smaller chunks (1,048,576 needed 1,024-row chunks before, a short read 19 % slower): the
+template with it reaches 1,647,168 positions, and one run of bench.py gave fresh 143.9 tok/s, edits 262 / 282, a
+38,844-token read 1,821 and the answer after it 135.8. In our build a 938,595-token conversation was read at 1,094.5 tok/s
+that way (907 with the 1,024-row chunks).
+
+Copying the lent experts in beat computing them on the CPU exactly on our two Xeons (with 3,200 pages held: copies 131.3,
+the exact CPU path 117.4, the plain fp32 CPU path 140.6 in our build with the drafter). On the 4-core machine the CPU path
+costs more still. With `FNX_CPU_EXPERTS=1` and without `FNX_CPU_EXACT` the answers still change with what is lent.
 
 ## What changed in the engine
 

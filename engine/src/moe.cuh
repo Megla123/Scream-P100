@@ -24,7 +24,7 @@ template <int T> constexpr int rr_rows() { return RR_THREADS / 32 / RR_WPR * rr_
 __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list, int cpu = 0, int* cpu_list = nullptr, int cpu_share = 100) {
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
-    if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
+    if (ec.arena_full && ((p != ec.arena_pool && !ec.arena_all) || lent == 0)) {
         if (lane == 0) {
             list[0] = 0;
             if (cpu == 2) cpu_list[0] = 0;
@@ -556,6 +556,27 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
     if (rt.cpu_dev && warp == 0 && lane == 0) {   // FNX_CPU_EXPERTS: the list's number (CpuDev: seq, then want), 0 when it is empty; the side stream publishes it
         unsigned* cd = (unsigned*) rt.cpu_dev;
         cd[1] = kc ? ++cd[0] : 0u;
+    }
+    // FNX_CPU_POST_RR: this block posts the list, the picks and the window's rows (rt.xh: every block wrote its share and fenced
+    // before the counter) into the CPU's mailbox, as k_cpu_post does on the third stream: no launch and no fork and join a layer
+    if (rt.cpu_box && rt.cpu == 1 && kc > 0) {
+        __shared__ unsigned pss[RR_THREADS];
+        CpuBox* cbox = (CpuBox*) rt.cpu_box;
+        __syncthreads();   // the list's number is written
+        pss[e] = box_copy(list, topi, T, rt.xh, cbox, min(kc, DMA_MAX), e, RR_THREADS, 0, T);
+        __threadfence_system();
+        __syncthreads();
+        if (e == 0) {
+            unsigned sum = 0;
+            for (int i = 0; i < RR_THREADS; ++i) sum += pss[i];
+            cbox->n = min(kc, DMA_MAX);
+            cbox->T = T;
+            cbox->layer = layer;
+            cbox->sum = sum;
+            __threadfence_system();
+            cbox->seq = ((const unsigned*) rt.cpu_dev)[1];
+            __threadfence_system();
+        }
     }
     if (rt.box && warp == 0) {
         DmaBox* box = (DmaBox*) rt.box;

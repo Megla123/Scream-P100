@@ -295,6 +295,7 @@ struct RouteTail {
     const unsigned* keep = nullptr;   // FNX_EXPERT_MASK (maska_patch.py): the layer's kept experts, a bit each (null: every one)
     int cpu = 0;                      // FNX_CPU_EXPERTS (p100_cpu.cuh): the plan lists the layer's misses and gives them no slot
     void* cpu_dev = nullptr;          // and the router's last block numbers the list for the wait (CpuDev's seq and want) and marks its jobs
+    void* cpu_box = nullptr;          // FNX_CPU_POST_RR: and posts the list, the picks and the rows into the CPU's mailbox itself (no k_cpu_post)
     // cpu 2 (FNX_CPU_SHARE below 100): cpu_share per cent of the misses (to the nearest whole expert; those with the fewest rows) listed in cpu_list
     // for the CPU; the others take slots as without the CPU path (list, and box: the copy engine's mailbox)
     int* cpu_list = nullptr;
@@ -347,7 +348,7 @@ void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache&
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
 // FNX_ARENA: the arena pool's first `to` slots lent where `from` were (from < to: slots [from, to) lent, their experts
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
-void arena_slots(const ExpertCache& ec, int from, int to, void* st);
+void arena_slots(const ExpertCache& ec, int p, int from, int to, void* st);   // pool p (the arena pool; any with FNX_ARENA_ALL)
 // part rows of N from silu(gate) * up of the gu rows
 void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st);
 // GP100: the decode window's routed experts, a lane per row (p100_moe_rows.cuh); x: FP16 rows
