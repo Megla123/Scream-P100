@@ -28,7 +28,7 @@ nav { display: flex; align-items: center; gap: .75rem; margin: 1rem 0; }
 <label>Search <input type="search" id="query" placeholder="Setting or legacy name"></label>
 <label>Engine <select id="engine"><option value="">All engines</option></select></label>
 <label>Mode <select id="mode"><option value="serve">HTTP serving</option><option value="native">Native</option></select></label>
-<label>Applicability <select id="use"><option value="">All options</option><option value="used">Used</option><option value="unused">Ignored</option><option value="unknown">Worker-dependent</option></select></label>
+<label>Applicability <select id="use"><option value="">All options</option><option value="used">Used</option><option value="used-or-unknown">Used or worker-dependent</option><option value="unused">Ignored</option><option value="unknown">Worker-dependent</option></select></label>
 <button type="reset">Clear filters</button>
 </form>
 <nav aria-label="Results pages"><button id="previous" type="button">Previous</button><output id="status" aria-live="polite"></output><button id="next" type="button">Next</button></nav>
@@ -61,8 +61,9 @@ function render() {
   const mode = get("mode").value;
   const visible = engines.filter(([id]) => !get("engine").value || id === get("engine").value);
   const filter = get("use").value;
+  const statuses = filter === "used-or-unknown" ? ["used", "unknown"] : [filter];
   const items = rows.filter(row => JSON.stringify(row).toLowerCase().includes(query) &&
-      (!filter || visible.some(([id]) => applicability(row.name, id, mode)[0] === filter)));
+      (!filter || visible.some(([id]) => statuses.includes(applicability(row.name, id, mode)[0]))));
   const offset = page * size;
   const table = get("results");
   table.replaceChildren();
