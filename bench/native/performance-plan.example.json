@@ -1,0 +1,30 @@
+{
+  "candidate_repo": "/path/to/unified-execution-core",
+  "candidate_revision": "HEAD",
+  "megla_repo": "/path/to/standalone-inkling2",
+  "strata_repo": "/path/to/standalone-strata",
+  "nvcc": "/path/to/cuda/bin/nvcc",
+  "host_compiler": "g++-13",
+  "rounds": 3,
+  "cuda_repeats": 15,
+  "cuda_launches": 96,
+  "cuda_devices": [
+    {"uuid": "GPU-00000000-0000-0000-0000-000000000001", "arch": 60},
+    {"uuid": "GPU-00000000-0000-0000-0000-000000000002", "arch": 60}
+  ],
+  "flash_prefill": {
+    "baseline": "/path/to/original-strata/strata",
+    "candidate": "/path/to/unified/scream-p100",
+    "model": "/path/to/flash-next.gguf",
+    "pack": "/path/to/flash-next-pack",
+    "expert_profile": "/path/to/expert-profile.bin",
+    "device_order": "GPU-00000000-0000-0000-0000-000000000001,GPU-00000000-0000-0000-0000-000000000002",
+    "rounds": 7
+  },
+  "model_serving": {
+    "inkling-megla-serial": "plans/inkling-megla-serial.json",
+    "inkling-strata-parallel": "plans/inkling-strata-parallel.json",
+    "flash-next-split-serial": "plans/flash-next-split-serial.json",
+    "flash-next-strata-layer-http": "plans/flash-next-strata-layer-http.json"
+  }
+}

@@ -1,0 +1,108 @@
+--- a/engine-inkling2/src/ink2_v1.cu
++++ b/engine-inkling2/src/ink2_v1.cu
+@@ -329,6 +329,7 @@
+     }
+     std::array<int, NPASS> rd_k = rd_ks(NC == 1 ? nullptr : getenv("INK2_READ_EXPERTS"));
+     int rd_exact = getenv("INK2_READ_EXACT") ? std::max(0, atoi(getenv("INK2_READ_EXACT"))) : 2048;
++    bool rd_split_tail = getenv("INK2_READ_SPLIT_TAIL") && atoi(getenv("INK2_READ_SPLIT_TAIL")) != 0;
+     bool rd_read = false;                 // generate() sets it while it reads the prompt
+     long long rd_tail_from = 1LL << 62;   // the prompt's first position that is read in full
+     bool rd_any() const {
+@@ -4060,6 +4061,15 @@
+     } read_passes{e};
+     e.rd_read = true;
+     e.rd_tail_from = (long long) tok.size() - e.rd_exact;
++    const bool split_tail = e.rd_split_tail && e.rd_any();
++    auto read = [&](int from, int end) {
++        const auto tail = e.rd_tail_from;
++        if (split_tail && from < tail && tail < end) {
++            e.feed(tok.data() + from, (int) tail - from, false, cancelled);
++            from = (int) tail;
++        }
++        e.feed(tok.data() + from, end - from, false, cancelled);
++    };
+     if (e.ck_on) {
+         // p21: checkpoints on the way: at the hints (where the prompt's messages start: the last one always, others when ck_gap
+         // tokens past the stop before), every ck_every tokens of a long stretch, and before the last token (p8's place)
+@@ -4076,18 +4086,18 @@
+             if (h > at && (i + 1 >= cand.size() || h - at >= e.ck_gap)) stops.push_back(at = h);   // the last hint and n - 1 always
+         }
+         scream::prefill_with_checkpoints((int) same, n, stops, [&](scream::PrefillSpan<int> span) {
+-            e.feed(tok.data() + span.begin, span.size(), false, cancelled);
++            read(span.begin, span.end);
+         }, [&](int) {
+             const double tc = now_s();
+             e.ck_take();
+             g.ck_s += now_s() - tc;
+         });
+     } else if (e.snap && n - (int) same >= 2) {   // p8: all but the last token, the snapshot, then the last token
+-        e.feed(tok.data() + same, n - 1 - (int) same, false, cancelled);
++        read((int) same, n - 1);
+         e.snapshot();
+-        e.feed(tok.data() + n - 1, 1, false, cancelled);
++        read(n - 1, n);
+     } else {
+-        e.feed(tok.data() + same, n - (int) same, false, cancelled);
++        read((int) same, n);
+     }
+     if (cancelled && (*cancelled)()) throw PrefillCancelled{};
+     g.read_s = now_s() - t0;
+@@ -4427,6 +4437,36 @@
+             else if (a == "--logits") logits_out = nx();
+             else if (a == "--logits-all") { logits_out = nx(); logits_all = true; }   // every row of the last window (writing path)
+             else if (a == "--mtp") mtp = nx();
++            else if (a == "--help") {
++                std::puts("Usage: ink2_v1 --model FILE (--tokens FILE | --serve SOCKET) [--ctx N]\n"
++                          "  --read-experts K1,K2,K3   Per-pass prefill expert counts (1-8 each)\n"
++                          "  --read-exact N           Full-expert prompt tail in tokens (default 2048)\n"
++                          "  --read-split-tail 0|1    Split prefill at the tail boundary (default 0)");
++                help_requested = true;
++                return 0;
++            }
++            else if (a == "--read-experts" || a == "--read-exact" || a == "--read-split-tail") {
++                const std::string value = i + 1 < argc ? argv[++i] : "";
++                const char* key;
++                bool valid;
++                if (a == "--read-experts") {
++                    key = "INK2_READ_EXPERTS";
++                    valid = value.size() == 5 && value[1] == ',' && value[3] == ',' &&
++                            value[0] >= '1' && value[0] <= '8' && value[2] >= '1' && value[2] <= '8' &&
++                            value[4] >= '1' && value[4] <= '8';
++                } else if (a == "--read-exact") {
++                    key = "INK2_READ_EXACT";
++                    valid = !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
++                            std::strtoll(value.c_str(), nullptr, 10) <= 2147483647;
++                } else {
++                    key = "INK2_READ_SPLIT_TAIL";
++                    valid = value == "0" || value == "1";
++                }
++                if (!valid || setenv(key, value.c_str(), 1) != 0) {
++                    std::fprintf(stderr, "invalid value for %s (see --help)\n", a.c_str());
++                    return 2;
++                }
++            }
+             else if (a == "--draft-vocab") draft_vocab = nx();
+             else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
+         }
+@@ -4447,11 +4487,13 @@
+     }
+
+     int load() {
++        if (help_requested) return 0;
+         engine.emplace(model, ctx, mtp, num_passes, draft_vocab);
+         return 0;
+     }
+
+     int execute(scream::WorkerClock::time_point) {
++        if (help_requested) return 0;
+         Engine& e = *engine;
+         const int eos = (int) e.g.i("tokenizer.ggml.eos_token_id");
+         if (!sock.empty()) return serve(e, sock, eos, shared_sampler, default_sampling, repetition_guard, draft_verification);
+@@ -4530,6 +4572,7 @@
+     std::string model, tokens, dump, sock, logits_out, mtp, draft_vocab;
+     std::optional<std::string> sampling_fields;
+     int gen = 0, ctx = 32768, num_passes = NPASS;
++    bool help_requested = false;
+     bool logits_all = false, repetition_guard = false, shared_sampler = false;
+     DraftVerification draft_verification = DraftVerification::target;
+     SampleOpts default_sampling;
