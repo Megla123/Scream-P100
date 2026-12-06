@@ -159,7 +159,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
     // of the cards': every card has the same pages)
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8()) {
+    // FNX_KV_CTX_EXACT=1: int8 pages for exactly the context, not as many as fit in its f16 bytes; with one
+    // lane the rest of those pages is never used (a request cannot pass --max-context), so the VRAM goes to a longer context
+    if (kv_q8() && !env_flag("FNX_KV_CTX_EXACT")) {
         double ratio = 1e9;
         for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
         ctx_pages = (int) (ctx_pages * ratio);
