@@ -298,20 +298,22 @@ def capture(options):
                 first = pool.submit(issue, *group[0], first_output=first_output,
                                     transport=(sockets, cancelled))
                 deadline = time.monotonic() + options.timeout
-                while not first_output.wait(0.05):
+                while time.monotonic() < deadline:
+                    remaining = deadline - time.monotonic()
+                    if first_output.wait(min(0.05, max(0.0, remaining))):
+                        break
                     if first.done():
                         first.result()
-                        if first_output.is_set():
-                            break
-                        raise ValueError("first request finished without output")
-                    if time.monotonic() >= deadline:
-                        cancelled.set()
-                        if sockets and sockets[0] is not None:
-                            try:
-                                sockets[0].shutdown(socket.SHUT_RDWR)
-                            except OSError:
-                                pass
-                        raise ValueError("first request did not emit output before admission timeout")
+                        if not first_output.is_set():
+                            raise ValueError("first request finished without output")
+                if not first_output.is_set() or time.monotonic() >= deadline:
+                    cancelled.set()
+                    if sockets and sockets[0] is not None:
+                        try:
+                            sockets[0].shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    raise ValueError("first request did not emit output before admission timeout")
                 second = pool.submit(issue, *group[1])
                 results = [first.result(), second.result()]
             else:
