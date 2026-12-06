@@ -46,7 +46,7 @@ class SettingsReferenceTest(unittest.TestCase):
         self.assertIn("SP100_SAMPLING__TOP_K", reference_text(entries, "settings.sampling.top_k"))
         self.assertIn("CUSTOM_CONTEXT", reference_text(entries, "CUSTOM_CONTEXT", prefix="CUSTOM"))
         self.assertIn("SP100_LEGACY_NAMES", reference_text(entries, "legacy_names", prefix="CUSTOM"))
-        self.assertIn("settings.engine_options.parallel", reference_text(entries, "--slots"))
+        self.assertIn("settings.engine_options.concurrent_requests", reference_text(entries, "--slots"))
         self.assertIn("settings.sampling.temperature", reference_text(entries, "--temp"))
         self.assertIn("settings.server_options.gpu", reference_text(entries, "--gpu"))
         self.assertIn("settings.engine_options.example_flag", reference_text(entries, "SP100_ENGINE_OPTIONS__EXAMPLE_FLAG"))

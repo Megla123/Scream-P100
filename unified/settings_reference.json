@@ -5,7 +5,10 @@
       "kind": "discovery",
       "summary": "Select the user configuration file.",
       "values": "Path to a readable JSON object. Omit it to use shipped profiles and other supplied inputs.",
-      "lookup_aliases": ["--cookbook", "cookbook"],
+      "lookup_aliases": [
+        "--cookbook",
+        "cookbook"
+      ],
       "related": [
         "environment_prefix",
         "legacy_names"
@@ -15,7 +18,10 @@
       "kind": "control",
       "summary": "Select a named profile and its ancestors.",
       "values": "A shipped or file-defined profile name. Omit it to apply the default profile when enabled. JSON null selects no explicit profile.",
-      "lookup_aliases": ["--recipe", "recipe"],
+      "lookup_aliases": [
+        "--recipe",
+        "recipe"
+      ],
       "related": [
         "profiles.<profile>.extends",
         "ignore_default_profile"
@@ -25,7 +31,10 @@
       "kind": "control",
       "summary": "Skip automatic inheritance of the default profile.",
       "values": "Boolean. Default false. Use --no-ignore-default-profile or --no-ignore-default-recipe to restore automatic inheritance. An explicit selection or extends: default still applies the profile.",
-      "lookup_aliases": ["--ignore-default-recipe", "--no-ignore-default-recipe"],
+      "lookup_aliases": [
+        "--ignore-default-recipe",
+        "--no-ignore-default-recipe"
+      ],
       "related": [
         "profile"
       ]
@@ -102,22 +111,43 @@
       "kind": "command",
       "summary": "Export a profile as versioned JSON.",
       "values": "Path to a new file, or - for standard output. Resolves the selected file's declarations and profile inheritance without launch overrides.",
-      "lookup_aliases": ["--export-recipe", "export_recipe"],
-      "related": ["config", "profile", "import_profile"]
+      "lookup_aliases": [
+        "--export-recipe",
+        "export_recipe"
+      ],
+      "related": [
+        "config",
+        "profile",
+        "import_profile"
+      ]
     },
     "import_profile": {
       "kind": "command",
       "summary": "Import an exported profile into a configuration file.",
       "values": "Path to version 1 profile JSON. Use --config to select the destination and --profile to give the new entry a different name. An existing profile name is rejected.",
-      "lookup_aliases": ["--import-recipe", "import_recipe"],
-      "related": ["config", "profile", "export_profile", "parent_profile"]
+      "lookup_aliases": [
+        "--import-recipe",
+        "import_recipe"
+      ],
+      "related": [
+        "config",
+        "profile",
+        "export_profile",
+        "parent_profile"
+      ]
     },
     "parent_profile": {
       "kind": "command",
       "summary": "Choose a parent for an imported profile.",
       "values": "An existing shipped or file-defined profile name. Use with --import-profile. The new entry supplies differences against the inherited settings.",
-      "lookup_aliases": ["--parent-recipe", "parent_recipe"],
-      "related": ["import_profile", "profiles.<profile>.extends"]
+      "lookup_aliases": [
+        "--parent-recipe",
+        "parent_recipe"
+      ],
+      "related": [
+        "import_profile",
+        "profiles.<profile>.extends"
+      ]
     },
     "backend": {
       "kind": "setting",
@@ -202,7 +232,7 @@
       "related": [
         "backend",
         "engine_options.draft",
-        "engine_options.mtp"
+        "engine_options.mtp_runtime_directory"
       ]
     },
     "sampler": {
@@ -479,46 +509,6 @@
       "summary": "Reserve device memory when allocating extra Q4E slots.",
       "values": "Size in MiB. The worker default is 150."
     },
-    "engine_options.prompts": {
-      "kind": "setting",
-      "summary": "Set the Q4E native prompt-file input.",
-      "values": "Path to a JSON file containing token-ID arrays. Used in Q4E native mode."
-    },
-    "engine_options.greedy": {
-      "kind": "setting",
-      "summary": "Set the Q4E native generation length.",
-      "values": "Integer token count for the prompt-file worker."
-    },
-    "engine_options.parallel": {
-      "kind": "setting",
-      "summary": "Choose the maximum number of parallel Strata Inkling request slots.",
-      "values": "Integer 1–64 on Strata Inkling. Other backends have their own batching controls.",
-      "related": [
-        "engine_options.batch"
-      ],
-      "aliases": [
-        "--slots on Strata Inkling. --batch is also equivalent on that backend."
-      ]
-    },
-    "engine_options.batch": {
-      "kind": "setting",
-      "summary": "Set the worker's native batch slot count.",
-      "values": "Positive integer in the worker's supported range. On Strata Inkling use parallel for the same setting.",
-      "related": [
-        "engine_options.parallel"
-      ]
-    },
-    "engine_options.kv": {
-      "kind": "setting",
-      "summary": "Choose the worker's KV-cache representation.",
-      "values": "Strata Inkling accepts auto, fp16, fp8, k8v8, and k8v4. f16, fp8_e4m3, i8, and q8 are accepted aliases on that backend. Other workers have their own types.",
-      "related": [
-        "context"
-      ],
-      "aliases": [
-        "--kv-dtype on Strata Inkling."
-      ]
-    },
     "engine_options.gpus": {
       "kind": "setting",
       "summary": "Select GPU devices for the native Strata Inkling worker.",
@@ -581,22 +571,12 @@
         "engine_options.draft"
       ]
     },
-    "engine_options.mtp": {
-      "kind": "setting",
-      "summary": "Supply the path to Megla DSpark or Flash-Next MTP draft weights.",
-      "values": "Megla takes a compatible DSpark file. The Flash-Next split worker takes its MTP runtime directory, required when spec is above zero. Null clears an inherited flag.",
-      "related": [
-        "data_dir",
-        "num_passes",
-        "engine_options.spec"
-      ]
-    },
     "engine_options.spec": {
       "kind": "setting",
       "summary": "Set speculative draft depth for Flash-Next.",
       "values": "Nonnegative integer supported by the worker. Zero disables MTP drafting on the split worker.",
       "related": [
-        "engine_options.mtp",
+        "engine_options.mtp_runtime_directory",
         "engine_options.lookup"
       ]
     },
@@ -774,7 +754,7 @@
       "values": "The layer adapter accepts auto, mtp, dflash2, or off where supported. The split planner honors off in the absence of an explicit spec flag.",
       "related": [
         "engine_options.draft",
-        "engine_options.mtp",
+        "engine_options.mtp_runtime_directory",
         "engine_options.spec"
       ]
     },
@@ -1119,7 +1099,7 @@
       "summary": "Select the Strata Inkling KV offload policy.",
       "values": "auto, on, or off. Worker capabilities and selected compute platform apply.",
       "related": [
-        "engine_options.kv",
+        "engine_options.kv_cache_format",
         "context"
       ]
     },
@@ -1128,7 +1108,10 @@
       "summary": "Select the vocabulary remapping file used by a draft worker.",
       "values": "Readable compatible vocabulary file. Megla can supply its bundled mapping for a conventional launch.",
       "related": [
-        "engine_options.mtp"
+        "engine_options.mtp_runtime_directory"
+      ],
+      "aliases": [
+        "Legacy: Strata layer split --mtp-draft-vocab. Use the vocabulary compatible with the selected worker."
       ]
     },
     "engine_options.dspark": {
@@ -1277,6 +1260,137 @@
       "values": "Boolean. Strata opens the browser when --open is supplied and this value is absent or true. False vetoes --open.",
       "related": [
         "server_options.open"
+      ]
+    },
+    "engine_options.concurrent_requests": {
+      "kind": "setting",
+      "summary": "Worker slot count, with a backend-specific range.",
+      "values": "Worker slot count, with a backend-specific range. Independent of HTTP client concurrency.",
+      "aliases": [
+        "Legacy: --parallel, --batch or --slots where accepted."
+      ],
+      "lookup_aliases": [
+        "--slots",
+        "--parallel",
+        "--batch"
+      ]
+    },
+    "engine_options.kv_cache_format": {
+      "kind": "setting",
+      "summary": "Format supported by the selected worker.",
+      "values": "Format supported by the selected worker. Strata Inkling and layer split have different allowed formats.",
+      "aliases": [
+        "Legacy: --kv or Strata Inkling --kv-dtype."
+      ],
+      "lookup_aliases": [
+        "--kv",
+        "--kv-dtype"
+      ]
+    },
+    "engine_options.max_new_tokens": {
+      "kind": "setting",
+      "summary": "Native token budget.",
+      "values": "Native token budget. Portable prompt-file mode requires a positive integer and defaults to 32.",
+      "aliases": [
+        "Legacy: Megla --gen, layer split --max-new, or Q4E numeric --greedy."
+      ]
+    },
+    "engine_options.prompt_file": {
+      "kind": "setting",
+      "summary": "JSON array of nonempty token-ID arrays, tokenized for the selected model.",
+      "values": "JSON array of nonempty token-ID arrays, tokenized for the selected model."
+    },
+    "engine_options.token_output_file": {
+      "kind": "setting",
+      "summary": "New JSON file of generated token-ID arrays.",
+      "values": "New JSON file of generated token-ID arrays. Requires prompt_file. Defaults to stdout."
+    },
+    "engine_options.greedy_decoding": {
+      "kind": "setting",
+      "summary": "Boolean switch for Strata layer-split direct decode.",
+      "values": "Boolean switch for Strata layer-split direct decode.",
+      "aliases": [
+        "Legacy: Strata --greedy."
+      ]
+    },
+    "engine_options.benchmark_new_tokens": {
+      "kind": "setting",
+      "summary": "Strata Inkling native microbenchmark output length.",
+      "values": "Strata Inkling native microbenchmark output length.",
+      "aliases": [
+        "Legacy: Strata Inkling --gen."
+      ]
+    },
+    "engine_options.benchmark_prompt_ids": {
+      "kind": "setting",
+      "summary": "Strata Inkling microbenchmark token IDs or @path to a text file.",
+      "values": "Strata Inkling microbenchmark token IDs or @path to a text file.",
+      "aliases": [
+        "Legacy: Strata Inkling --prompt-ids."
+      ]
+    },
+    "engine_options.draft_model_file": {
+      "kind": "setting",
+      "summary": "Compatible drafter GGUF for Megla or Strata Inkling.",
+      "values": "Compatible drafter GGUF for Megla or Strata Inkling.",
+      "aliases": [
+        "Legacy: Megla --mtp or Strata Inkling --dspark."
+      ]
+    },
+    "engine_options.mtp_runtime_directory": {
+      "kind": "setting",
+      "summary": "External MTP runtime directory for layer or tensor split.",
+      "values": "External MTP runtime directory for layer or tensor split. Q4E uses its model’s embedded draft layer.",
+      "aliases": [
+        "Legacy: --mtp."
+      ]
+    },
+    "engine_options.q4e_prompt_file": {
+      "kind": "setting",
+      "summary": "JSON input to Q4E’s direct diagnostic runner.",
+      "values": "JSON input to Q4E’s direct diagnostic runner. Use prompt_file for portable generation.",
+      "aliases": [
+        "Legacy: Q4E --prompts."
+      ]
+    },
+    "engine_options.q4e_dump_prefix": {
+      "kind": "setting",
+      "summary": "Prefix for Q4E-specific native diagnostic artifacts.",
+      "values": "Prefix for Q4E-specific native diagnostic artifacts.",
+      "aliases": [
+        "Legacy: Q4E --dump."
+      ]
+    },
+    "engine_options.layer_dump_directory": {
+      "kind": "setting",
+      "summary": "Existing directory for Megla layer activations and logits.",
+      "values": "Existing directory for Megla layer activations and logits. Requires full trained pass count.",
+      "aliases": [
+        "Legacy: Megla --dump."
+      ]
+    },
+    "engine_options.binary_token_file": {
+      "kind": "setting",
+      "summary": "Megla input: signed 32-bit little-endian count, followed by that many signed 32-bit token IDs.",
+      "values": "Megla input: signed 32-bit little-endian count, followed by that many signed 32-bit token IDs.",
+      "aliases": [
+        "Legacy: Megla --tokens."
+      ]
+    },
+    "engine_options.inline_token_ids": {
+      "kind": "setting",
+      "summary": "Comma-separated token IDs for direct Strata layer-split generation.",
+      "values": "Comma-separated token IDs for direct Strata layer-split generation.",
+      "aliases": [
+        "Legacy: Strata layer split --tokens."
+      ]
+    },
+    "engine_options.text_token_file": {
+      "kind": "setting",
+      "summary": "Text input for direct Strata layer-split token generation.",
+      "values": "Text input for direct Strata layer-split token generation.",
+      "aliases": [
+        "Legacy: Strata layer split --tokens-file."
       ]
     }
   }

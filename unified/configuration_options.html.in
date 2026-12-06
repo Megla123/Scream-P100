@@ -50,11 +50,11 @@ function applicability(name, backend, mode) {
   const option = name.startsWith("engine_options.") ? name.slice("engine_options.".length) : null;
   if ((strict && option && !strict.includes(option)) || rule.unused ||
       (rule.backends && !rule.backends.includes(backend)) || (rule.mode && rule.mode !== mode)) return ["unused", "Ignored"];
-  const known = strict && option || rule.backends || rule.mode || rule.integer || rule.choices || rule.fraction || rule.minimum !== undefined || rule.rope_scale ||
+  const known = strict && option || rule.backends || rule.mode || rule.integer || rule.choices || rule.boolean || rule.fraction || rule.minimum !== undefined || rule.rope_scale ||
                 (!base?.validation && !name.includes("."));
   if (!known) return ["unknown", "Worker-dependent"];
   return ["used", "Used" + (rule.integer ? ` · ${rule.integer.join("–")}` :
-                                  rule.choices ? ` · ${rule.choices.join(", ")}` : rule.fraction ? " · 0 < value < 1" : rule.minimum !== undefined ? ` · ≥ ${rule.minimum}` : rule.rope_scale ? " · 0 or ≥ 1" : "")];
+                                  rule.choices ? ` · ${rule.choices.join(", ")}` : rule.fraction ? " · 0 < value < 1" : rule.minimum !== undefined ? ` · ≥ ${rule.minimum}` : rule.rope_scale ? " · 0 or ≥ 1" : rule.boolean ? " · true or false" : "")];
 }
 function modeApplicability(name, backend, mode) {
   if (mode !== "either") return applicability(name, backend, mode);

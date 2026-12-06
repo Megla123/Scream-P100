@@ -68,7 +68,7 @@ build-unified/scream-p100 --cookbook cookbook.json --print-settings
 build-unified/scream-p100 --cookbook cookbook.json --recipe inkling-short-run --print-settings
 ```
 
-Both resolve to `ink2_v1` with context `32768` and `INK2_CKPT_MB=4096`. The first resolves port `8080` and leaves the pass count to the backend. The second resolves port `8090` and two passes. For that reduced-pass Megla launch, the launcher omits its automatic DSpark path. Clear any inherited explicit `engine_options.mtp` or `engine_options.dump` before starting a reduced-pass profile.
+Both resolve to `ink2_v1` with context `32768` and `INK2_CKPT_MB=4096`. The first resolves port `8080` and leaves the pass count to the backend. The second resolves port `8090` and two passes. For that reduced-pass Megla launch, the launcher omits its automatic DSpark path. Clear any inherited explicit `engine_options.draft_model_file` or `engine_options.layer_dump_directory` before starting a reduced-pass profile.
 
 To start the configured service, omit `--print-settings`. `bash run.sh --unified` accepts the same launcher arguments. An installed runtime uses `bin/scream-p100` from its installation prefix. See the [build and staging instructions](README.md#stage-an-isolated-runtime).
 
@@ -250,7 +250,7 @@ Use named flags for scalar settings, such as `--host`, `--port`, `--num-passes`,
 
 ```sh
 build-unified/scream-p100 --config profiles.json --profile inkling-short-run \
-  --port 9224 --set 'env.ink2_ckpt_mb="8192"' --set 'engine_options.mtp=null' \
+  --port 9224 --set 'env.ink2_ckpt_mb="8192"' --set 'engine_options.draft_model_file=null' \
   --print-settings
 ```
 
@@ -411,14 +411,14 @@ support depend on the adapter used. Startup settings are resolved by Unified.
   "settings": {
     "strata_config": "/data/qwen4-q4e/profile.json",
     "server_directory": "/data/qwen4-q4e/strata-v0.2.9",
-    "engine_options": {"batch": 4},
+    "engine_options": {"concurrent_requests": 4},
     "env": {"q4e_slot_ctx": 8192, "q4e_kv_keep_tier_mib": 1500, "q4e_kv_min_cache": 20480}
   }
 }
 ```
 
-Set option overrides with `--set engine_options.batch=4` or
-`SP100_ENGINE_OPTIONS__BATCH=4`. Set worker environment overrides with
+Set option overrides with `--set engine_options.concurrent_requests=4` or
+`SP100_ENGINE_OPTIONS__CONCURRENT_REQUESTS=4`. Set worker environment overrides with
 `--set env.q4e_slot_ctx=8192` or `SP100_ENV__Q4E_SLOT_CTX=8192`.
 Use lowercase snake case under `settings.env`. The launcher translates
 `q4e_*` names to the worker's native variables at launch. Enable
@@ -428,7 +428,59 @@ and already contains worker-native names and flags. These remain its baseline
 defaults, with Unified settings layered above them.
 
 For Q4E's direct prompt-file mode, set `mode` to `native`, provide `model`
-and `engine_options.prompts`, and optionally set `engine_options.greedy`.
+and `engine_options.q4e_prompt_file`, and optionally set `engine_options.max_new_tokens`.
+To use the portable driver instead, set `engine_options.prompt_file`.
 Use `context` to override the native context. HTTP mode uses the upstream
 worker profile's context unless overridden. See the
 [settings reference](SETTINGS.md) and [paired benchmarks](../bench/native/README.md#qwen4).
+
+
+## Portable native prompting
+
+Provide a JSON array of nonempty token-ID arrays. Tokenize them for the
+selected model. Unified sends each prompt to the native backend and returns
+a JSON array with one generated token-ID array per prompt. The optional
+`token_output_file` writes the same result to a new file. The default token
+budget is 32 per prompt. Launch the appropriate Unified build before running
+this example, and supply any model assets or environment its worker requires.
+
+```bash
+scream-p100 --profile qwen-4-35b-q4e --mode native --model /data/model.gguf \
+  --set 'engine_options.prompt_file="/data/prompts.json"' \
+  --set engine_options.max_new_tokens=64 \
+  --set 'engine_options.token_output_file="/data/result.json"'
+```
+
+The worker controls sampling and stop behavior. A result can contain fewer
+tokens than the budget. Megla's prompt-file driver invokes its native
+binary-input path for each prompt, so multiple prompts can incur repeated
+model loading. Other Unified workers use the native line protocol for the
+file's prompts. Use the HTTP harness for serving-performance comparisons.
+
+## Canonical names and backend aliases
+
+Use `concurrent_requests` for worker slots, `kv_cache_format` for cache
+representation, and `draft_vocab` for the worker's matching draft vocabulary.
+Their valid ranges and formats follow the selected backend. The interactive
+reference shows these restrictions. Enable `legacy_names` to use native
+spellings like `batch`, `slots`, `parallel`, `kv_dtype`, or
+`mtp_draft_vocab` where the selected worker supports them. Existing upstream
+run files remain readable as worker-native adapter inputs.
+
+| Legacy flag | Worker | Unified option |
+| --- | --- | --- |
+| `--greedy N` | Q4E direct | `max_new_tokens` |
+| `--greedy` | Strata layer split | `greedy_decoding` |
+| `--gen N` | Megla | `max_new_tokens` |
+| `--gen N` | Strata Inkling | `benchmark_new_tokens` |
+| `--max-new N` | Strata layer split | `max_new_tokens` |
+| `--dump PREFIX` | Q4E direct | `q4e_dump_prefix` |
+| `--dump DIR` | Megla | `layer_dump_directory` |
+| `--mtp FILE` | Megla | `draft_model_file` |
+| `--dspark FILE` | Strata Inkling | `draft_model_file` |
+| `--mtp DIR` | Strata layer split and tensor split | `mtp_runtime_directory` |
+
+Q4E uses the drafter embedded in its model. Set `spec` to control its draft
+depth. Its upstream worker recognizes the legacy `--mtp` spelling and
+ignores its operand. Unified warns when it encounters it in legacy mode.
+The diagnostic dump options retain their backend-specific formats.

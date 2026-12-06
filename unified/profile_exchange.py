@@ -13,11 +13,20 @@ from config import (DEFAULTS, MAP_SETTINGS, check_keys, configuration_sources, m
 
 def configured_profile(document, selection, environ, *, sparse=True):
     controls, layers, _ = configuration_sources(document, selection, environ)
-    settings, _ = resolve(document, {}, {}, sources=(controls, layers, {}))
+    settings, _ = resolve(document, {}, {}, sources=(controls, layers, {}), unified_names=True)
     if sparse:
         declared = set().union(*(layer.keys() for layer in layers))
         settings = {key: value for key, value in settings.items() if key in declared or (key in MAP_SETTINGS and value)}
     return controls, settings
+
+
+
+def portable_names(settings):
+    if "engine_options" not in settings:
+        return settings
+    options = {key.removeprefix("--").replace("-", "_"): value
+               for key, value in settings["engine_options"].items()}
+    return {**settings, "engine_options": options}
 
 
 def encoded(data):
@@ -155,7 +164,7 @@ def import_profile(path, exported, name, parent):
             return configured_profile(updated, {"profile": name}, {}, sparse=False)[1]
 
         delta = verify_delta(settings, profile_delta(settings, inherited), resolve_overlay)
-        entries[name] = {**entry, "settings": delta}
+        entries[name] = {**entry, "settings": portable_names(delta)}
         write_json(path, updated, mode=mode)
     return name
 
@@ -165,7 +174,7 @@ def exchange_profile(document, cli, environ):
         controls, settings = configured_profile(document, cli, environ)
         if controls["profile"] is None:
             raise ValueError("select a profile to export with --profile")
-        exported = {"version": 1, "profile": controls["profile"], "settings": settings}
+        exported = {"version": 1, "profile": controls["profile"], "settings": portable_names(settings)}
         destination = cli["_export_profile"]
         if destination == "-":
             sys.stdout.write(encoded(exported))

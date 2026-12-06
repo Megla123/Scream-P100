@@ -292,7 +292,7 @@ Select the number of times the looped layers are visited.
 - **Environment** `SP100_NUM_PASSES`
 - **Valid values** Positive integer or null (default, trained count). Flash-Next takes one pass. Inkling is capped at its trained count. Reduced Inkling counts require disabling model drafters and, for Megla, layer dumps.
 - **Legacy names and notes** SCREAM_NUM_PASSES
-- **Related settings** `backend, engine_options.draft, engine_options.mtp`
+- **Related settings** `backend, engine_options.draft, engine_options.mtp_runtime_directory`
 
 ### `sampler`
 
@@ -536,59 +536,6 @@ Configure any option supported by the selected worker.
 - **Valid values** Use the worker flag's snake_case name and its documented operands. Worker options and ranges are specific to the backend and build. Use raw backend help or the pinned source for the complete native interface.
 - **Related settings** `engine_options, backend`
 
-### `engine_options.prompts`
-
-Set the Q4E native prompt-file input.
-
-- **JSON paths** `settings.engine_options.prompts, profiles.<profile>.settings.engine_options.prompts`
-- **Command line** `--set 'engine_options.prompts=JSON'`
-- **Environment** `SP100_ENGINE_OPTIONS__PROMPTS`
-- **Valid values** Path to a JSON file containing token-ID arrays. Used in Q4E native mode.
-- **Legacy names and notes** --prompts
-
-### `engine_options.greedy`
-
-Set the Q4E native generation length.
-
-- **JSON paths** `settings.engine_options.greedy, profiles.<profile>.settings.engine_options.greedy`
-- **Command line** `--set 'engine_options.greedy=JSON'`
-- **Environment** `SP100_ENGINE_OPTIONS__GREEDY`
-- **Valid values** Integer token count for the prompt-file worker.
-- **Legacy names and notes** --greedy
-
-### `engine_options.parallel`
-
-Choose the maximum number of parallel Strata Inkling request slots.
-
-- **JSON paths** `settings.engine_options.parallel, profiles.<profile>.settings.engine_options.parallel`
-- **Command line** `--set 'engine_options.parallel=JSON'`
-- **Environment** `SP100_ENGINE_OPTIONS__PARALLEL`
-- **Valid values** Integer 1–64 on Strata Inkling. Other backends have their own batching controls.
-- **Legacy names and notes** --parallel · --batch · --slots · --slots on Strata Inkling. --batch is also equivalent on that backend.
-- **Related settings** `engine_options.batch`
-
-### `engine_options.batch`
-
-Set the worker's native batch slot count.
-
-- **JSON paths** `settings.engine_options.batch, profiles.<profile>.settings.engine_options.batch`
-- **Command line** `--set 'engine_options.batch=JSON'`
-- **Environment** `SP100_ENGINE_OPTIONS__BATCH`
-- **Valid values** Positive integer in the worker's supported range. On Strata Inkling use parallel for the same setting.
-- **Legacy names and notes** --batch
-- **Related settings** `engine_options.parallel`
-
-### `engine_options.kv`
-
-Choose the worker's KV-cache representation.
-
-- **JSON paths** `settings.engine_options.kv, profiles.<profile>.settings.engine_options.kv`
-- **Command line** `--set 'engine_options.kv=JSON'`
-- **Environment** `SP100_ENGINE_OPTIONS__KV`
-- **Valid values** Strata Inkling accepts auto, fp16, fp8, k8v8, and k8v4. f16, fp8_e4m3, i8, and q8 are accepted aliases on that backend. Other workers have their own types.
-- **Legacy names and notes** --kv · --kv-dtype · --kv-dtype on Strata Inkling.
-- **Related settings** `context`
-
 ### `engine_options.gpus`
 
 Select GPU devices for the native Strata Inkling worker.
@@ -666,17 +613,6 @@ Choose the Strata Inkling plain DSpark path.
 - **Legacy names and notes** --draft-plain · STRATA_INK_SPEC_PLAIN
 - **Related settings** `engine_options.draft`
 
-### `engine_options.mtp`
-
-Supply the path to Megla DSpark or Flash-Next MTP draft weights.
-
-- **JSON paths** `settings.engine_options.mtp, profiles.<profile>.settings.engine_options.mtp`
-- **Command line** `--set 'engine_options.mtp=JSON'`
-- **Environment** `SP100_ENGINE_OPTIONS__MTP`
-- **Valid values** Megla takes a compatible DSpark file. The Flash-Next split worker takes its MTP runtime directory, required when spec is above zero. Null clears an inherited flag.
-- **Legacy names and notes** --mtp
-- **Related settings** `data_dir, num_passes, engine_options.spec`
-
 ### `engine_options.spec`
 
 Set speculative draft depth for Flash-Next.
@@ -686,7 +622,7 @@ Set speculative draft depth for Flash-Next.
 - **Environment** `SP100_ENGINE_OPTIONS__SPEC`
 - **Valid values** Nonnegative integer supported by the worker. Zero disables MTP drafting on the split worker.
 - **Legacy names and notes** --spec
-- **Related settings** `engine_options.mtp, engine_options.lookup`
+- **Related settings** `engine_options.mtp_runtime_directory, engine_options.lookup`
 
 ### `engine_options.lookup`
 
@@ -752,7 +688,7 @@ Select the Strata Inkling KV offload policy.
 - **Environment** `SP100_ENGINE_OPTIONS__KV_OFFLOAD`
 - **Valid values** auto, on, or off. Worker capabilities and selected compute platform apply.
 - **Legacy names and notes** --kv-offload
-- **Related settings** `engine_options.kv, context`
+- **Related settings** `engine_options.kv_cache_format, context`
 
 ### `engine_options.draft_vocab`
 
@@ -762,8 +698,8 @@ Select the vocabulary remapping file used by a draft worker.
 - **Command line** `--set 'engine_options.draft_vocab=JSON'`
 - **Environment** `SP100_ENGINE_OPTIONS__DRAFT_VOCAB`
 - **Valid values** Readable compatible vocabulary file. Megla can supply its bundled mapping for a conventional launch.
-- **Legacy names and notes** --draft-vocab
-- **Related settings** `engine_options.mtp`
+- **Legacy names and notes** --draft-vocab · Legacy: Strata layer split --mtp-draft-vocab. Use the vocabulary compatible with the selected worker.
+- **Related settings** `engine_options.mtp_runtime_directory`
 
 ### `engine_options.dspark`
 
@@ -775,6 +711,166 @@ Point Strata Inkling at DSpark weights.
 - **Valid values** Readable compatible drafter path. Requires matching Inkling weights and trained loop-pass count.
 - **Legacy names and notes** --dspark
 - **Related settings** `engine_options.draft, num_passes`
+
+### `engine_options.concurrent_requests`
+
+Worker slot count, with a backend-specific range.
+
+- **JSON paths** `settings.engine_options.concurrent_requests, profiles.<profile>.settings.engine_options.concurrent_requests`
+- **Command line** `--set 'engine_options.concurrent_requests=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__CONCURRENT_REQUESTS`
+- **Valid values** Worker slot count, with a backend-specific range. Independent of HTTP client concurrency.
+- **Legacy names and notes** --concurrent-requests · --slots · --parallel · --batch · Legacy: --parallel, --batch or --slots where accepted.
+
+### `engine_options.kv_cache_format`
+
+Format supported by the selected worker.
+
+- **JSON paths** `settings.engine_options.kv_cache_format, profiles.<profile>.settings.engine_options.kv_cache_format`
+- **Command line** `--set 'engine_options.kv_cache_format=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__KV_CACHE_FORMAT`
+- **Valid values** Format supported by the selected worker. Strata Inkling and layer split have different allowed formats.
+- **Legacy names and notes** --kv-cache-format · --kv · --kv-dtype · Legacy: --kv or Strata Inkling --kv-dtype.
+
+### `engine_options.max_new_tokens`
+
+Native token budget.
+
+- **JSON paths** `settings.engine_options.max_new_tokens, profiles.<profile>.settings.engine_options.max_new_tokens`
+- **Command line** `--set 'engine_options.max_new_tokens=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__MAX_NEW_TOKENS`
+- **Valid values** Native token budget. Portable prompt-file mode requires a positive integer and defaults to 32.
+- **Legacy names and notes** --max-new-tokens · Legacy: Megla --gen, layer split --max-new, or Q4E numeric --greedy.
+
+### `engine_options.prompt_file`
+
+JSON array of nonempty token-ID arrays, tokenized for the selected model.
+
+- **JSON paths** `settings.engine_options.prompt_file, profiles.<profile>.settings.engine_options.prompt_file`
+- **Command line** `--set 'engine_options.prompt_file=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__PROMPT_FILE`
+- **Valid values** JSON array of nonempty token-ID arrays, tokenized for the selected model.
+- **Legacy names and notes** --prompt-file
+
+### `engine_options.token_output_file`
+
+New JSON file of generated token-ID arrays.
+
+- **JSON paths** `settings.engine_options.token_output_file, profiles.<profile>.settings.engine_options.token_output_file`
+- **Command line** `--set 'engine_options.token_output_file=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__TOKEN_OUTPUT_FILE`
+- **Valid values** New JSON file of generated token-ID arrays. Requires prompt_file. Defaults to stdout.
+- **Legacy names and notes** --token-output-file
+
+### `engine_options.greedy_decoding`
+
+Boolean switch for Strata layer-split direct decode.
+
+- **JSON paths** `settings.engine_options.greedy_decoding, profiles.<profile>.settings.engine_options.greedy_decoding`
+- **Command line** `--set 'engine_options.greedy_decoding=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__GREEDY_DECODING`
+- **Valid values** Boolean switch for Strata layer-split direct decode.
+- **Legacy names and notes** --greedy-decoding · Legacy: Strata --greedy.
+
+### `engine_options.benchmark_new_tokens`
+
+Strata Inkling native microbenchmark output length.
+
+- **JSON paths** `settings.engine_options.benchmark_new_tokens, profiles.<profile>.settings.engine_options.benchmark_new_tokens`
+- **Command line** `--set 'engine_options.benchmark_new_tokens=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__BENCHMARK_NEW_TOKENS`
+- **Valid values** Strata Inkling native microbenchmark output length.
+- **Legacy names and notes** --benchmark-new-tokens · Legacy: Strata Inkling --gen.
+
+### `engine_options.benchmark_prompt_ids`
+
+Strata Inkling microbenchmark token IDs or @path to a text file.
+
+- **JSON paths** `settings.engine_options.benchmark_prompt_ids, profiles.<profile>.settings.engine_options.benchmark_prompt_ids`
+- **Command line** `--set 'engine_options.benchmark_prompt_ids=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__BENCHMARK_PROMPT_IDS`
+- **Valid values** Strata Inkling microbenchmark token IDs or @path to a text file.
+- **Legacy names and notes** --benchmark-prompt-ids · Legacy: Strata Inkling --prompt-ids.
+
+### `engine_options.draft_model_file`
+
+Compatible drafter GGUF for Megla or Strata Inkling.
+
+- **JSON paths** `settings.engine_options.draft_model_file, profiles.<profile>.settings.engine_options.draft_model_file`
+- **Command line** `--set 'engine_options.draft_model_file=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__DRAFT_MODEL_FILE`
+- **Valid values** Compatible drafter GGUF for Megla or Strata Inkling.
+- **Legacy names and notes** --draft-model-file · Legacy: Megla --mtp or Strata Inkling --dspark.
+
+### `engine_options.mtp_runtime_directory`
+
+External MTP runtime directory for layer or tensor split.
+
+- **JSON paths** `settings.engine_options.mtp_runtime_directory, profiles.<profile>.settings.engine_options.mtp_runtime_directory`
+- **Command line** `--set 'engine_options.mtp_runtime_directory=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__MTP_RUNTIME_DIRECTORY`
+- **Valid values** External MTP runtime directory for layer or tensor split. Q4E uses its model’s embedded draft layer.
+- **Legacy names and notes** --mtp-runtime-directory · Legacy: --mtp.
+
+### `engine_options.q4e_prompt_file`
+
+JSON input to Q4E’s direct diagnostic runner.
+
+- **JSON paths** `settings.engine_options.q4e_prompt_file, profiles.<profile>.settings.engine_options.q4e_prompt_file`
+- **Command line** `--set 'engine_options.q4e_prompt_file=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__Q4E_PROMPT_FILE`
+- **Valid values** JSON input to Q4E’s direct diagnostic runner. Use prompt_file for portable generation.
+- **Legacy names and notes** --q4e-prompt-file · Legacy: Q4E --prompts.
+
+### `engine_options.q4e_dump_prefix`
+
+Prefix for Q4E-specific native diagnostic artifacts.
+
+- **JSON paths** `settings.engine_options.q4e_dump_prefix, profiles.<profile>.settings.engine_options.q4e_dump_prefix`
+- **Command line** `--set 'engine_options.q4e_dump_prefix=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__Q4E_DUMP_PREFIX`
+- **Valid values** Prefix for Q4E-specific native diagnostic artifacts.
+- **Legacy names and notes** --q4e-dump-prefix · Legacy: Q4E --dump.
+
+### `engine_options.layer_dump_directory`
+
+Existing directory for Megla layer activations and logits.
+
+- **JSON paths** `settings.engine_options.layer_dump_directory, profiles.<profile>.settings.engine_options.layer_dump_directory`
+- **Command line** `--set 'engine_options.layer_dump_directory=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__LAYER_DUMP_DIRECTORY`
+- **Valid values** Existing directory for Megla layer activations and logits. Requires full trained pass count.
+- **Legacy names and notes** --layer-dump-directory · Legacy: Megla --dump.
+
+### `engine_options.binary_token_file`
+
+Megla input: signed 32-bit little-endian count, followed by that many signed 32-bit token IDs.
+
+- **JSON paths** `settings.engine_options.binary_token_file, profiles.<profile>.settings.engine_options.binary_token_file`
+- **Command line** `--set 'engine_options.binary_token_file=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__BINARY_TOKEN_FILE`
+- **Valid values** Megla input: signed 32-bit little-endian count, followed by that many signed 32-bit token IDs.
+- **Legacy names and notes** --binary-token-file · Legacy: Megla --tokens.
+
+### `engine_options.inline_token_ids`
+
+Comma-separated token IDs for direct Strata layer-split generation.
+
+- **JSON paths** `settings.engine_options.inline_token_ids, profiles.<profile>.settings.engine_options.inline_token_ids`
+- **Command line** `--set 'engine_options.inline_token_ids=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__INLINE_TOKEN_IDS`
+- **Valid values** Comma-separated token IDs for direct Strata layer-split generation.
+- **Legacy names and notes** --inline-token-ids · Legacy: Strata layer split --tokens.
+
+### `engine_options.text_token_file`
+
+Text input for direct Strata layer-split token generation.
+
+- **JSON paths** `settings.engine_options.text_token_file, profiles.<profile>.settings.engine_options.text_token_file`
+- **Command line** `--set 'engine_options.text_token_file=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__TEXT_TOKEN_FILE`
+- **Valid values** Text input for direct Strata layer-split token generation.
+- **Legacy names and notes** --text-token-file · Legacy: Strata layer split --tokens-file.
 
 ## Server options
 
@@ -1306,7 +1402,7 @@ Choose the Strata run's drafting policy.
 - **Command line** `--set 'strata_settings.drafting=JSON'`
 - **Environment** `SP100_STRATA_SETTINGS (whole JSON object)`
 - **Valid values** The layer adapter accepts auto, mtp, dflash2, or off where supported. The split planner honors off in the absence of an explicit spec flag.
-- **Related settings** `engine_options.draft, engine_options.mtp, engine_options.spec`
+- **Related settings** `engine_options.draft, engine_options.mtp_runtime_directory, engine_options.spec`
 
 ### `strata_settings.user_args`
 

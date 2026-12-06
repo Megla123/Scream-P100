@@ -56,7 +56,7 @@ class Qwen4ConfigurationTest(unittest.TestCase):
                 args = [
                     sys.executable, str(Path(__file__).with_name("scream.py")), "--profile", profile,
                     "--binary", str(root / "scream-p100"), "--strata-config", str(run),
-                    "--server-directory", str(root), "--set", "engine_options.batch=4",
+                    "--server-directory", str(root), "--set", "engine_options.concurrent_requests=4",
                 ]
                 (root / "scream-p100").symlink_to(sys.executable)
                 if worker == "q4e":

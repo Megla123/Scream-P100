@@ -64,6 +64,8 @@ def prepare_launch(settings, defaults, occurrences):
             print(f"scream-p100: warning: {target} does not use {name}; ignoring it", file=sys.stderr)
             return False
         if flag:
+            if rule.get("boolean") and type(value) is not bool:
+                raise ValueError(f"{target}: {name} must be true or false")
             for operands in occurrences(value):
                 if {"integer", "choices", "fraction", "minimum", "rope_scale"} & rule.keys():
                     validate_value(name, operands[0] if len(operands) == 1 else None, rule, target)

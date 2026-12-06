@@ -11,6 +11,7 @@ from config_names import (DEFAULT_ENVIRONMENT_PREFIX, ENV_NAME, FLAG, LEGACY_LAU
                           inherited_environment, launcher_environment, naming_controls, normalize_map, select_name,
                           setting_env, setting_flag)
 from runtime_settings import FLOAT32_MAX
+from worker_option_names import canonicalize_options
 
 BACKENDS = ("ink2_v1", "strata-inkling", "strata", "strata-split", "q4e")
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
@@ -545,7 +546,7 @@ def promote_user_options(layers, backend, sampler_flags):
         return
 
 
-def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_config=None, adapter_environment=None):
+def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_config=None, adapter_environment=None, unified_names=False):
     controls, config_layers, named = sources if sources is not None else configuration_sources(document, cli, environ)
     legacy_wins = controls["legacy_name_precedence"] == "legacy"
     config_layers = [config_defaults or {}, *config_layers]
@@ -591,6 +592,11 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
     higher = [cli] if config_first else [env_values, cli]
     layers = [*lower, *config_layers, *higher]
     layers = [normalize_settings(layer, legacy_wins) for layer in layers]
+    if unified_names:
+        layers = [
+            {**layer, "engine_options": canonicalize_options(layer["engine_options"], values["backend"], controls, select_name)}
+            if "engine_options" in layer else layer for layer in layers
+        ]
     if is_strata:
         layers = [strata_sampling_layer(layer) for layer in layers]
     native_layer = values["backend"] == "strata" and values["mode"] == "native"

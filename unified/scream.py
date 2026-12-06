@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from backend_settings import prepare_launch
+from worker_option_names import LENGTH, PORTABLE_OPTIONS, translate_options, worker_equivalences
 from config import (DEFAULTS, FLAG, INKLING_FLAG_GROUPS, INSTALL_ROOT, NATIVE_ENV_FLAGS, PROTECTED_WORKER_FLAGS, STRATA_SAMPLING_FLAGS,
                     arguments, child_environment, configuration_sources, mapping, merge_strata_settings,
                     normalize_strata_args, occurrences, read_document, resolve, scalar_setting)
@@ -117,7 +118,7 @@ def strata_flag_groups(backend):
     groups = ({"--model", "--native"}, {"--max-context", "--ctx"})
     if backend == "strata-inkling":
         groups += (*map(set, INKLING_FLAG_GROUPS), {"--gpus", "--devices"}, {"--no-anti-loop", "--repetition-guard"})
-    return groups
+    return (*groups, *worker_equivalences(backend))
 
 
 def strata_arguments(cfg, options, backend):
@@ -414,7 +415,8 @@ def serve_strata(settings, binary, options, controls, cli, environ, run_config, 
             strata_arguments(fallback, common_options, "strata")
             saved_env = fallback.get("env")
             saved_env = {} if saved_env is None else mapping(saved_env, "Strata split_fallback env")
-            fallback_settings, _ = resolve(document, {**cli, "backend": "strata"}, environ, config_defaults={"env": saved_env})
+            fallback_settings, _ = resolve(document, {**cli, "backend": "strata"}, environ,
+                                           config_defaults={"env": saved_env}, unified_names=True)
             fallback_env = child_environment(fallback_settings, controls, environ, cli)
             scoped_keys = settings["env"].keys() | fallback_settings["env"].keys()
             if controls["environment_precedence"] == "environment":
@@ -475,7 +477,7 @@ def main(argv=None):
             runtime_plan = {"path": str(state_file), "state": state}
             sources = controls, [*config_layers, startup_layer(state["next_start"])], named
         settings, controls = resolve(doc, cli, environ, config_defaults=config_defaults, sources=sources,
-                                     run_config=run_config, adapter_environment=adapter_environment)
+                                     run_config=run_config, adapter_environment=adapter_environment, unified_names=True)
         if settings["backend"] is not None:
             settings, ignored_environment = prepare_launch(settings, DEFAULTS, occurrences)
             for key in ignored_environment:
@@ -493,6 +495,21 @@ def main(argv=None):
             ap.error("choose a supported model profile or set --backend")
         binary = require_file(settings["binary"], "unified engine", executable=True)
         options = engine_options(settings)
+        portable = options.get("--prompt-file")
+        budget = options.get(LENGTH)
+        output = options.pop("--token-output-file", None)
+        if output is not None and portable is None:
+            raise ValueError("token_output_file requires prompt_file")
+        if portable is not None:
+            for flag in PORTABLE_OPTIONS:
+                options.pop(flag, None)
+            if any(options.get(flag) for flag in ("--q4e-prompt-file", "--binary-token-file", "--inline-token-ids", "--text-token-file",
+                                                   "--benchmark-prompt-ids", "--layer-dump-directory",
+                                                   "--q4e-dump-prefix", "--benchmark-new-tokens")):
+                raise ValueError("prompt_file cannot be combined with backend-specific prompt, benchmark, or dump options")
+        elif budget is not None and backend not in ("ink2_v1", "q4e", "strata"):
+            raise ValueError("max_new_tokens on this backend requires prompt_file")
+        options = translate_options(options, backend)
         if settings["mode"] == "serve":
             for sig in STOP_SIGNALS:
                 signal.signal(sig, interrupted)
@@ -507,10 +524,12 @@ def main(argv=None):
                 env["INK2_STREAM_TOOL_ARGUMENTS"] = "1" if settings["tool_streaming"] == "incremental" else "0"
         if settings["mode"] == "native":
             if backend == "q4e":
-                if not settings["model"] or not options.get("--prompts"):
-                    raise ValueError("q4e native mode requires model and engine_options.prompts")
+                if not settings["model"] or (portable is None and not options.get("--prompts")):
+                    raise ValueError("q4e native mode requires model and prompt_file or q4e_prompt_file")
                 if settings["context"] is not None:
                     env["Q4E_CTX"] = str(settings["context"])
+                if portable is not None:
+                    options["--native"] = options.pop("--model")
                 native_args = list(option_args(options))
             elif strata:
                 native_args, cwd = strata_native_run(settings, binary, options, run_config)
@@ -519,6 +538,13 @@ def main(argv=None):
                 data = Path(settings["data_dir"]).absolute() if settings["data_dir"] else None
                 options = megla_worker_options(settings, options, data)
                 native_args = list(option_args(options))
+            if portable is not None:
+                direct_flags = {"--tokens", "--tokens-file", "--prompts", "--prompt-ids", "--dump", "--max-new", "--gen"}
+                conflicts = direct_flags.intersection(native_args)
+                if conflicts:
+                    raise ValueError(f"prompt_file conflicts with worker flags: {', '.join(sorted(conflicts))}")
+                from native_prompt_file import run_prompt_file
+                return run_prompt_file(binary, backend, native_args, env, portable, budget, output)
             os.execve(binary, [binary, "--backend", backend, *native_args], env)
 
         return serve_megla(settings, binary, options, env)

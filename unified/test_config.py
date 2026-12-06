@@ -536,7 +536,7 @@ class ProfilesTest(unittest.TestCase):
     def test_cli_replaces_nested_value_and_pass_count(self):
         result = subprocess.run(
             [sys.executable, LAUNCHER, "--profile", "inkling-2-mini", "--num-passes", "2",
-             "--set", "engine_options.--mtp=null", "--set", 'engine_options.--draft-vocab="a file"',
+             "--set", "engine_options.draft_model_file=null", "--set", 'engine_options.--draft-vocab="a file"',
              "--print-settings"], text=True, capture_output=True, check=True,
         )
         options = engine_options(json.loads(result.stdout)["settings"])
@@ -845,7 +845,7 @@ with patch.object(server.drafting, 'apply', side_effect=AssertionError('layer dr
             draft.touch()
             command = [sys.executable, LAUNCHER, "--profile", "inkling-2-mini", "--mode", "native",
                        "--binary", worker, "--data-dir", root]
-            for switches in ([], ["--num-passes", "2"], ["--set", "engine_options.--mtp=null"]):
+            for switches in ([], ["--num-passes", "2"], ["--set", "engine_options.draft_model_file=null"]):
                 with self.subTest(switches=switches):
                     result = subprocess.run([*command, *switches], capture_output=True, text=True, check=True, timeout=10)
                     native = json.loads(result.stdout)
@@ -917,7 +917,7 @@ with patch.object(server.drafting, 'apply', side_effect=AssertionError('layer dr
                 with self.subTest(overrides=overrides):
                     launched = subprocess.run(
                         [sys.executable, LAUNCHER, "--config", config, "--strata-config", legacy, "--model", model,
-                         "--set", "engine_options.--batch=2", *overrides],
+                         "--set", "engine_options.concurrent_requests=2", *overrides],
                         cwd=root, env=environ, text=True, capture_output=True, check=True, timeout=10,
                     )
                     args, cfg, inherited = json.loads(launched.stdout)
