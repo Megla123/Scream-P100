@@ -3,6 +3,9 @@
 > ⚠️ **Measured on one machine only.** The model came out on 4 Dec 2026 and this port was written
 > the same day. One other machine has run it since, with UD-IQ4_XS and pictures ("Pictures" below); more reports are welcome.
 
+This page is about Qwen4-35B-A3B on `strata-split-2`, the engine for one conversation at a time. For several at once (up to
+four, each with its own drafts, the same answers as alone) it runs on **q4e**, our own engine: [Q4E.md](Q4E.md).
+
 Alibaba's **Qwen4-35B-A3B** is a 35B MoE with about 3B active parameters, 256 experts, 8 of them a token, 40 layers and an
 MTP draft layer. It has a native context of 1,048,576 tokens. Its architecture is Flash-Next's (`qwen4exp`: hyper-connections,
 gated DeltaNet with full attention every fourth layer, the QSA indexer, the n-gram lookup table), only smaller. So it runs on

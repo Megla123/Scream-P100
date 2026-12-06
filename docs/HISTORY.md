@@ -1,5 +1,9 @@
 # How the port came about
 
+This is the story of `strata-split-2`, our P100 port of Strata's split engine. The engines we wrote from scratch have their
+own: `q4e` for Qwen4-35B-A3B and several conversations at once in [Q4E.md](Q4E.md), `ink2` for Inkling 2 Mini in
+[INKLING2.md](INKLING2.md).
+
 Strata's all-cards split engine (from sFNX) is written for Ampere and newer NVIDIA cards and for AMD RDNA. It does not
 build for sm_60: the Tesla P100 has no `dp4a`, no `__nanosleep`, no tensor cores, and its FP16 is fast only through
 paired `HFMA2` instructions. Before this engine our two P100 ran Strata 0.2.9's layer-split engine with our own P100

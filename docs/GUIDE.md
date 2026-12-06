@@ -2,6 +2,9 @@
 
 [← back to the README](../README.md) · Everything about the port in one place: numbers, each model, install by hand, switches, other machines, limits.
 
+This guide is about `strata-split-2`. The engines we wrote from scratch have guides of their own: **q4e** for Qwen4-35B-A3B and
+several conversations at once, [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md).
+
 ## Qwen3.8-Flash-Next on two Tesla P100
 
 This is a port of Strata's all-cards split engine (`strata-split-2`) to the NVIDIA Tesla P100 (Pascal, sm_60). It runs
