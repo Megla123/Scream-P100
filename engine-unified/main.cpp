@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -114,6 +115,35 @@ int run_backend(const Backend& backend, int argc, char** argv) {
     }
 }
 
+int run_launcher(int argc, char** argv) {
+    std::error_code error;
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (error) {
+        std::fprintf(stderr, "scream-p100: cannot locate this executable: %s\n", error.message().c_str());
+        return 2;
+    }
+    const auto record = executable.parent_path() / "scream-launcher.path";
+    std::ifstream location(record);
+    std::string script;
+    if (!std::getline(location, script) || script.empty()) {
+        std::fprintf(stderr, "scream-p100: cannot read the profile launcher path from %s\n", record.c_str());
+        return 2;
+    }
+    if (setenv("SCREAM_ENTRY_BINARY", executable.c_str(), 1) != 0) {
+        std::perror("scream-p100: set launcher environment");
+        return 2;
+    }
+    std::string launcher = (executable.parent_path() / script).lexically_normal().string();
+    char python[] = "python3";
+    std::vector<char*> command{python, launcher.data()};
+    const int first = argc > 1 && std::strcmp(argv[1], "--configured") == 0 ? 2 : 1;
+    command.insert(command.end(), argv + first, argv + argc);
+    command.push_back(nullptr);
+    execvp(python, command.data());
+    std::perror("scream-p100: launch python3");
+    return 2;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -146,6 +176,5 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Unknown backend %s\n", argv[2]);
         return 2;
     }
-    std::fprintf(stderr, "Usage: scream-p100 --backend NAME [worker arguments] (see --list-backends)\n");
-    return argc == 2 && std::strcmp(argv[1], "--help") == 0 ? 0 : 2;
+    return run_launcher(argc, argv);
 }

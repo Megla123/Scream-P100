@@ -151,3 +151,13 @@ on the same GPU UUIDs with the same weights and launch settings. The
 native Flash-Next prefill harness takes the `scream-p100` dispatcher as
 `--candidate`. The HTTP harness uses the worker aliases in run files
 as shown above.
+
+## Unified configuration
+
+The dispatcher accepts the [Unified configuration file and profile options](../unified/CONFIGURATION.md).
+Use `scream-p100 --config FILE --profile PROFILE --print-settings` to inspect
+resolved settings. The direct `--backend` form and worker aliases still receive
+worker arguments directly. Standalone engines continue to use their existing
+launchers and run files. For Strata HTTP serving, use the adapter prepared by
+upstream setup and specify its directory with `server_directory` or provide
+its parent as `data_dir`.

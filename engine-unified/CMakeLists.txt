@@ -173,6 +173,7 @@ endif()
 
 
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/scream-native.path" CONTENT "native\n")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/scream-launcher.path" CONTENT "${repo}/unified/scream.py\n")
 # Keep adapter-required names in a directory owned by this build.
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 foreach(alias ink2_v1 ink2_1c strata-inkling)
