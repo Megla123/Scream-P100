@@ -116,7 +116,7 @@ def complete_calls(calls):
     return result
 
 
-def consume_reply(response, stream, started, headers_at=None, *, include_output=False):
+def consume_reply(response, stream, started, headers_at=None, *, include_output=False, first_output=None):
     records = sse_records(response) if stream else (json.load(response),)
     done, finish, first = not stream, None, None
     first_argument, argument_frames = None, 0
@@ -155,6 +155,8 @@ def consume_reply(response, stream, started, headers_at=None, *, include_output=
         if stream and (text or thought or has_arguments or any((update.get("function") or {}).get("name") for update in updates)):
             if last_output is None:
                 first = arrived - started
+                if first_output is not None:
+                    first_output.set()
             else:
                 max_output_gap = max(max_output_gap or 0.0, arrived - last_output)
             last_output = arrived
@@ -242,7 +244,14 @@ def capture(options):
             raise ValueError("--lookup must be between 0 and 15")
         if any("lookup" in body for _, body in requests):
             raise ValueError("--lookup requires workload requests without a lookup field")
-    def issue(name, body, start_group=None):
+    admission = getattr(options, "admission", "simultaneous")
+    if admission not in ("simultaneous", "second_after_first_output"):
+        raise ValueError("unknown request admission mode")
+    controlled = admission == "second_after_first_output"
+    if controlled and (options.concurrency != 2 or len(requests) % 2 or not all(body["stream"] for _, body in requests)):
+        raise ValueError("controlled admission requires pairs of streaming requests")
+
+    def issue(name, body, start_group=None, first_output=None):
         payload = {**body, "model": options.model}
         if options.lookup is not None:
             payload["lookup"] = options.lookup
@@ -259,7 +268,8 @@ def capture(options):
                 if response.status != 200 or response.headers.get_content_type() != expected:
                     raise ValueError(f"HTTP {response.status} ({response.headers.get_content_type()})")
                 result = consume_reply(response, body["stream"], started, headers_at,
-                                       include_output=getattr(options, "include_output", False))
+                                       include_output=getattr(options, "include_output", False),
+                                       first_output=first_output)
         except (OSError, ValueError, TypeError, http.client.HTTPException) as error:
             raise ValueError(f"{name}: {error}") from error
         finally:
@@ -275,6 +285,20 @@ def capture(options):
             group = requests[start:start + options.concurrency]
             if pool is None:
                 results = [issue(*group[0])]
+            elif controlled:
+                first_output = Event()
+                first = pool.submit(issue, *group[0], first_output=first_output)
+                deadline = time.monotonic() + options.timeout
+                while not first_output.wait(0.05):
+                    if first.done():
+                        first.result()
+                        if first_output.is_set():
+                            break
+                        raise ValueError("first request finished without output")
+                    if time.monotonic() >= deadline:
+                        raise ValueError("first request did not emit output before admission timeout")
+                second = pool.submit(issue, *group[1])
+                results = [first.result(), second.result()]
             else:
                 start_group = Event()
                 try:
@@ -292,6 +316,8 @@ def capture(options):
     report = {"version": 1, "label": options.label, "model": options.model, "cases": rows}
     if groups:
         report.update(concurrency=options.concurrency, groups=groups)
+        if controlled:
+            report["admission"] = admission
     if options.lookup is not None:
         report["lookup_override"] = options.lookup
     if sampler is not None:
@@ -336,6 +362,8 @@ def compare(baseline, candidate):
         raise ValueError("invalid capture concurrency")
     if concurrency != after.get("concurrency", 1):
         raise ValueError("the captures must use the same concurrency")
+    if before.get("admission", "simultaneous") != after.get("admission", "simultaneous"):
+        raise ValueError("the captures must use the same admission mode")
     old_groups, new_groups = (capture_groups(report, concurrency) for report in (before, after))
     print(f"Baseline {before['label']} | Candidate {after['label']}")
     if "lookup_override" in before or "lookup_override" in after:
@@ -409,7 +437,9 @@ def main(argv=None):
     collect.add_argument("--token-file", help="read the listener's bearer token from this file")
     collect.add_argument("--include-output", action="store_true", help="keep the normalized assistant response as well as its digest")
     collect.add_argument("--timeout", type=float, default=3600, help="HTTP socket timeout in seconds")
-    collect.add_argument("--concurrency", type=int, default=1, help="requests to start together (default: 1)")
+    collect.add_argument("--concurrency", type=int, default=1, help="requests per group (default: 1)")
+    collect.add_argument("--admission", choices=("simultaneous", "second_after_first_output"), default="simultaneous",
+                         help="how concurrent requests start (default: simultaneous)")
     collect.add_argument("--lookup", type=int, help="override Inkling prompt lookup for every request (0 disables it)")
     collect.add_argument("--worker-pid", type=int, action="append", help="sample this Linux worker process and its descendants with nvidia-smi (repeatable)")
     collect.add_argument("--vram-interval", type=float, default=0.5, help="delay between VRAM samples in seconds")

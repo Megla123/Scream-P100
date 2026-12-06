@@ -437,7 +437,7 @@ def main(argv=None):
         "url": url, "model": model, "requests": requests, "token_file": token_file,
         "timeout": plan.get("request_timeout_s", 600), "concurrency": plan.get("concurrency", 1),
         "lookup": plan.get("lookup"), "vram_interval": plan.get("vram_interval_s", 1.0),
-        "include_output": True,
+        "include_output": True, "admission": plan.get("admission", "simultaneous"),
     }
     runs = []
     for index in range(1, args.rounds + 1):

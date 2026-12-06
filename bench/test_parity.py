@@ -4,7 +4,7 @@ from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 import time
 import unittest
 from unittest.mock import patch
@@ -154,6 +154,61 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(report["concurrency"], 2)
             self.assertEqual([group["request_count"] for group in report["groups"]], [2, 1])
             self.assertGreaterEqual(report["groups"][0]["elapsed_s"], max(row["elapsed_s"] for row in report["cases"][:2]))
+
+    def test_controlled_admission_waits_for_output_and_overlaps_requests(self):
+        first_output = Event()
+        second_arrived = Event()
+        early_arrival = Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                first = request["messages"][0]["content"] == "first"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if first:
+                    self.wfile.write(b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')
+                    self.wfile.flush()
+                    if second_arrived.wait(0.1):
+                        early_arrival.set()
+                    first_output.set()
+                else:
+                    if not first_output.is_set():
+                        early_arrival.set()
+                    second_arrived.set()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"reply"}}]}\n\n')
+                self.wfile.flush()
+                if first and not second_arrived.wait(2):
+                    return
+                self.wfile.write(b'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+            def log_message(self, *args):
+                pass
+
+        with TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            requests, output = (Path(directory) / name for name in ("workload.json", "capture.json"))
+            requests.write_text(json.dumps([
+                {"name": name, "request": {"messages": [{"role": "user", "content": name}], "stream": True}}
+                for name in ("first", "second")
+            ]))
+            listener = Thread(target=server.serve_forever)
+            listener.start()
+            try:
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(main([
+                        "capture", "--url", f"http://127.0.0.1:{server.server_port}", "--model", "fixture",
+                        "--requests", str(requests), "--out", str(output), "--concurrency", "2",
+                        "--admission", "second_after_first_output", "--timeout", "3", "--label", "controlled",
+                    ]), 0)
+            finally:
+                server.shutdown()
+                listener.join()
+            report = json.loads(output.read_text())
+            self.assertEqual(report["admission"], "second_after_first_output")
+            self.assertEqual([row["name"] for row in report["cases"]], ["first", "second"])
+            self.assertTrue(second_arrived.is_set())
+            self.assertFalse(early_arrival.is_set())
 
     def test_compare_concurrent_group_throughput_requires_comparable_cases(self):
         case = {"name": "work", "request_sha256": "request", "output_sha256": "reply", "finish": "stop",
