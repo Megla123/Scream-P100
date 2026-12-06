@@ -252,13 +252,17 @@ def capture(options):
     if controlled and (options.concurrency != 2 or len(requests) % 2 or not all(body["stream"] for _, body in requests)):
         raise ValueError("controlled admission requires pairs of streaming requests")
 
-    def issue(name, body, start_group=None, first_output=None, transport=None):
+    def encode(body):
         payload = {**body, "model": options.model}
         if options.lookup is not None:
             payload["lookup"] = options.lookup
+        return json_bytes(payload)
+
+    def issue(name, body, start_group=None, first_output=None, transport=None, encoded=None):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=options.timeout)
         try:
-            encoded = json_bytes(payload)
+            if encoded is None:
+                encoded = encode(body)
             if start_group is not None:
                 start_group.wait()
             started = time.perf_counter()
@@ -302,9 +306,10 @@ def capture(options):
             elif controlled:
                 first_output = Event()
                 sockets, cancelled = [], Event()
+                encoded = encode(group[0][1])
                 deadline = time.monotonic() + options.timeout
                 first = pool.submit(issue, *group[0], first_output=first_output,
-                                    transport=(sockets, cancelled, deadline))
+                                    transport=(sockets, cancelled, deadline), encoded=encoded)
                 while time.monotonic() < deadline:
                     remaining = deadline - time.monotonic()
                     if first_output.wait(min(0.05, max(0.0, remaining))):
