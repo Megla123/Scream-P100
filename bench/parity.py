@@ -8,6 +8,7 @@ import http.client
 import ipaddress
 import json
 import math
+import socket
 import os
 from pathlib import Path
 import sys
@@ -251,7 +252,7 @@ def capture(options):
     if controlled and (options.concurrency != 2 or len(requests) % 2 or not all(body["stream"] for _, body in requests)):
         raise ValueError("controlled admission requires pairs of streaming requests")
 
-    def issue(name, body, start_group=None, first_output=None):
+    def issue(name, body, start_group=None, first_output=None, transport=None):
         payload = {**body, "model": options.model}
         if options.lookup is not None:
             payload["lookup"] = options.lookup
@@ -262,6 +263,12 @@ def capture(options):
                 start_group.wait()
             started = time.perf_counter()
             connection.request("POST", "/v1/chat/completions", encoded, headers)
+            if transport is not None:
+                # Preserve the socket even if getresponse() detaches it for a close-delimited reply.
+                sockets, cancelled = transport
+                sockets.append(connection.sock)
+                if cancelled.is_set():
+                    raise ValueError("request admission was cancelled")
             with connection.getresponse() as response:
                 headers_at = time.perf_counter()
                 expected = "text/event-stream" if body["stream"] else "application/json"
@@ -287,7 +294,9 @@ def capture(options):
                 results = [issue(*group[0])]
             elif controlled:
                 first_output = Event()
-                first = pool.submit(issue, *group[0], first_output=first_output)
+                sockets, cancelled = [], Event()
+                first = pool.submit(issue, *group[0], first_output=first_output,
+                                    transport=(sockets, cancelled))
                 deadline = time.monotonic() + options.timeout
                 while not first_output.wait(0.05):
                     if first.done():
@@ -296,6 +305,12 @@ def capture(options):
                             break
                         raise ValueError("first request finished without output")
                     if time.monotonic() >= deadline:
+                        cancelled.set()
+                        if sockets and sockets[0] is not None:
+                            try:
+                                sockets[0].shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
                         raise ValueError("first request did not emit output before admission timeout")
                 second = pool.submit(issue, *group[1])
                 results = [first.result(), second.result()]
