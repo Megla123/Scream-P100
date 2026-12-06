@@ -2,6 +2,14 @@
 
 Use a JSON configuration file to keep model paths, hardware settings, and service options together. Use profiles to reuse those settings across models, machines, or test runs. The launcher resolves one set of settings before it starts a worker or HTTP adapter. **Configuration file** and **profile** are the canonical terms. Use `--cookbook` and `--recipe` as command-line aliases for `--config` and `--profile`. Both spellings use the same JSON keys and environment variables.
 
+
+Open the [interactive configuration options](../docs/unified-configuration-options.html)
+to filter the settings by engine, launch mode, or applicability. The Unified
+launcher reports known unsupported options as warnings and removes them from
+its effective settings. It rejects invalid values for supported options when
+it can verify the backend's contract before launch. The worker or adapter
+validates other pass-through options.
+
 - [Start with a configuration file](#start-with-a-configuration-file)
 - [File structure](#file-structure)
 - [Profile inheritance](#profile-inheritance)

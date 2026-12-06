@@ -12,7 +12,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from config import (FLAG, INKLING_FLAG_GROUPS, INSTALL_ROOT, NATIVE_ENV_FLAGS, PROTECTED_WORKER_FLAGS, STRATA_SAMPLING_FLAGS,
+from backend_settings import prepare_launch
+from config import (DEFAULTS, FLAG, INKLING_FLAG_GROUPS, INSTALL_ROOT, NATIVE_ENV_FLAGS, PROTECTED_WORKER_FLAGS, STRATA_SAMPLING_FLAGS,
                     arguments, child_environment, configuration_sources, mapping, merge_strata_settings,
                     normalize_strata_args, occurrences, read_document, resolve, scalar_setting)
 from runtime_settings import clear_deferred_fields, read_state, startup_layer, state_path
@@ -475,6 +476,12 @@ def main(argv=None):
             sources = controls, [*config_layers, startup_layer(state["next_start"])], named
         settings, controls = resolve(doc, cli, environ, config_defaults=config_defaults, sources=sources,
                                      run_config=run_config, adapter_environment=adapter_environment)
+        if settings["backend"] is not None:
+            settings, ignored_environment = prepare_launch(settings, DEFAULTS, occurrences)
+            for key in ignored_environment:
+                environ.pop(key, None)
+                if adapter_environment is not None:
+                    adapter_environment.pop(key, None)
         if settings["vision_device"] is not None:
             device = vision_device(settings["vision_device"])
             if backend == "strata-inkling" and mode == "native" and device != "cpu":
