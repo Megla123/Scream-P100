@@ -210,6 +210,61 @@ class ParityTests(unittest.TestCase):
             self.assertTrue(second_arrived.is_set())
             self.assertFalse(early_arrival.is_set())
 
+    def test_controlled_admission_interrupts_keepalives_and_rejects_late_output(self):
+        for late_output in (False, True):
+            with self.subTest(late_output=late_output):
+                second_arrived = Event()
+                finished = Event()
+
+                class Handler(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                        if request["messages"][0]["content"] == "second":
+                            second_arrived.set()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.end_headers()
+                        try:
+                            for index in range(80):
+                                if finished.wait(0.025):
+                                    break
+                                if late_output and index == 12:
+                                    self.wfile.write(b'data: {"choices":[{"delta":{"content":"late"}}]}\n\n')
+                                else:
+                                    self.wfile.write(b': keepalive\n\n')
+                                self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+
+                    def log_message(self, *args):
+                        pass
+
+                with TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                    requests, output = (Path(directory) / name for name in ("workload.json", "capture.json"))
+                    requests.write_text(json.dumps([
+                        {"name": name, "request": {"messages": [{"role": "user", "content": name}], "stream": True}}
+                        for name in ("first", "second")
+                    ]))
+                    listener = Thread(target=server.serve_forever)
+                    listener.start()
+                    try:
+                        started = time.monotonic()
+                        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as failure:
+                            main([
+                                "capture", "--url", f"http://127.0.0.1:{server.server_port}", "--model", "fixture",
+                                "--requests", str(requests), "--out", str(output), "--concurrency", "2",
+                                "--admission", "second_after_first_output", "--timeout", "0.2", "--label", "timeout",
+                            ])
+                        self.assertEqual(failure.exception.code, 2)
+                        self.assertIn("admission timeout", stderr.getvalue())
+                        self.assertLess(time.monotonic() - started, 1)
+                        self.assertFalse(second_arrived.is_set())
+                        self.assertFalse(output.exists())
+                    finally:
+                        finished.set()
+                        server.shutdown()
+                        listener.join()
+
     def test_compare_concurrent_group_throughput_requires_comparable_cases(self):
         case = {"name": "work", "request_sha256": "request", "output_sha256": "reply", "finish": "stop",
                 "prompt_tokens": 12, "completion_tokens": 8, "cached_tokens": 0, "elapsed_s": 0.5}
