@@ -62,16 +62,18 @@ the `exe` for the original `strata-split-2` worker with that build's
 the model's draft layer even when `--spec 0` disables the MTP chain.
 Qwen4 runtime qualification requires the matching model and drafter weights.
 The standalone split worker builds with `MODEL=q35 bash build.sh`.
-The standalone `q4e` worker uses its own profile generated with
-`setup.sh --model qwen4_35b --engine q4e`. Use the split profile for a
-worker-only comparison against the Unified Qwen4 variant.
+### Qwen4 concurrent worker
 
-To reproduce that comparison, follow the
-[paired model benchmark instructions](../bench/native/README.md#model-serving).
-Use the original worker in the baseline run file and the optional worker
-in the candidate copy and run the harness with `--worker-only`. Save both run files and the benchmark output with
-the results so the model, RAM tier, cache settings, and generated output
-can be checked alongside the timing.
+Configure a Release build with `-DSCREAM_UNIFIED_Q4E=ON` to include the
+upstream q4e worker. This builds the in-tree q4e sources as a Unified
+module. The q4e profile generated with
+`setup.sh --model qwen4_35b --engine q4e` selects it when its `exe`
+points to the build's `bin/q4e` alias. Keep the rest of the profile and the
+Qwen4 adapter the same. The q4e profile supports concurrent text
+conversations. Use the split profile for Qwen4 vision.
+
+Run the [Qwen4 paired benchmarks](../bench/native/README.md#qwen4)
+for both profiles to compare each upstream worker with its Unified build.
 
 ### Inkling
 

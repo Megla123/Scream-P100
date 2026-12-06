@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Generate matched Qwen4 HTTP plans from an existing setup.sh run file."""
+import argparse
+import json
+from pathlib import Path
+
+from make_model_workloads import request, write
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--worker", type=Path, required=True, help="Unified bin/q4e or bin/strata-split-2")
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--strata", type=Path, required=True)
+    parser.add_argument("--model", required=True, help="model ID exposed by the adapter")
+    parser.add_argument("--devices", required=True, help="the two GPU UUIDs in worker order")
+    parser.add_argument("--port", type=int, default=18080)
+    args = parser.parse_args()
+
+    config = json.loads(args.config.read_text())
+    original = Path(config["exe"])
+    expected = original.name
+    if expected not in {"q4e", "strata-split-2"} or not original.is_absolute():
+        parser.error("use a Qwen4 setup.sh run file with an absolute q4e or strata-split-2 exe")
+    if args.worker.name != expected or not args.worker.is_file():
+        parser.error(f"select an existing Unified bin/{expected} worker")
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be in the range 1–65535")
+    repo = Path(__file__).resolve().parents[2]
+    out = args.directory.resolve()
+    out.mkdir(parents=True)
+    write(out, "original", config)
+    write(out, "unified", {**config, "exe": str(args.worker.absolute())})
+    topics = ("repairing a clock", "caring for a garden", "cataloging books", "baking bread")
+    fresh = [request(topic, f"Write a detailed guide to {topic}, with examples.", 400, stream=True)
+             for topic in topics]
+    write(out, "fresh", fresh)
+    text = ("The inventory contains six boxes, each holding four numbered envelopes. "
+            "Record the labels and check the totals before moving the boxes.\n") * 180
+    write(out, "long-read", [request("long_read", text + "Summarize the instructions.", 96, stream=True)])
+
+    url = f"http://127.0.0.1:{args.port}"
+    specs = {}
+    for role, name in (("baseline", "original"), ("candidate", "unified")):
+        specs[role] = {"cwd": str(repo), "argv": [
+            "bash", str(repo / "run.sh"), str(args.data.resolve()),
+            "--port", str(args.port), "--strata", str(args.strata.resolve()),
+            "--config", str(out / (name + ".json")),
+        ]}
+    for workload, concurrency in [("fresh", 1), ("fresh", 2), ("fresh", 4), ("long-read", 1)]:
+        write(out, f"{workload}-{concurrency}-plan", {
+            **specs, "url": url, "model": args.model, "devices": args.devices,
+            "requests": workload + ".json", "concurrency": concurrency, "worker_only": True,
+        })
+
+
+if __name__ == "__main__":
+    main()

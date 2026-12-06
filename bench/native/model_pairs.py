@@ -326,7 +326,7 @@ def unified_worker_artifacts(worker, args=()):
     modules = {
         "ink2_v1": "ink2_v1", "ink2_1c": "ink2_v1-one-card",
         "strata-inkling": "strata-inkling", "strata-split-2": "strata-split",
-        "scream-strata-layer": "strata",
+        "scream-strata-layer": "strata", "q4e": "q4e",
     }
     executable = worker.resolve()
     record = executable.parent / "scream-native.path"

@@ -80,6 +80,21 @@ class ModelPairsTest(unittest.TestCase):
             adapter = {"argv": [sys.executable, "--engine", "strata", "--config", str(config)]}
             self.assertIn(str(module), launch_artifacts(adapter))
 
+    def test_q4e_profile_fingerprints_the_unified_module(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dispatcher = root / "scream-p100"
+            dispatcher.write_text("dispatcher")
+            (root / "q4e").symlink_to(dispatcher)
+            (root / "scream-native.path").write_text("native\n")
+            (root / "native").mkdir()
+            module = root / "native/q4e.so"
+            module.write_text("q4e")
+            config = root / "profile.json"
+            config.write_text(json.dumps({"exe": str(root / "q4e")}))
+            spec = {"argv": [sys.executable, "--config", str(config)]}
+            self.assertIn(str(module), launch_artifacts(spec))
+
     def test_launch_artifacts_hash_run_file_worker_and_card_override(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

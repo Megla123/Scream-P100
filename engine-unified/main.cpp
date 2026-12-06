@@ -83,6 +83,9 @@ constexpr struct Backend {
     const char* executable;
 } backends[] = {
     {"ink2_v1", "ink2_v1"},
+#ifdef SCREAM_HAS_Q4E
+    {"q4e", "q4e"},
+#endif
     {"strata-inkling", "strata-inkling"},
     {"strata-split", "strata-split-2"},
 #ifdef SCREAM_HAS_UPSTREAM_STRATA
