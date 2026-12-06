@@ -1,9 +1,11 @@
 # Optional Unified Engine
 
-Build this directory separately using the CUDA toolkit used by the regular Scream build.
+Build this directory separately using the same CUDA toolkit as the regular Scream build.
+Use a single-configuration CMake generator so the launcher aliases and modules
+share the build-tree layout shown below.
 
 ```sh
-cmake -S engine-unified -B build-unified -DCMAKE_BUILD_TYPE=Release
+cmake -S engine-unified -B build-unified -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build build-unified --target scream-p100 --parallel 4
 build-unified/scream-p100 --list-backends
 ```
@@ -75,8 +77,10 @@ can be checked alongside the timing.
 
 The Inkling launcher defaults to its existing worker and still accepts
 `INK2_CARDS` and `INK2_MULTI`. To run the Unified Megla backend, pass its
-socket-compatible worker path to the optional launcher. Leave `INK2_MULTI`
-unset for the Unified Megla worker. Select `INK2_MULTI=tpb` or `INK2_MULTI=pp`
+socket-compatible worker path to the optional launcher. Pass the generated
+`bin/ink2_v1` or `bin/ink2_1c` path directly, since the dispatcher uses the
+executable name to select its module. Leave `INK2_MULTI` unset for the Unified
+Megla worker. Select `INK2_MULTI=tpb` or `INK2_MULTI=pp`
 with the original workers for Megla's multi-conversation mode.
 
 ```sh

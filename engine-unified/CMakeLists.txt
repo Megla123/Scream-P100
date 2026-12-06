@@ -58,7 +58,7 @@ copy_staged("${candidate}" "${worker}")
 set(SCREAM_ENGINE_DIR "${worker}/engine")
 add_subdirectory("${SCREAM_ENGINE_DIR}" split)
 target_compile_options(strata-split-2 PRIVATE
-  "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include ${SCREAM_ENGINE_DIR}/p100_compat.h>")
+  "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include \"${SCREAM_ENGINE_DIR}/p100_compat.h\">")
 file(COPY vendor/strata DESTINATION "${candidate}")
 execute_process(COMMAND "${PATCH_EXECUTABLE}" -p1 --batch --fuzz=0 -i "${CMAKE_CURRENT_SOURCE_DIR}/strata-integration.patch"
   WORKING_DIRECTORY "${candidate}/strata" COMMAND_ERROR_IS_FATAL ANY)
