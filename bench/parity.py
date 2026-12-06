@@ -262,13 +262,20 @@ def capture(options):
             if start_group is not None:
                 start_group.wait()
             started = time.perf_counter()
-            connection.request("POST", "/v1/chat/completions", encoded, headers)
             if transport is not None:
-                # Preserve the socket even if getresponse() detaches it for a close-delimited reply.
-                sockets, cancelled = transport
-                sockets.append(connection.sock)
+                sockets, cancelled, deadline = transport
+                remaining = deadline - time.monotonic()
+                if cancelled.is_set() or remaining <= 0:
+                    raise ValueError("first request did not emit output before admission timeout")
+                connection.timeout = remaining
+                connection.connect()
+                # Keep a reference even if getresponse() detaches a close-delimited socket.
+                connected = connection.sock
+                sockets.append(connected)
                 if cancelled.is_set():
-                    raise ValueError("request admission was cancelled")
+                    raise ValueError("first request did not emit output before admission timeout")
+                connected.settimeout(options.timeout)
+            connection.request("POST", "/v1/chat/completions", encoded, headers)
             with connection.getresponse() as response:
                 headers_at = time.perf_counter()
                 expected = "text/event-stream" if body["stream"] else "application/json"
@@ -295,9 +302,9 @@ def capture(options):
             elif controlled:
                 first_output = Event()
                 sockets, cancelled = [], Event()
-                first = pool.submit(issue, *group[0], first_output=first_output,
-                                    transport=(sockets, cancelled))
                 deadline = time.monotonic() + options.timeout
+                first = pool.submit(issue, *group[0], first_output=first_output,
+                                    transport=(sockets, cancelled, deadline))
                 while time.monotonic() < deadline:
                     remaining = deadline - time.monotonic()
                     if first_output.wait(min(0.05, max(0.0, remaining))):
