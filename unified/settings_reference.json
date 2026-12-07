@@ -504,6 +504,31 @@
       "summary": "Set the Q4E minimum KV cache capacity.",
       "values": "Token positions. The upstream Qwen 4 profile uses 20480."
     },
+    "env.q4e_pf_hcsplit": {
+      "kind": "setting",
+      "summary": "Split Q4E hyperconnection prefill work across the two cards.",
+      "values": "0 disables splitting, 1 runs both halves’ mixers first, and 2 processes one half at a time."
+    },
+    "env.q4e_pf_tskip": {
+      "kind": "setting",
+      "summary": "Skip Q4E prefill expert products for token groups with no routed slot.",
+      "values": "Integer from 0 to 1."
+    },
+    "env.q4e_pf_gdnside": {
+      "kind": "setting",
+      "summary": "Select the Q4E GDN prefill side-stream mode.",
+      "values": "Integer from 0 to 2."
+    },
+    "env.q4e_selr": {
+      "kind": "setting",
+      "summary": "Select the Q4E indexer selection kernel.",
+      "values": "Integer from 0 to 2."
+    },
+    "env.q4e_on": {
+      "kind": "setting",
+      "summary": "Enable named Q4E kernel switches.",
+      "values": "Comma-separated upstream Q4E switch names, such as scorep,kvrows,selfast."
+    },
     "env.q4e_slot_keep_mib": {
       "kind": "setting",
       "summary": "Reserve device memory when allocating extra Q4E slots.",

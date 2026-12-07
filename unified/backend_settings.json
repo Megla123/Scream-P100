@@ -219,6 +219,47 @@
         2147483647
       ]
     },
+    "env.q4e_pf_hcsplit": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        2
+      ]
+    },
+    "env.q4e_pf_tskip": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        1
+      ]
+    },
+    "env.q4e_pf_gdnside": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        2
+      ]
+    },
+    "env.q4e_selr": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        2
+      ]
+    },
+    "env.q4e_on": {
+      "backends": [
+        "q4e"
+      ]
+    },
     "env.q4e_slot_keep_mib": {
       "backends": [
         "q4e"

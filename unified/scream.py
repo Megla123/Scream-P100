@@ -367,11 +367,11 @@ def serve_strata(settings, binary, options, controls, cli, environ, run_config, 
     adapter = server_options(settings, {"--engine", "--config"})
     cfg = strata_run_config(run_config, settings["strata_settings"])
     clear_deferred_fields(cfg, runtime_plan["state"]["next_start"])
-    if backend == "q4e" and (cfg.get("family") != "qwen4" or cfg.get("vision")):
-        raise ValueError("q4e serving requires a text-only Qwen4 run configuration")
+    if backend == "q4e" and cfg.get("family") != "qwen4":
+        raise ValueError("q4e serving requires a Qwen4 run configuration")
     external_inkling = backend == "strata-inkling" and bool(cfg.get("vision"))
     strata_vision(cfg, settings["vision_device"], backend)
-    managed_projector = strata_vision_residency(cfg, settings["vision_residency"])
+    managed_projector = backend != "q4e" and strata_vision_residency(cfg, settings["vision_residency"])
     if (managed_projector or settings["vision_device"] not in (None, "cpu") or external_inkling) and (
             not staged or directory.resolve() != Path(staged).resolve()):
         raise ValueError("external Inkling vision, explicit GPU placement and projector residency require the staged Strata adapter")

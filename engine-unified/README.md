@@ -70,7 +70,7 @@ module. The q4e profile generated with
 `setup.sh --model qwen4_35b --engine q4e` selects it when its `exe`
 points to the build's `bin/q4e` alias. Keep the rest of the profile and the
 Qwen4 adapter the same. The q4e profile supports concurrent text
-conversations. Use the split profile for Qwen4 vision.
+conversations. Both Qwen4 profiles support vision when their upstream run file includes the encoder.
 
 Run the [Qwen4 paired benchmarks](../bench/native/README.md#qwen4)
 for both profiles to compare each upstream worker with its Unified build.

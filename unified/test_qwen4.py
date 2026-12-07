@@ -48,10 +48,12 @@ class Qwen4ConfigurationTest(unittest.TestCase):
                     "cfg = json.loads(Path(sys.argv[sys.argv.index('--config') + 1]).read_text())\n"
                     "print(json.dumps([cfg, {key: os.environ.get(key) for key in ('Q4E_SLOT_CTX', 'FNX_ROWS_W')}]))\n")
                 run = root / "run.json"
+                vision = {"exe": "/encoder", "mmproj": "/data/mmproj.gguf", "model": "/data/first.gguf", "gpu": True}
                 run.write_text(json.dumps({
                     "family": "qwen4", "tokenizer": "/data/tokenizer", "gpu": "0,1",
                     "exe": "/original/" + worker, "args": ["--native", "/data/first.gguf", "--batch", "2"],
                     "env": {"Q4E_SLOT_CTX": "4096"} if worker == "q4e" else {"FNX_ROWS_W": "1"},
+                    **({"vision": vision} if worker == "q4e" else {}),
                 }))
                 args = [
                     sys.executable, str(Path(__file__).with_name("scream.py")), "--profile", profile,
@@ -69,5 +71,7 @@ class Qwen4ConfigurationTest(unittest.TestCase):
                 self.assertEqual(actual["family"], "qwen4")
                 self.assertEqual(actual["gpu"], "0,1")
                 self.assertEqual(actual["args"], ["--native", "/data/first.gguf", "--batch", "4"])
+                if worker == "q4e":
+                    self.assertEqual(actual["vision"], vision)
                 key = "Q4E_SLOT_CTX" if worker == "q4e" else "FNX_ROWS_W"
                 self.assertEqual(actual["env"].get(key, inherited[key]), "8192" if worker == "q4e" else "1")

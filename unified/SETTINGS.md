@@ -1265,6 +1265,56 @@ Set the Q4E minimum KV cache capacity.
 - **Valid values** Token positions. The upstream Qwen 4 profile uses 20480.
 - **Legacy names and notes** Q4E_KV_MIN_CACHE
 
+### `env.q4e_pf_hcsplit`
+
+Split Q4E hyperconnection prefill work across the two cards.
+
+- **JSON paths** `settings.env.q4e_pf_hcsplit, profiles.<profile>.settings.env.q4e_pf_hcsplit`
+- **Command line** `--set 'env.q4e_pf_hcsplit=JSON'`
+- **Environment** `SP100_ENV__Q4E_PF_HCSPLIT`
+- **Valid values** 0 disables splitting, 1 runs both halves’ mixers first, and 2 processes one half at a time.
+- **Legacy names and notes** Q4E_PF_HCSPLIT
+
+### `env.q4e_pf_tskip`
+
+Skip Q4E prefill expert products for token groups with no routed slot.
+
+- **JSON paths** `settings.env.q4e_pf_tskip, profiles.<profile>.settings.env.q4e_pf_tskip`
+- **Command line** `--set 'env.q4e_pf_tskip=JSON'`
+- **Environment** `SP100_ENV__Q4E_PF_TSKIP`
+- **Valid values** Integer from 0 to 1.
+- **Legacy names and notes** Q4E_PF_TSKIP
+
+### `env.q4e_pf_gdnside`
+
+Select the Q4E GDN prefill side-stream mode.
+
+- **JSON paths** `settings.env.q4e_pf_gdnside, profiles.<profile>.settings.env.q4e_pf_gdnside`
+- **Command line** `--set 'env.q4e_pf_gdnside=JSON'`
+- **Environment** `SP100_ENV__Q4E_PF_GDNSIDE`
+- **Valid values** Integer from 0 to 2.
+- **Legacy names and notes** Q4E_PF_GDNSIDE
+
+### `env.q4e_selr`
+
+Select the Q4E indexer selection kernel.
+
+- **JSON paths** `settings.env.q4e_selr, profiles.<profile>.settings.env.q4e_selr`
+- **Command line** `--set 'env.q4e_selr=JSON'`
+- **Environment** `SP100_ENV__Q4E_SELR`
+- **Valid values** Integer from 0 to 2.
+- **Legacy names and notes** Q4E_SELR
+
+### `env.q4e_on`
+
+Enable named Q4E kernel switches.
+
+- **JSON paths** `settings.env.q4e_on, profiles.<profile>.settings.env.q4e_on`
+- **Command line** `--set 'env.q4e_on=JSON'`
+- **Environment** `SP100_ENV__Q4E_ON`
+- **Valid values** Comma-separated upstream Q4E switch names, such as scorep,kvrows,selfast.
+- **Legacy names and notes** Q4E_ON
+
 ### `env.q4e_slot_keep_mib`
 
 Reserve device memory when allocating extra Q4E slots.

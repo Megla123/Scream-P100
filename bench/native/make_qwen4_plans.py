@@ -19,7 +19,7 @@ def main():
     parser.add_argument("--model", required=True, help="model ID exposed by the adapter")
     parser.add_argument("--devices", required=True, help="the two GPU UUIDs in worker order")
     parser.add_argument("--port", type=int, default=18080)
-    parser.add_argument("--image", type=Path, help="optional image for a vision-enabled tensor-split profile")
+    parser.add_argument("--image", type=Path, help="optional image for a vision-enabled Qwen4 profile")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text())
@@ -32,9 +32,9 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("port must be in the range 1–65535")
     image_type = mimetypes.guess_type(args.image.name)[0] if args.image else None
-    if args.image and (expected != "strata-split-2" or not config.get("vision")
+    if args.image and (not config.get("vision")
                        or image_type not in {"image/jpeg", "image/png"}):
-        parser.error("--image requires a vision-enabled split profile and a JPEG or PNG")
+        parser.error("--image requires a vision-enabled Qwen4 profile and a JPEG or PNG")
     repo = Path(__file__).resolve().parents[2]
     out = args.directory.resolve()
     out.mkdir(parents=True)

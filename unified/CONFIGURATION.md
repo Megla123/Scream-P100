@@ -394,7 +394,7 @@ Use the run file from upstream Qwen 4 setup as `strata_config`. The Unified
 launcher selects its own worker from the same build and keeps the model shards,
 tokenizer, adapter options, and draft assets from that run file.
 
-- Use `qwen-4-35b-q4e` for concurrent text serving. Build Unified with
+- Use `qwen-4-35b-q4e` for concurrent serving, including vision with the upstream encoder. Build Unified with
   `-DSCREAM_UNIFIED_Q4E=ON` and use the upstream Q4E run file.
 - Use `qwen-4-35b-split` for tensor split, including vision if the upstream
   profile enables it. Build Unified with `-DSCREAM_MODEL=q35` in a separate
