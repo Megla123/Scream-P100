@@ -345,7 +345,7 @@ Choose when the external vision projector loads and releases its memory.
 - **JSON paths** `settings.vision_residency, profiles.<profile>.settings.vision_residency`
 - **Command line** `--vision-residency VALUE`
 - **Environment** `SP100_VISION_RESIDENCY`
-- **Valid values** auto (shared default profile and fallback): load a GPU projector before HTTP readiness and keep it resident. Keep the backend's existing CPU lifecycle. resident: apply eager loading and residency to either device. on-demand: load for uncached images and release afterward (after vision.elastic_idle_s in Strata, default 120 seconds). Applies to HTTP projectors. A Strata model unload requested through the API releases the projector too.
+- **Valid values** auto (shared default profile and fallback): load a GPU projector before HTTP readiness and keep it resident. Keep the backend's existing CPU lifecycle. resident: apply eager loading and residency to either device. on-demand: load for uncached images and release afterward (after vision.elastic_idle_s in Strata, default 120 seconds). Applies to supported HTTP projectors. Q4E uses its upstream adapter's lifecycle from the run file. A Strata model unload requested through the API releases the projector too.
 - **Legacy names and notes** SCREAM_VISION_RESIDENCY · INK2_VISION_RESIDENCY
 - **Related settings** `vision_device, strata_settings.vision, mode`
 
