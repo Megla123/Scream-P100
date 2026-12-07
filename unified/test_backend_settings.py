@@ -35,3 +35,17 @@ class BackendSettingsTest(unittest.TestCase):
         self.assertEqual(settings["engine_options"], {"--max-new-tokens": 20})
         self.assertIn("does not use port", log.getvalue())
         self.assertIn("does not use engine_options.concurrent_requests", log.getvalue())
+
+    def test_q4e_prefill_modes_are_validated_and_scoped_to_q4e(self):
+        for name, last_valid in (("q4e_pf_hcsplit", 2), ("q4e_pf_tskip", 1),
+                                 ("q4e_pf_gdnside", 2), ("q4e_selr", 2)):
+            with self.subTest(setting=name):
+                settings, _ = self.prepare(env={name: last_valid})
+                self.assertEqual(settings["env"], {name.upper(): last_valid})
+                with self.assertRaisesRegex(ValueError, rf"env\.{name} must be an integer"):
+                    self.prepare(env={name: last_valid + 1})
+                with redirect_stderr(StringIO()) as log:
+                    settings, ignored = self.prepare(backend="strata-split", env={name: last_valid})
+                self.assertEqual(settings["env"], {})
+                self.assertEqual(ignored, {name.upper()})
+                self.assertIn(f"strata-split (serve) does not use env.{name}", log.getvalue())
