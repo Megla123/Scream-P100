@@ -7901,7 +7901,7 @@ index 74c8897bdee9df914984e42d10fa76928738f611..dd79afb2200a35d6dd163f2400e97ce2
  }
  
 diff --git a/engine/src/prefill.cu b/engine/src/prefill.cu
-index ae7edf9ccba12e3172693bab83d7a62043a24178..f7fef5c574e2b2581becd24abe03d8ab30fcdd63 100644
+index ae7edf9ccba12e3172693bab83d7a62043a24178..a4c0b5c3a01e3534c80ea8992480ad9d7f872806 100644
 --- a/engine/src/prefill.cu
 +++ b/engine/src/prefill.cu
 @@ -14,6 +14,7 @@
@@ -8076,7 +8076,7 @@ index ae7edf9ccba12e3172693bab83d7a62043a24178..f7fef5c574e2b2581becd24abe03d8ab
          }
          p->Rk[0] = p->R, p->bofk[0] = p->bo_f, p->injfk[0] = p->inj_f, p->ctlk[0] = p->ctl, p->boak[0] = p->bo_a,
          p->injak[0] = p->inj_a;
-@@ -1198,27 +1199,27 @@ void Engine::prefill_alloc() {
+@@ -1198,43 +1199,43 @@ void Engine::prefill_alloc() {
              if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
              p->pass = (int) pass;
              for (int k = 1; k < p->pass; ++k) {
@@ -8113,8 +8113,9 @@ index ae7edf9ccba12e3172693bab83d7a62043a24178..f7fef5c574e2b2581becd24abe03d8ab
 +            p->lflags = hpalloc<unsigned>(resources_, 4);
          }
          if (p->sel_split)   // FNX_PF_SEL_SPLIT: the mailboxes (a chunk's rows, two sets)
-             for (int k = 0; k < 2; ++k) p->smb[k] = hpalloc<unsigned long long>((size_t) pf_c_ * qsa_mb_words());
-@@ -1226,15 +1227,15 @@ void Engine::prefill_alloc() {
+-            for (int k = 0; k < 2; ++k) p->smb[k] = hpalloc<unsigned long long>((size_t) pf_c_ * qsa_mb_words());
++            for (int k = 0; k < 2; ++k) p->smb[k] = hpalloc<unsigned long long>(resources_, (size_t) pf_c_ * qsa_mb_words());
+         // FNX_PF_SP (idea 58, sp_patch.py): a second mixed, the gathers' host rows (half a chunk of rows of D, two sets), flags, stream
          if (env_int("FNX_PF_SP", 0) != 0 && NCARD == 2 && p->overlap && !p->ring_sm) {
              p->sp = true;
              p->mixk[0] = p->mixed;
