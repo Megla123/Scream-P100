@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from make_model_workloads import request, write
+from model_pairs import unified_worker_artifacts
 
 
 def main():
@@ -25,16 +26,28 @@ def main():
     config = json.loads(args.config.read_text())
     original = Path(config["exe"])
     expected = original.name
-    if expected not in {"q4e", "strata-split-2"} or not original.is_absolute():
+    if config.get("family") != "qwen4" or expected not in {"q4e", "strata-split-2"} or not original.is_absolute():
         parser.error("use a Qwen4 setup.sh run file with an absolute q4e or strata-split-2 exe")
     if args.worker.name != expected or not args.worker.is_file():
         parser.error(f"select an existing Unified bin/{expected} worker")
+    try:
+        files = unified_worker_artifacts(args.worker)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.worker.resolve() == original.resolve() or not files or not all(path.is_file() for path in files):
+        parser.error(f"select a Unified bin/{expected} dispatcher alias with its native module installed")
     if not 1 <= args.port <= 65535:
         parser.error("port must be in the range 1–65535")
     image_type = mimetypes.guess_type(args.image.name)[0] if args.image else None
-    if args.image and (not config.get("vision")
-                       or image_type not in {"image/jpeg", "image/png"}):
-        parser.error("--image requires a vision-enabled Qwen4 profile and a JPEG or PNG")
+    if args.image:
+        vision = config.get("vision")
+        worker_args = config.get("args_written", config.get("args", []))
+        if (not isinstance(vision, dict)
+                or not all(isinstance(vision.get(key), str) and vision[key].strip()
+                           for key in ("exe", "mmproj", "model"))
+                or "--vision" not in worker_args and "--vision" not in config.get("user_args", [])
+                or image_type not in {"image/jpeg", "image/png"}):
+            parser.error("--image requires a Qwen4 profile with --vision, a projector, and a JPEG or PNG")
     repo = Path(__file__).resolve().parents[2]
     out = args.directory.resolve()
     out.mkdir(parents=True)

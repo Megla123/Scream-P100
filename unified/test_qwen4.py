@@ -62,7 +62,8 @@ class Qwen4ConfigurationTest(unittest.TestCase):
                 ]
                 (root / "scream-p100").symlink_to(sys.executable)
                 if worker == "q4e":
-                    args += ["--set", "env.q4e_slot_ctx=8192", "--vision-residency", "on-demand"]
+                    args += ["--set", "env.q4e_slot_ctx=8192", "--vision-residency", "on-demand",
+                             "--set", "engine_options.vision=true"]
                 result = subprocess.run(args, env={**os.environ, "XDG_STATE_HOME": str(root / "state")},
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -70,9 +71,12 @@ class Qwen4ConfigurationTest(unittest.TestCase):
                 self.assertEqual(Path(actual["exe"]), root / "bin" / worker)
                 self.assertEqual(actual["family"], "qwen4")
                 self.assertEqual(actual["gpu"], "0,1")
-                self.assertEqual(actual["args"], ["--native", "/data/first.gguf", "--batch", "4"])
+                expected = ["--native", "/data/first.gguf"]
                 if worker == "q4e":
+                    expected.append("--vision")
                     self.assertEqual(actual["vision"], vision)
                     self.assertIn("q4e (serve) does not use vision_residency", result.stderr)
+                expected.extend(["--batch", "4"])
+                self.assertEqual(actual["args"], expected)
                 key = "Q4E_SLOT_CTX" if worker == "q4e" else "FNX_ROWS_W"
                 self.assertEqual(actual["env"].get(key, inherited[key]), "8192" if worker == "q4e" else "1")

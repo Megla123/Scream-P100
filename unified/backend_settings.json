@@ -643,6 +643,7 @@
       "conversation_cache_mib",
       "layer_split",
       "concurrent_requests",
+      "vision",
       "q4e_prompt_file",
       "q4e_dump_prefix",
       "prompt_file",

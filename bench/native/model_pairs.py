@@ -105,7 +105,7 @@ ENGINE_ENV_PREFIXES = (
     "INK2_", "IK2_", "INK_", "FNX_", "SFNX_", "STRATA_", "SCREAM_", "SP100_",
     "HY4_", "HY4S_", "GGML_", "CUDA_", "CUBLAS_", "GPU_", "HIP_", "HSA_", "ROCR_",
     "ROCM_", "OMP_", "OPENBLAS_", "MKL_", "LD_", "ONEAPI_", "UR_",
-    "MMVQ_", "NVFP4_", "PLE_", "Q4KQ_", "QSA_", "QA_", "DEBUG_HIP_",
+    "MMVQ_", "NVFP4_", "PLE_", "Q4E_", "Q4KQ_", "QSA_", "QA_", "DEBUG_HIP_",
 )
 
 

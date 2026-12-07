@@ -427,6 +427,10 @@ or legacy worker flags. An imported upstream run file is an adapter input
 and already contains worker-native names and flags. These remain its baseline
 defaults, with Unified settings layered above them.
 
+When adding a projector to an older Q4E run file, set `strata_settings.vision`
+to the encoder configuration and `engine_options.vision` to `true` to pass
+`--vision` to the worker. Current upstream vision profiles already include both.
+
 For Q4E's direct prompt-file mode, set `mode` to `native`, provide `model`
 and `engine_options.q4e_prompt_file`, and optionally set `engine_options.max_new_tokens`.
 To use the portable driver instead, set `engine_options.prompt_file`.

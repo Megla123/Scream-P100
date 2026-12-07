@@ -10,11 +10,17 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from model_pairs import (assert_unbound, comparison, group_comparison, launch_artifacts,
+from model_pairs import (assert_unbound, comparison, environment_fingerprint, group_comparison, launch_artifacts,
                          main, origin, stop_listener, worker_only_settings, workload_contract)
 
 
 class ModelPairsTest(unittest.TestCase):
+    def test_q4e_environment_changes_the_fingerprint(self):
+        with patch.dict(os.environ, {"Q4E_ON": "scorep"}):
+            first = environment_fingerprint({}, "GPU-test")
+        with patch.dict(os.environ, {"Q4E_ON": "scorep,kvrows"}):
+            self.assertNotEqual(first, environment_fingerprint({}, "GPU-test"))
+
     def report(self, elapsed, rate, digest="known"):
         return {"cases": [{
             "name": "case", "output_sha256": digest, "finish": "length", "elapsed_s": elapsed,
