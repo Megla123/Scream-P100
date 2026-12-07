@@ -1,5 +1,5 @@
 diff --git a/engine-32g/ssd.hpp b/engine-32g/ssd.hpp
-index 7ecb0cc..6a2f6b0 100644
+index 7ecb0ccf67756fe9b7af0ab52691ef1b5358b8b8..6a2f6b00bc38d77d4a6a76575f73cc9c1849b42a 100644
 --- a/engine-32g/ssd.hpp
 +++ b/engine-32g/ssd.hpp
 @@ -32,6 +32,7 @@
@@ -54,7 +54,7 @@ index 7ecb0cc..6a2f6b0 100644
  inline int ssd_fd(const Tensor& t) {
      if (t.shard < 0 || t.shard >= (int) g_ssd_fd.size())
 diff --git a/engine-32g/ssd3_patch.py b/engine-32g/ssd3_patch.py
-index 9c0db04..d9d956c 100644
+index 9c0db0404f39870d1f97c0dcecbbace3d5ef33f4..d9d956c2b0cc9a94f379d3883a40f9de7d609a32 100644
 --- a/engine-32g/ssd3_patch.py
 +++ b/engine-32g/ssd3_patch.py
 @@ -60,9 +60,9 @@ rep("model.cpp",
@@ -69,8 +69,50 @@ index 9c0db04..d9d956c 100644
  rep("p100_dma_box.cuh",
      "    DmaEnt ent[DMA_MAX];\n",
      "    DmaEnt ent[DMA_MAX];\n"
+diff --git a/engine-32g/ssd3f_patch.py b/engine-32g/ssd3f_patch.py
+index 524554bb8f8990a5e9fa336419248eb4dbd7057a..694daffdf71a92bddc8261341a1955247984e121 100644
+--- a/engine-32g/ssd3f_patch.py
++++ b/engine-32g/ssd3f_patch.py
+@@ -47,22 +47,21 @@ rep("p100_over.hpp",
+ 
+ # ---------------------------------------------------------------- arena_set: the lent slots' experts down into the RAM tier
+ rep("engine.cu",
+-    "        arena_slots(ec, from, to, b.st);\n"
+-    "        ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n",
+-    "        if (to > from && ssd_on() && ssd_ram_gib() > 0 && b.dma) {   // ssd3f_patch.py: the lent slots' experts down into the RAM tier first\n"
+-    "            const int p = ec.arena_pool;\n"
+-    "            std::vector<int> own((size_t) (to - from));\n"
+-    "            ck(cudaMemcpy(own.data(), ec.owner + ec.s0[p] + from, own.size() * sizeof(int), cudaMemcpyDeviceToHost), \"ssd: the lent slots' owners\");\n"
+-    "            std::vector<SsdFill> keep;\n"
+-    "            for (int i = from; i < to; ++i)\n"
+-    "                if (const int g = own[(size_t) (i - from)]; g >= 0) {\n"
+-    "                    char* at = ec.pool[p] + (size_t) i * ec.slot_bytes[p];\n"
+-    "                    keep.push_back({g, at, at + ec.dn_off[p], ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]});\n"
+-    "                }\n"
+-    "            p100_dma_ssd_save(b.dma, keep, b.st);\n"
+-    "        }\n"
+-    "        arena_slots(ec, from, to, b.st);\n"
+-    "        ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n")
++    "            arena_slots(ec, p, from, to, b.st);\n"
++    "            ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n",
++    "            if (to > from && ssd_on() && ssd_ram_gib() > 0 && b.dma) {   // ssd3f_patch.py: the lent slots' experts down into the RAM tier first\n"
++    "                std::vector<int> own((size_t) (to - from));\n"
++    "                ck(cudaMemcpy(own.data(), ec.owner + ec.s0[p] + from, own.size() * sizeof(int), cudaMemcpyDeviceToHost), \"ssd: the lent slots' owners\");\n"
++    "                std::vector<SsdFill> keep;\n"
++    "                for (int i = from; i < to; ++i)\n"
++    "                    if (const int g = own[(size_t) (i - from)]; g >= 0) {\n"
++    "                        char* at = ec.pool[p] + (size_t) i * ec.slot_bytes[p];\n"
++    "                        keep.push_back({g, at, at + ec.dn_off[p], ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]});\n"
++    "                    }\n"
++    "                p100_dma_ssd_save(b.dma, keep, b.st);\n"
++    "            }\n"
++    "            arena_slots(ec, p, from, to, b.st);\n"
++    "            ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n")
+ 
+ # ---------------------------------------------------------------- arena_refill: from the RAM tier first
+ rep("engine.cu",
 diff --git a/engine-32g/ssd_patch.py b/engine-32g/ssd_patch.py
-index 2c88eae..30571a2 100644
+index 2c88eae15b45052b9b5ed8065ec417ca9de080c3..854532110d59e3d95cfe122196d36ba7603c62a8 100644
 --- a/engine-32g/ssd_patch.py
 +++ b/engine-32g/ssd_patch.py
 @@ -28,8 +28,8 @@ shutil.copy(Path(__file__).resolve().parent / "ssd.hpp", S / "ssd.hpp")
@@ -112,7 +154,7 @@ index 2c88eae..30571a2 100644
      "    ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), \"arena: fill list\");\n"
      "    cache_copy(ec, p, dlist, st);\n",
      "    if (ssd_on()) {   // ssd_patch.py: from the file through page-locked buffers (ssd_fill), the card's device current meanwhile\n"
-@@ -178,7 +179,7 @@ rep("engine.cu",
+@@ -178,16 +179,20 @@ rep("engine.cu",
      "        ck(cudaSetDevice(prev), \"cudaSetDevice\");\n"
      "        ssd_report(\"the arena's slots filled\");\n"
      "    } else {\n"
@@ -121,7 +163,22 @@ index 2c88eae..30571a2 100644
      "    ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), \"arena: fill list\");\n"
      "    cache_copy(ec, p, dlist, st);\n"
      "    }\n")
-@@ -513,8 +514,9 @@ rep("prefill.cu",
+ rep("engine.cu",
+     "    for (int k = 0; k < n; ++k) {\n"
+-    "        const int i = out[(size_t) k], s = to + k;\n",
++    "        // FNX_ARENA_ALL: the coldest of the ones that come back in the lowest slot, so the slots are coldest first again and the\n"
++    "        // next lend takes what the plan counted on (as it was, the hottest went lowest and the next lend took it first)\n"
++    "        const int i = out[(size_t) (arena_all_ ? n - 1 - k : k)], s = to + k;\n",
+     "    std::vector<SsdFill> refill;   // ssd_patch.py: the experts with no host copy, read from the file after the loop\n"
+     "    for (int k = 0; k < n; ++k) {\n"
+-    "        const int i = out[(size_t) k], s = to + k;\n")
++    "        // FNX_ARENA_ALL: the coldest of the ones that come back in the lowest slot, so the slots are coldest first again and the\n"
++    "        // next lend takes what the plan counted on (as it was, the hottest went lowest and the next lend took it first)\n"
++    "        const int i = out[(size_t) (arena_all_ ? n - 1 - k : k)], s = to + k;\n")
+ rep("engine.cu",
+     "        ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), \"arena: refill\");\n"
+     "        ck(cudaMemcpy(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), \"arena: refill\");\n",
+@@ -513,8 +518,9 @@ rep("prefill.cu",
      "    cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with\n"
      "    // ssd_patch.py, FNX_SSD_EXPERTS (ssd.hpp): a layer's staged experts read from the file into ssd_ring[l % ssd_ring_n] (page-locked, laid out as\n"
      "    // the stage: their gate|up parts, then their down parts) ssd_ahead() layers ahead by ssd_job[l], then copied into stage[l & 1] with one\n"
@@ -133,7 +190,7 @@ index 2c88eae..30571a2 100644
      "    char* ssd_ring[8] = {};\n"
      "    size_t ssd_ring_bytes = 0;\n"
      "    int ssd_ring_n = 0;\n"
-@@ -528,6 +530,10 @@ rep("prefill.cu",
+@@ -528,6 +534,10 @@ rep("prefill.cu",
      "    // ssd_patch.py, FNX_SSD_EXPERTS: every read stages (there are no host copies to read in place)\n"
      "    if (ssd_on() && !pf_[0]->stage[0]) throw std::runtime_error(\"FNX_SSD_EXPERTS: the prompt path has no stages\");\n"
      "    const bool staging = pf_[0]->stage[0] && ((int) tokens.size() >= pf_[0]->stage_rows || ssd_on());\n")
@@ -144,7 +201,7 @@ index 2c88eae..30571a2 100644
  rep("prefill.cu",
      "                const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));\n",
      "                const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));\n"
-@@ -562,15 +568,19 @@ rep("prefill.cu",
+@@ -562,15 +572,19 @@ rep("prefill.cu",
      "                for (int l = 0; l < NL - 1; ++l) need = std::max(need, p.ssd_list[l].size() * (p.ssd_gs[l] + p.ssd_ds[l]));\n"
      "                const int rn = ssd_ahead() + 1;\n"
      "                if (need > p.ssd_ring_bytes || rn != p.ssd_ring_n) {\n"
@@ -171,7 +228,7 @@ index 2c88eae..30571a2 100644
      "                    p.ssd_ring_n = rn;\n"
      "                    std::fprintf(stderr, \"fnx ssd: device %d: a prompt ring of %d x %zu MiB page-locked\\n\", w.dev, rn, p.ssd_ring_bytes >> 20);\n"
 diff --git a/engine-inkling2/src/gguf_min.cpp b/engine-inkling2/src/gguf_min.cpp
-index aa914cd..f7839a1 100644
+index aa914cdc5e263ec61db53783944daf982a02e643..f7839a1597e3944254b489efb6f4b733f9f653e9 100644
 --- a/engine-inkling2/src/gguf_min.cpp
 +++ b/engine-inkling2/src/gguf_min.cpp
 @@ -1,12 +1,8 @@
@@ -415,7 +472,7 @@ index aa914cd..f7839a1 100644
  }
  
 diff --git a/engine-inkling2/src/gguf_min.hpp b/engine-inkling2/src/gguf_min.hpp
-index 24fdd46..0ec9d7d 100644
+index 24fdd4645c8d1265b832a7f715650f0de8889166..0ec9d7d2716f0de30d6ebcd43f4541b1c6546983 100644
 --- a/engine-inkling2/src/gguf_min.hpp
 +++ b/engine-inkling2/src/gguf_min.hpp
 @@ -3,6 +3,8 @@
@@ -454,7 +511,7 @@ index 24fdd46..0ec9d7d 100644
  };
  
 diff --git a/engine-inkling2/src/ink2_dflash2.cuh b/engine-inkling2/src/ink2_dflash2.cuh
-index e261497..78f012d 100644
+index e26149754fbf214c7e21c015b529e710183ccf9e..78f012dc218fe5bafeca82483e21a570b614a0e4 100644
 --- a/engine-inkling2/src/ink2_dflash2.cuh
 +++ b/engine-inkling2/src/ink2_dflash2.cuh
 @@ -10,6 +10,8 @@
@@ -506,7 +563,7 @@ index e261497..78f012d 100644
  
  // a top-16 (values descending, ties: the smaller id first) of the entries [p * span, min(n, (p + 1) * span)) of row r (r = blockIdx.x,
 diff --git a/engine-inkling2/src/ink2_fuse.cuh b/engine-inkling2/src/ink2_fuse.cuh
-index e3288ab..2453582 100644
+index e3288ab216f8a26ef20ee5fbceb95bf5b621cf7c..24535826018afb5095005e43b06e8cda853702c8 100644
 --- a/engine-inkling2/src/ink2_fuse.cuh
 +++ b/engine-inkling2/src/ink2_fuse.cuh
 @@ -19,72 +19,8 @@ __global__ void __launch_bounds__(768) k_mix2x(States S0, const float* q0, int n
@@ -630,7 +687,7 @@ index e3288ab..2453582 100644
              float s = 0;
              for (int k = 0; k < TOPK; ++k) s += pr[si[k]];
 diff --git a/engine-inkling2/src/ink2_kern.cuh b/engine-inkling2/src/ink2_kern.cuh
-index 020d21e..d6a0c96 100644
+index 020d21e6969fdcfde3e5ed64f593c4c02b04b205..d6a0c9687083dc30e0079da4128dab3667410af0 100644
 --- a/engine-inkling2/src/ink2_kern.cuh
 +++ b/engine-inkling2/src/ink2_kern.cuh
 @@ -5,6 +5,13 @@
@@ -1025,7 +1082,7 @@ index 020d21e..d6a0c96 100644
                  bpush[e] = cur[e];
                  cur[e] = rr;
 diff --git a/engine-inkling2/src/ink2_pf.cuh b/engine-inkling2/src/ink2_pf.cuh
-index bb3de2f..80ecc70 100644
+index bb3de2f8f605e194d90017ca06c3fc2d3854ba7a..80ecc70e4803eb66431554931132a0cc455b5004 100644
 --- a/engine-inkling2/src/ink2_pf.cuh
 +++ b/engine-inkling2/src/ink2_pf.cuh
 @@ -68,29 +68,16 @@ __global__ void k_conv_par(const float* x, int C, const float* st, const float*
@@ -1065,7 +1122,7 @@ index bb3de2f..80ecc70 100644
  // the expert lists of a chunk: counts per expert, then each (t, k) its row in the expert-sorted order (cursor by atomics: the order
  // within an expert does not change any row's result)
 diff --git a/engine-inkling2/src/ink2_v1.cu b/engine-inkling2/src/ink2_v1.cu
-index 0311e04..0adf785 100644
+index 0311e04034771ad8303b6b63f2bbc07a03c285b5..0adf785219d431ac65c2f5e58d56702439f405b4 100644
 --- a/engine-inkling2/src/ink2_v1.cu
 +++ b/engine-inkling2/src/ink2_v1.cu
 @@ -12,9 +12,25 @@
@@ -3160,7 +3217,7 @@ index 0311e04..0adf785 100644
 +    return scream::run_model_worker<ink2::MeglaModelWorker>(argc, argv);
  }
 diff --git a/engine-inkling2/src/ink2_vis.cpp b/engine-inkling2/src/ink2_vis.cpp
-index a569720..1a3c581 100644
+index a569720d6933cc2380a94d39ee0de9641ec04996..1a3c581677052525de33c8494701be37d63e20fd 100644
 --- a/engine-inkling2/src/ink2_vis.cpp
 +++ b/engine-inkling2/src/ink2_vis.cpp
 @@ -3,8 +3,10 @@
@@ -3400,7 +3457,7 @@ index a569720..1a3c581 100644
      }
      return 0;
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 0c8a681..8250f7a 100644
+index 0c8a68188d41f91d029f38b30717dda8886ef049..8250f7a10866b94dee806b1381b70bcd404d7f91 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
 @@ -91,6 +91,7 @@ else()
@@ -3427,7 +3484,7 @@ index 0c8a681..8250f7a 100644
      target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda
 diff --git a/engine/core/command_inbox.hpp b/engine/core/command_inbox.hpp
 new file mode 100644
-index 0000000..0df47a9
+index 0000000000000000000000000000000000000000..0df47a93cbeebed997f05d1ebebea5ea6702eb40
 --- /dev/null
 +++ b/engine/core/command_inbox.hpp
 @@ -0,0 +1,96 @@
@@ -3529,7 +3586,7 @@ index 0000000..0df47a9
 +}  // namespace scream
 diff --git a/engine/core/command_scheduler.hpp b/engine/core/command_scheduler.hpp
 new file mode 100644
-index 0000000..2f4a17e
+index 0000000000000000000000000000000000000000..2f4a17eec6a4b064e5264bd70d7e205bfb041928
 --- /dev/null
 +++ b/engine/core/command_scheduler.hpp
 @@ -0,0 +1,54 @@
@@ -3589,7 +3646,7 @@ index 0000000..2f4a17e
 +}  // namespace scream
 diff --git a/engine/core/cuda_resources.hpp b/engine/core/cuda_resources.hpp
 new file mode 100644
-index 0000000..7dc1828
+index 0000000000000000000000000000000000000000..7dc1828d7eddc754783079bdb9e4211cdb23caba
 --- /dev/null
 +++ b/engine/core/cuda_resources.hpp
 @@ -0,0 +1,112 @@
@@ -3707,7 +3764,7 @@ index 0000000..7dc1828
 +}  // namespace scream
 diff --git a/engine/core/native_generation.hpp b/engine/core/native_generation.hpp
 new file mode 100644
-index 0000000..51ca083
+index 0000000000000000000000000000000000000000..51ca0838b48d960bbf4dd24f1f128d8d750af34c
 --- /dev/null
 +++ b/engine/core/native_generation.hpp
 @@ -0,0 +1,107 @@
@@ -3820,7 +3877,7 @@ index 0000000..51ca083
 +}  // namespace scream
 diff --git a/engine/core/native_line_framing.hpp b/engine/core/native_line_framing.hpp
 new file mode 100644
-index 0000000..5d2ee46
+index 0000000000000000000000000000000000000000..5d2ee46d403bdedb52668132385efb608690ba14
 --- /dev/null
 +++ b/engine/core/native_line_framing.hpp
 @@ -0,0 +1,35 @@
@@ -3861,7 +3918,7 @@ index 0000000..5d2ee46
 +}  // namespace scream
 diff --git a/engine/core/native_line_reader.hpp b/engine/core/native_line_reader.hpp
 new file mode 100644
-index 0000000..f34d8a0
+index 0000000000000000000000000000000000000000..f34d8a0ebd7f0b8298d98e85765da854cb378bc2
 --- /dev/null
 +++ b/engine/core/native_line_reader.hpp
 @@ -0,0 +1,114 @@
@@ -3981,7 +4038,7 @@ index 0000000..f34d8a0
 +}  // namespace scream
 diff --git a/engine/core/prefill.hpp b/engine/core/prefill.hpp
 new file mode 100644
-index 0000000..a83d8c9
+index 0000000000000000000000000000000000000000..a83d8c96f26de71721bbd67beee3a581813bc87b
 --- /dev/null
 +++ b/engine/core/prefill.hpp
 @@ -0,0 +1,82 @@
@@ -4069,7 +4126,7 @@ index 0000000..a83d8c9
 +}  // namespace scream
 diff --git a/engine/core/prompt_cache.hpp b/engine/core/prompt_cache.hpp
 new file mode 100644
-index 0000000..e1f4bb3
+index 0000000000000000000000000000000000000000..e1f4bb35c8fff315dabaa2ef8e56ad9079fca317
 --- /dev/null
 +++ b/engine/core/prompt_cache.hpp
 @@ -0,0 +1,105 @@
@@ -4180,7 +4237,7 @@ index 0000000..e1f4bb3
 +}  // namespace scream
 diff --git a/engine/core/request_lifecycle.hpp b/engine/core/request_lifecycle.hpp
 new file mode 100644
-index 0000000..6c4a164
+index 0000000000000000000000000000000000000000..6c4a1649eb66c0782a8a3c719c4e7f8f9c6f6a32
 --- /dev/null
 +++ b/engine/core/request_lifecycle.hpp
 @@ -0,0 +1,167 @@
@@ -4353,7 +4410,7 @@ index 0000000..6c4a164
 +}  // namespace scream
 diff --git a/engine/core/request_rows.hpp b/engine/core/request_rows.hpp
 new file mode 100644
-index 0000000..871c0df
+index 0000000000000000000000000000000000000000..871c0dfc987c8575b60cc4175550baded9bf6408
 --- /dev/null
 +++ b/engine/core/request_rows.hpp
 @@ -0,0 +1,104 @@
@@ -4463,7 +4520,7 @@ index 0000000..871c0df
 +#endif  // SCREAM_REQUEST_ROWS_HPP
 diff --git a/engine/core/worker_lifecycle.hpp b/engine/core/worker_lifecycle.hpp
 new file mode 100644
-index 0000000..d3e7f71
+index 0000000000000000000000000000000000000000..d3e7f71aecdb7730f0d754bdc54bd05e2bdd15db
 --- /dev/null
 +++ b/engine/core/worker_lifecycle.hpp
 @@ -0,0 +1,54 @@
@@ -4522,7 +4579,7 @@ index 0000000..d3e7f71
 +
 +}  // namespace scream
 diff --git a/engine/src/batch.cpp b/engine/src/batch.cpp
-index 677a3fe..4e77b30 100644
+index 677a3fe498dcf189b6ad165d3bc2c84dad3392aa..4e77b300c7868511f7ff704a4ae6a3cb3bbbe6c4 100644
 --- a/engine/src/batch.cpp
 +++ b/engine/src/batch.cpp
 @@ -1,5 +1,7 @@
@@ -4799,7 +4856,7 @@ index 677a3fe..4e77b30 100644
              // the candidates of request n are last_lane_cands[n]: finish() indexes by lane position in going, so map it
              if (samp[g]) {
 diff --git a/engine/src/batch.hpp b/engine/src/batch.hpp
-index 3fa14b8..521a45f 100644
+index 3fa14b8f62c706280ccabf03232979c87a6f9aa6..521a45fbd1a054495e223fa19fe3339c39f0d852 100644
 --- a/engine/src/batch.hpp
 +++ b/engine/src/batch.hpp
 @@ -41,15 +41,15 @@ public:
@@ -4841,7 +4898,7 @@ index 3fa14b8..521a45f 100644
      bool batched_draft_ = false;
  };
 diff --git a/engine/src/engine.cu b/engine/src/engine.cu
-index cffba8c..1f8772b 100644
+index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba888363b32 100644
 --- a/engine/src/engine.cu
 +++ b/engine/src/engine.cu
 @@ -6,6 +6,9 @@
@@ -4854,7 +4911,7 @@ index cffba8c..1f8772b 100644
  
  #include <cuda_runtime.h>
  #include <sys/mman.h>
-@@ -193,16 +196,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -195,16 +198,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
      auto pxalloc = [&](size_t bytes) -> void* {
          void* p = nullptr;
          if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
@@ -4876,7 +4933,7 @@ index cffba8c..1f8772b 100644
          ring_numa_for(w.dev, m.cards[(c + 1) % NCARD].dev);   // numa_ring_patch.py: this card's exchange buffers' node
          ck(cudaSetDevice(w.dev), "cudaSetDevice");
          // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
-@@ -212,38 +219,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -214,38 +221,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
          int prio_least = 0, prio_most = 0;
          if (prio) ck(cudaDeviceGetStreamPriorityRange(&prio_least, &prio_most), "stream priorities");
          ck(cudaStreamCreateWithPriority(&b->st, cudaStreamNonBlocking, prio ? prio_most : 0), "stream");
@@ -4933,7 +4990,7 @@ index cffba8c..1f8772b 100644
          if (const int g = hc_prepare(b->hcs); g < hc_blocks())
              std::fprintf(stderr, "fnx: card %d: %d SMs: the hc read runs its %d blocks of work on %d\n", c, g, hc_blocks(), g);
          if (std::getenv("FNX_HC_BAR_WRAP")) {
-@@ -251,42 +259,42 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -253,42 +261,42 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              if (n <= 0 || n > 0xffffffffLL) throw std::runtime_error("FNX_HC_BAR_WRAP: want a barrier count > 0, got " + std::to_string(n));
              hc_preset_barrier(b->hcs, (unsigned) n);
          }
@@ -4998,7 +5055,7 @@ index cffba8c..1f8772b 100644
          }
          // FNX_CPU_EXPERTS (p100_cpu.cuh): on the copy engine's path (the overlap and the row kernels), with host copies its decoders read
          if (p100_cpu_on()) {
-@@ -317,62 +325,62 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -319,62 +327,62 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              }
          }
          if (std::getenv("FNX_LATENT")) {   // edge0_patch.py
@@ -5095,7 +5152,7 @@ index cffba8c..1f8772b 100644
              ck(cudaMemset(b->route_trace_len, 0, sizeof(unsigned long long)), "route trace");
          }
          b->S.assign(NL, nullptr);
-@@ -383,45 +391,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -385,48 +393,46 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
          b->vc.assign(NL, nullptr);
          b->qsa_ring.assign(NL, nullptr);
          b->qsa_pooled.assign(NL, nullptr);
@@ -5104,11 +5161,15 @@ index cffba8c..1f8772b 100644
 -        b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
 -        b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
 -        b->qsa_ncells = dalloc<int>(MAXT);
+-        if (env_int("FNX_QSA_SEL", 0) == 2) qsa_set_cm(dalloc<unsigned>((size_t) MAXT * qsa_cm_words()));
 +        b->qsa_y = dalloc<float>(resources_, (size_t) MAXT * qsa_rows());
 +        b->qsa_q = dalloc<float>(resources_, (size_t) MAXT * 512);
 +        b->qsa_scores = dalloc<float>(resources_, (size_t) MAXT * (max_ctx / 4));
 +        b->qsa_cells = dalloc<int>(resources_, (size_t) MAXT * qsa_maxsel());
 +        b->qsa_ncells = dalloc<int>(resources_, MAXT);
++        if (env_int("FNX_QSA_SEL", 0) == 2) qsa_set_cm(dalloc<unsigned>(resources_, (size_t) MAXT * qsa_cm_words()));
+         if (env_int("FNX_QSA_SELTEST", 0)) qsa_set_cm_test();
+         qsa_sel_stats(false);
          const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
 -        int n_rec = 0;
 -        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
@@ -5162,7 +5223,7 @@ index cffba8c..1f8772b 100644
      }
      ring_numa_node() = -1;   // numa_ring_patch.py: where each card's exchange buffers landed
      for (int c = 0; c < NCARD && ring_numa_mode() != 0; ++c)
-@@ -465,10 +471,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -472,10 +478,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
          void* p = nullptr;
          ck(cudaHostAlloc(&p, n * sizeof(uint16_t), cudaHostAllocMapped | cudaHostAllocPortable), "memo");
          memo_ = (uint16_t*) p;
@@ -5176,7 +5237,7 @@ index cffba8c..1f8772b 100644
          ck(cudaHostAlloc(&p, 8 * sizeof(unsigned long long), cudaHostAllocMapped | cudaHostAllocPortable), "memo stat");
          memo_stat_ = (unsigned long long*) p;
          std::memset(memo_stat_, 0, 8 * sizeof(unsigned long long));
-@@ -627,10 +633,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -657,10 +663,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                  if (el_.empty()) el_.resize(NCARD);
                  el_[c] = std::make_shared<ElasticRegion>();
                  region = (char*) el_[c]->alloc(b->dev, region_bytes);
@@ -5189,7 +5250,7 @@ index cffba8c..1f8772b 100644
              }
              b->pool = (uint16_t*) region;
              ec.pool[p] = region + arena_slot_off(c);
-@@ -641,9 +647,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -676,9 +682,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
          } else {
              b->n_pages = n_pages;
@@ -5201,7 +5262,7 @@ index cffba8c..1f8772b 100644
          b->pg.pt = b->pt;
          b->pg.page = kvp_page(c);
          b->pg.rows = kvp_rows(c);
-@@ -663,7 +669,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -698,7 +704,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              L.chist = b->chist;
              L.ple_hist = b->ple_hist;
              L.ring = b->qsa_ring;
@@ -5210,7 +5271,7 @@ index cffba8c..1f8772b 100644
              b->lanes.push_back(L);
          }
      }
-@@ -726,6 +732,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+@@ -767,6 +773,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
              throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
          tag_max_ = (unsigned) v;
      }
@@ -5218,7 +5279,7 @@ index cffba8c..1f8772b 100644
  }
  
  void Engine::clear_rings() {
-@@ -800,7 +807,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
+@@ -849,7 +856,7 @@ void Engine::arena_fill_pool(int c, int p, cudaStream_t st) {
          epd[(size_t) i] = at + ec.dn_off[p];
          list.push_back(i);
      }
@@ -5227,7 +5288,7 @@ index cffba8c..1f8772b 100644
      ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
      cache_copy(ec, p, dlist, st);
      ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
-@@ -1375,7 +1382,7 @@ int Engine::add_lane() {
+@@ -1572,7 +1579,7 @@ int Engine::add_lane() {
              return p;
          };
          LaneDev L;
@@ -5236,7 +5297,7 @@ index cffba8c..1f8772b 100644
          L.S.assign(NL, nullptr);
          L.chist.assign(NL, nullptr);
          L.ring.assign(NL, nullptr);
-@@ -1389,7 +1396,7 @@ int Engine::add_lane() {
+@@ -1586,7 +1593,7 @@ int Engine::add_lane() {
          }
          L.ple_hist = (float*) take((size_t) 9 * D * 4);
          L.mtp_ring = (uint16_t*) take(ring_bytes);
@@ -5245,7 +5306,7 @@ index cffba8c..1f8772b 100644
          b.lanes.push_back(L);
      }
      return (int) lanes_.size() - 1;
-@@ -1397,7 +1404,7 @@ int Engine::add_lane() {
+@@ -1594,7 +1601,7 @@ int Engine::add_lane() {
  
  // the token rows into each of the HC streams, and the PLE rows
  void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char*) {
@@ -5254,7 +5315,7 @@ index cffba8c..1f8772b 100644
      std::vector<float> emb((size_t) k * N);
      embed_rows(p0, k, tok_at, emb.data(), h_.ple + (size_t) r * N);
      for (int j = 0; j < k; ++j)
-@@ -1411,7 +1418,6 @@ void Engine::rows_upload(CardBuf& b, int T) {
+@@ -1608,7 +1615,6 @@ void Engine::rows_upload(CardBuf& b, int T) {
  
  void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
      std::memset(ple, 0, (size_t) T * N * sizeof(float));
@@ -5262,7 +5323,7 @@ index cffba8c..1f8772b 100644
      const Tensor& pt = *m_.ple_table;
      const size_t prb = pt.row_bytes();
      // the PLE n-grams read an image cell as the model's image token
-@@ -1419,6 +1425,13 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1616,6 +1622,13 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
          const int t = tok_at_cell(q);
          return t >= IMAGE_TOK ? m_.ple_image : t;
      };
@@ -5276,7 +5337,7 @@ index cffba8c..1f8772b 100644
      // FNX_PLE_RAM=0: the table is the file's mapping (model_loaded), so a row not in the page cache is a disk read; asked for all
      // at once the reads overlap (MADV_WILLNEED starts them and returns), where the loop below alone would wait for one at a time.
      // The same rows as the loop's, each page asked for once
-@@ -1426,28 +1439,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1623,28 +1636,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
      if (ple_file) {
          constexpr uintptr_t PG = 4096;
          std::vector<uintptr_t> pages;
@@ -5311,7 +5372,7 @@ index cffba8c..1f8772b 100644
          std::sort(pages.begin(), pages.end());
          for (size_t i = 0; i < pages.size();) {   // runs of whole pages, one call each
              size_t j = i + 1;
-@@ -1459,42 +1456,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1656,42 +1653,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
      for (int t = 0; t < T; ++t) {
          const int p = p0 + t;
          embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
@@ -5360,7 +5421,7 @@ index cffba8c..1f8772b 100644
      }
  }
  
-@@ -1871,12 +1838,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2073,7 +2040,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          const bool split2 = dma && noc_mode().split == 2;   // perexp_patch.py: phase 2's blocks wait for their own expert's part
          const bool pf_wait = prefetch_ && dma && T >= prefetch_min_t_;   // FNX_PREFETCH: this layer's guessed experts, copied since the layer before
          if (pf_wait) (split ? p100_dma_wait2_gu : p100_dma_wait2)(b.dma, b.st);
@@ -5369,13 +5430,18 @@ index cffba8c..1f8772b 100644
          prof_mark(b, PK_DOWN);
          if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
          else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
-         if (pf_wait && split) p100_dma_wait2(b.dma, b.st);
--        p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
-+        p100_moe_rows_phase(b.p100_tables, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
+@@ -2081,8 +2048,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+         // FNX_CPU_TAKE1=3: the CPU's rows in the down rows' launch (no launch of its own for the take; with FNX_CPU_POST_RR)
+         static const bool take_down = env_int("FNX_CPU_TAKE1", 0) == 3;
+         const bool tk = take_down && cpu && !cpu_sp && cpu_rr && !lat;
+-        if (tk) p100_cpu_down_take(b.cpux, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
+-        else p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
++        if (tk) p100_cpu_down_take(b.p100_tables, b.cpux, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
++        else p100_moe_rows_phase(b.p100_tables, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
          prof_mark(b, PK_CACHE);
-         if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
-             ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
-@@ -1887,9 +1854,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+         if (tk) {
+         } else if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
+@@ -2094,9 +2061,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          else ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
          prof_mark(b, PK_GU);
          if (split2)
@@ -5387,7 +5453,7 @@ index cffba8c..1f8772b 100644
          prof_mark(b, PK_DOWN);
          if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, b.cache_list, b.st);
          else p100_swiglu_after(b.gu, ffs, P, b.h16, b.cache_list, b.st);
-@@ -1899,9 +1866,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2106,9 +2073,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
              prof_mark(b, PK_DOWN);
          }
          if (split2)
@@ -5399,7 +5465,7 @@ index cffba8c..1f8772b 100644
          if (cpu_sp) {   // FNX_CPU_SHARE: the copied experts are done; now the CPU's rows
              prof_mark(b, PK_CACHE);
              ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
-@@ -1915,14 +1882,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2122,14 +2089,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
      else if (b.xh16) {
          if (lat) lat_in();
          else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
@@ -5416,7 +5482,7 @@ index cffba8c..1f8772b 100644
      } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
      if (lat) {   // edge0_patch.py: the routed rows by group into z, then U (this card's ff part: the ring sums the cards)
          lat_z(b.part, b.topi, b.topw, L.lat_lab, L.lat_esc, T, b.lz, b.st);
-@@ -2147,8 +2114,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
+@@ -2354,8 +2321,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
  // each lane's own work over its rows as a window of its own does it (the rows chained through its recurrent state, the
  // state and histories after each row kept for commit_rows), and every row's selection and attention partials at once,
  // each at its own position (row_pos) on its lane's pages
@@ -5426,7 +5492,7 @@ index cffba8c..1f8772b 100644
      const int T = sg.T, nl = (int) lanes.size();
      const float eps = m_.eps;
      int call = 0;
-@@ -2245,61 +2211,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
+@@ -2452,61 +2418,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
          const CardW& w = m_.cards[c];
          const MtpCard& mc = mtp.cards[c];
          ck(cudaSetDevice(b.dev), "set");
@@ -5532,7 +5598,7 @@ index cffba8c..1f8772b 100644
  }
  
 diff --git a/engine/src/engine.hpp b/engine/src/engine.hpp
-index 1c7930b..95e9c04 100644
+index a0430ab2c82dd5eaa40b7b88d30b3e576057cd96..37952592fb7b5991b7b5b78eb5df49ef61569eb6 100644
 --- a/engine/src/engine.hpp
 +++ b/engine/src/engine.hpp
 @@ -11,12 +11,15 @@
@@ -5568,7 +5634,7 @@ index 1c7930b..95e9c04 100644
      bool precap() const;   // FNX_PRECAP=1: layouts kept (see batch_graph_ready); warm_graphs() captures the uniform ones at the start
      double warm_capture_ms = 0.0;   // warm_graphs()'s mean capture of a batched window (host ms), 0 before it ran
      std::vector<long> free_vram_mib() const;   // per card
-@@ -251,6 +255,8 @@ public:
+@@ -255,6 +259,8 @@ public:
      WinStat win_stat_t[3][MAXT + 1];   // and by the window's row count
  
  private:
@@ -5577,7 +5643,7 @@ index 1c7930b..95e9c04 100644
      Model& m_;
      // FNX_CVEC (load_cvec): a control vector after the FFN writes of layers first..last. dir NL x N (project: the unit v_l,
      // add: d_l; zero rows elsewhere), s NL (project: |d_l|, add: 1; 0: the layer has no direction); every card has dir in
-@@ -388,7 +394,7 @@ private:
+@@ -410,7 +416,7 @@ private:
      int last_kind_ = 0;
      void enqueue(int T, bool dumps);
      void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
@@ -5587,7 +5653,7 @@ index 1c7930b..95e9c04 100644
          std::vector<int> lanes, counts, tokens;
      } rows_pending_;
 diff --git a/engine/src/engine_common.cu b/engine/src/engine_common.cu
-index aea7b7a..c789332 100644
+index 4534743520ae6401b39dbf7bee442301ad744701..259a41d24ab93613438b9c0c5d60324f189ffd6d 100644
 --- a/engine/src/engine_common.cu
 +++ b/engine/src/engine_common.cu
 @@ -2,6 +2,8 @@
@@ -5686,10 +5752,10 @@ index aea7b7a..c789332 100644
          cudaSetDevice(b->dev);
 -        cudaDeviceSynchronize();
 +        if (b->st) cudaDeviceSynchronize();
+         qsa_sel_stats(true);   // FNX_QSA_SELSTAT
          if (b->cpux) p100_cpu_stop(b->cpux), b->cpux = nullptr;
          if (b->dma) p100_dma_stop(b->dma), b->dma = nullptr;
-         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
-@@ -493,10 +481,10 @@ Engine::~Engine() {
+@@ -494,10 +482,10 @@ Engine::~Engine() {
              for (CardBuf::GraphEntry& e : v)
                  if (e.exec) cudaGraphExecDestroy(e.exec);
      }
@@ -5702,7 +5768,7 @@ index aea7b7a..c789332 100644
  }
  
  void Engine::embed_token(int tok, int cell, float* out) const {
-@@ -512,12 +500,7 @@ void Engine::embed_token(int tok, int cell, float* out) const {
+@@ -513,12 +501,7 @@ void Engine::embed_token(int tok, int cell, float* out) const {
      if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
      const Tensor& te = *m_.tok_embd;
      const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
@@ -5716,7 +5782,7 @@ index aea7b7a..c789332 100644
  }
  
  void Engine::dump_dev(const std::string& name, int layer, const float* p, int T, int n) {
-@@ -545,7 +528,7 @@ Engine::SeqState::~SeqState() {
+@@ -546,7 +529,7 @@ Engine::SeqState::~SeqState() {
      for (void* p : host) std::free(p);
  }
  
@@ -5725,7 +5791,7 @@ index aea7b7a..c789332 100644
      if (!b.stage[0]) {
          for (int k = 0; k < 2; ++k) {
              const cudaError_t e = cudaHostAlloc((void**) &b.stage[k], STAGE_BYTES, cudaHostAllocPortable);
-@@ -554,9 +537,9 @@ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces,
+@@ -555,9 +538,9 @@ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces,
                  b.stage[k] = nullptr;
                  throw std::runtime_error("state staging: page-locked host memory for 32 MiB: " + std::string(cudaGetErrorString(e)));
              }
@@ -5737,7 +5803,7 @@ index aea7b7a..c789332 100644
          }
      }
      const size_t nblk = (total + STAGE_BYTES - 1) / STAGE_BYTES;
-@@ -655,7 +638,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+@@ -656,7 +639,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
      }
      each_card_thread(NCARD, [&](int c) {
          ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -5746,7 +5812,7 @@ index aea7b7a..c789332 100644
      });
      return s;
  }
-@@ -681,7 +664,7 @@ void Engine::load_state(const SeqState& s) {
+@@ -682,7 +665,7 @@ void Engine::load_state(const SeqState& s) {
      }
      each_card_thread(NCARD, [&](int c) {
          ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -5755,7 +5821,7 @@ index aea7b7a..c789332 100644
      });
      history_ = s.tokens;
      pos_ = pos;
-@@ -732,13 +715,13 @@ void Engine::commit(int n) {
+@@ -733,13 +716,13 @@ void Engine::commit(int n) {
          // ~0.5 ms of host time a commit)
          const unsigned wrote = (tag_ & 1u) ^ 1u;
          constexpr int CJ = 2 * NL + HIST_JOBS;
@@ -5772,7 +5838,7 @@ index aea7b7a..c789332 100644
              }
          on_cards([&](int c) {
              CardBuf& b = *cb_[c];
-@@ -786,28 +769,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
+@@ -787,28 +770,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
      if (T < 1 || T > MAXT) throw std::runtime_error("top_tokens: 1..MAXT rows");
      if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_tokens: one penalty list per row");
      if (!tk_.pen_tok) {
@@ -5819,7 +5885,7 @@ index aea7b7a..c789332 100644
          }
      }
      // the rows' penalty lists at the stride of the longest (the copies carry only what is used)
-@@ -845,12 +828,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
+@@ -846,12 +829,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
      }
      if (!lists.empty() && !tk_.bias_tok) {
          for (const CardW& w : m_.cards) tk_.bias_cap = std::max(tk_.bias_cap, (int) (w.v1 - w.v0));
@@ -5836,7 +5902,7 @@ index aea7b7a..c789332 100644
          }
      }
      on_cards([&](int c) {
-@@ -962,13 +945,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
+@@ -964,13 +947,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
  #endif
      const auto t0 = std::chrono::steady_clock::now();
      if (!h_.R0) {
@@ -5855,7 +5921,7 @@ index aea7b7a..c789332 100644
      }
      const int h0 = (int) history_.size();
      embed_into(0, T, pos_, [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; }, nullptr);
-@@ -1092,13 +1075,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1095,13 +1078,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
      cur.tag = tag_;
      cur.history = std::move(history_);
      if (!h_.R0) {
@@ -5874,7 +5940,7 @@ index aea7b7a..c789332 100644
      }
      std::vector<int> lane_ctl((size_t) 2 * T);
      try {
-@@ -1139,7 +1122,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1142,7 +1125,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
          batch_graph_stash(T);
          const auto tc = std::chrono::steady_clock::now();
          each([&](int, CardBuf& b, const CardW&) {
@@ -5883,7 +5949,7 @@ index aea7b7a..c789332 100644
              std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
              for (int r = 0; r < T; ++r) {
                  const LaneDev& LD = b.lanes[(size_t) lanes[r]];
-@@ -1148,7 +1131,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
+@@ -1151,7 +1134,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                  lane_row_extra(rows.data(), r, LD);
              }
              ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
@@ -5892,7 +5958,7 @@ index aea7b7a..c789332 100644
              std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
              for (int l = 0; l < NL; ++l)
                  for (int r = 0; r < T; ++r) {
-@@ -1236,11 +1219,11 @@ BatchDrafts batch_drafts() {
+@@ -1239,11 +1222,11 @@ BatchDrafts batch_drafts() {
  RowSegs row_segs(const std::vector<int>& counts) {
      RowSegs sg;
      const int nl = (int) counts.size();
@@ -5909,7 +5975,7 @@ index aea7b7a..c789332 100644
      }
      std::stable_sort(sg.order.begin(), sg.order.end(), [&](int a, int b) { return counts[(size_t) a] < counts[(size_t) b]; });
      for (int s = 0; s < nl; ++s) {
-@@ -1262,9 +1245,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1265,9 +1248,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
      int T = 0;
      for (int k : counts) {
          if (k < 1) throw std::runtime_error("verify_rows: a lane with no rows");
@@ -5921,7 +5987,7 @@ index aea7b7a..c789332 100644
      if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify_rows: the last window is not committed");
      for (int i = 0; i < nl; ++i) {
          if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("verify_rows: no lane " + std::to_string(lanes[i]));
-@@ -1280,18 +1264,18 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1284,18 +1268,18 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
      cur.tag = tag_;
      cur.history = std::move(history_);
      if (!h_.R0) {
@@ -5946,7 +6012,7 @@ index aea7b7a..c789332 100644
          }
      const RowSegs sg = row_segs(counts);
      std::vector<int> lane_ctl((size_t) 2 * nl), row_pos((size_t) T);
-@@ -1363,7 +1347,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1367,7 +1351,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
          };
          if (eager) swap_eager();
          each([&](int, CardBuf& b, const CardW&) {
@@ -5955,7 +6021,7 @@ index aea7b7a..c789332 100644
              std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
              for (int r = 0; r < T; ++r) {
                  const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
-@@ -1372,9 +1356,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1376,9 +1360,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                  lane_row_extra(rows.data(), r, LD);
              }
              ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
@@ -5968,7 +6034,7 @@ index aea7b7a..c789332 100644
              std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
              std::vector<const int*> sctl((size_t) MAXT, nullptr);
              std::vector<int> srow0((size_t) MAXT, 0);
-@@ -1393,7 +1377,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
+@@ -1397,7 +1381,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
              ck(cudaMemcpy(b.seg_row0[(size_t) T], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
              if (!eager) ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
          });
@@ -5977,7 +6043,7 @@ index aea7b7a..c789332 100644
          if (eager) {
              swap_eager();
              last_capture_ms = 0.0;
-@@ -1531,22 +1515,24 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1535,22 +1519,24 @@ void Engine::commit_rows(const std::vector<int>& keep) {
      const int nl = (int) w.lanes.size();
      if (nl == 0) throw std::runtime_error("commit_rows: no window to commit");
      if ((int) keep.size() != nl) throw std::runtime_error("commit_rows: a kept count per lane");
@@ -6009,7 +6075,7 @@ index aea7b7a..c789332 100644
              }
          on_cards([&](int c) {
              CardBuf& b = *cb_[c];
-@@ -1556,12 +1542,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1560,12 +1546,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
              ck(cudaEventSynchronize(b.rows_commit_ev), "commit_rows table");
              CopyJob* jobs = static_cast<CopyJob*>(h_.rows_commit_jobs) + (size_t) c * MAXT * CJ;
              int k = 0;
@@ -6027,7 +6093,7 @@ index aea7b7a..c789332 100644
                  for (int l = 0; l < NL; ++l) {
                      if (is_attn(l)) continue;
                      jobs[k++] = {LD.S[(size_t) l], b.snap[l] + at * sfloats, sfloats * 4};
-@@ -1577,12 +1564,12 @@ void Engine::commit_rows(const std::vector<int>& keep) {
+@@ -1581,12 +1568,12 @@ void Engine::commit_rows(const std::vector<int>& keep) {
              copy_many(b.rows_commit_jobs, k, b.st);
          });
      }
@@ -6046,7 +6112,7 @@ index aea7b7a..c789332 100644
      rows_pending_ = RowsWindow{};
  }
 diff --git a/engine/src/engine_impl.hpp b/engine/src/engine_impl.hpp
-index 6689932..b710a72 100644
+index 668993213a55c6cf272274c9265563c41e3f4573..b710a72ad9f1925a52617a82db362f947de78b11 100644
 --- a/engine/src/engine_impl.hpp
 +++ b/engine/src/engine_impl.hpp
 @@ -10,7 +10,6 @@
@@ -6066,7 +6132,7 @@ index 6689932..b710a72 100644
      cudaStream_t st3 = nullptr;       // FNX_P100_OVERLAP: the missing experts' copy, beside the row kernels
      void* dma = nullptr;              // FNX_P100_DMA: the copy engine's thread for them instead (p100_dma.cuh)
 diff --git a/engine/src/engine_parts.hpp b/engine/src/engine_parts.hpp
-index 67f29ac..5f7410a 100644
+index 67f29ac2be482a1d2719050afb7b5e4b925906d0..5f7410aa9d41fbe37241a9f796b60381cf4d2248 100644
 --- a/engine/src/engine_parts.hpp
 +++ b/engine/src/engine_parts.hpp
 @@ -21,8 +21,7 @@
@@ -6131,7 +6197,7 @@ index 67f29ac..5f7410a 100644
  }
  
 diff --git a/engine/src/gdn_core.cuh b/engine/src/gdn_core.cuh
-index 77caf41..8e1b86d 100644
+index 77caf41b668f67f2caafc7bea9fe2b6577696efb..8e1b86d15d5253cd36f796f14eb999f2471f1b8d 100644
 --- a/engine/src/gdn_core.cuh
 +++ b/engine/src/gdn_core.cuh
 @@ -143,32 +143,14 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
@@ -6173,7 +6239,7 @@ index 77caf41..8e1b86d 100644
              float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
  #pragma unroll
 diff --git a/engine/src/gdn_prompt.cuh b/engine/src/gdn_prompt.cuh
-index d88103e..fc2f14c 100644
+index d88103efeb9b238fffbaa6c8efb0710be6de8ad6..fc2f14c080473851b4204b39f5027dd8eba476c3 100644
 --- a/engine/src/gdn_prompt.cuh
 +++ b/engine/src/gdn_prompt.cuh
 @@ -48,14 +48,8 @@ __global__ void k_gdn_pf_hist(const float* __restrict__ qkvz, float* __restrict_
@@ -6231,7 +6297,7 @@ index d88103e..fc2f14c 100644
              for (int o = 1; o < GDN_PF_PARTS; o <<= 1) at += __shfl_xor_sync(0xffffffffu, at, o);
              if (part == 0) os[t][cl] = at * scale;
 diff --git a/engine/src/gguf.cpp b/engine/src/gguf.cpp
-index 3e2b684..2194341 100644
+index 522086ebc94e36df73918437068d1aabb82db3a0..7647a4727c41bbf39cf589e6783c516b63f32a71 100644
 --- a/engine/src/gguf.cpp
 +++ b/engine/src/gguf.cpp
 @@ -1,8 +1,8 @@
@@ -6321,7 +6387,7 @@ index 3e2b684..2194341 100644
      if (const char* d = std::getenv("FNX_LATENT")) add_latent(d);   // edge0_patch.py
      split_merged_tensors();
      convert_small_tensors();
-@@ -230,18 +173,11 @@ void Gguf::convert_small_tensors() {
+@@ -236,18 +179,11 @@ void Gguf::convert_small_tensors() {
  // and the n-gram table from FNX_LATENT_PLE (default ISTA's shard 2, the same table: VODNIK). blk.l.ffn_{gate,up,down}_exps.weight
  // are added as shapes only (no file, no data): the placement code reads their sizes; the experts themselves come from lat_exps.
  int Gguf::map_raw(const std::string& path, size_t want) {
@@ -6345,7 +6411,7 @@ index 3e2b684..2194341 100644
      return (int) maps_.size() - 1;
  }
  
-@@ -264,7 +200,7 @@ void Gguf::add_latent(const std::string& dir) {
+@@ -270,7 +206,7 @@ void Gguf::add_latent(const std::string& dir) {
          t.shard = shard;
          t.offset = off;
          t.nbytes = bytes;
@@ -6354,7 +6420,7 @@ index 3e2b684..2194341 100644
          if (!tensors_.emplace(name, t).second) throw std::runtime_error("FNX_LATENT: " + name + " is in the skeleton already");
      };
      const int se = map_raw(dir + "/experts.bin", NLY * LAYER);
-@@ -283,113 +219,24 @@ void Gguf::add_latent(const std::string& dir) {
+@@ -289,113 +225,24 @@ void Gguf::add_latent(const std::string& dir) {
      std::fprintf(stderr, "gguf: FNX_LATENT %s: Edge0's latent experts (NVFP4), D/U (Q8_0) and labels beside the skeleton\n", dir.c_str());
  }
  
@@ -6484,7 +6550,7 @@ index 3e2b684..2194341 100644
      }
  }
  
-@@ -401,34 +248,34 @@ const Tensor& Gguf::t(const std::string& name) const {
+@@ -407,34 +254,34 @@ const Tensor& Gguf::t(const std::string& name) const {
      if (const Tensor* p = find(name)) return *p;
      throw std::runtime_error("gguf: no tensor " + name);
  }
@@ -6532,7 +6598,7 @@ index 3e2b684..2194341 100644
  
  // ---------------------------------------------------------------- Stager
 diff --git a/engine/src/gguf.hpp b/engine/src/gguf.hpp
-index 64b31cf..9f8e419 100644
+index 64b31cf712b7c276dce110732470f98eac79e0cc..9f8e4195004f79d4aee05d526e4cc9ecd7cbd6d2 100644
 --- a/engine/src/gguf.hpp
 +++ b/engine/src/gguf.hpp
 @@ -7,6 +7,8 @@
@@ -6594,7 +6660,7 @@ index 64b31cf..9f8e419 100644
      int converted_ = 0;
      int merged_ = 0;     // merged tensors read as their two parts (split_merged_tensors)
 diff --git a/engine/src/kernels.cu b/engine/src/kernels.cu
-index eb5f9ca..324be75 100644
+index 4aa7ce2f67b9b20bc6d17882ba1fd89924ec29d1..c45df62dd097cac7462b47016e8bdd8441150c02 100644
 --- a/engine/src/kernels.cu
 +++ b/engine/src/kernels.cu
 @@ -7,6 +7,10 @@
@@ -6705,7 +6771,7 @@ index eb5f9ca..324be75 100644
  }
  
  #include "attn_prompt.cuh"
-@@ -2828,9 +2817,10 @@ namespace {
+@@ -3004,9 +2993,10 @@ namespace {
  __global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, float eps) {
      __shared__ float sh[32];
      const float* xr = x + (size_t) blockIdx.x * n;
@@ -6718,7 +6784,7 @@ index eb5f9ca..324be75 100644
      for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * w[i];
  }
  // R[t][c][i] = h[t][c][i] + e[t][i]
-@@ -2851,9 +2841,10 @@ __global__ void k_rms_norm_streams(const float* x, const float* w, float* y, int
+@@ -3027,9 +3017,10 @@ __global__ void k_rms_norm_streams(const float* x, const float* w, float* y, int
      __shared__ float sh[32];
      const float* xr = x + (size_t) blockIdx.x * n;
      const float* wr = w + (size_t) (blockIdx.x % hc) * n;
@@ -6732,7 +6798,7 @@ index eb5f9ca..324be75 100644
  }
  }  // namespace
 diff --git a/engine/src/kernels.hpp b/engine/src/kernels.hpp
-index 2978900..5016b9d 100644
+index 8b0742eff901e528832bda1d05d3af88ca870c7c..44f81ab61a2579b30f622bf6c1b11726dd437473 100644
 --- a/engine/src/kernels.hpp
 +++ b/engine/src/kernels.hpp
 @@ -12,8 +12,14 @@
@@ -6750,7 +6816,7 @@ index 2978900..5016b9d 100644
  // one matrix (or one expert's matrix) applied to up to MAXT activation rows
  struct Job {
      int w;              // matrix index: an expert, or 0
-@@ -334,9 +340,11 @@ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
+@@ -347,9 +353,11 @@ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
  void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
  // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
  // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
@@ -6764,7 +6830,7 @@ index 2978900..5016b9d 100644
  // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
  // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
  // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
-@@ -353,7 +361,8 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
+@@ -366,7 +374,8 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
  // GP100: the decode window's routed experts, a lane per row (p100_moe_rows.cuh); x: FP16 rows
  bool p100_rows_on();
  void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st);
@@ -6775,7 +6841,7 @@ index 2978900..5016b9d 100644
  void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
  // the weighted sum of the expert rows, read by the ring in place of x when part is not null
 diff --git a/engine/src/model.cpp b/engine/src/model.cpp
-index 298c890..3f5170c 100644
+index ff129af1493c94ab51f51a0a2a5247e6ef944172..b1b4416db87c7ffe4783f24975d98a651fd41b56 100644
 --- a/engine/src/model.cpp
 +++ b/engine/src/model.cpp
 @@ -1,4 +1,5 @@
@@ -6797,7 +6863,7 @@ index 298c890..3f5170c 100644
  bool g_lat_split = false;   // edge0_patch6.py (FNX_LAT_SPLIT; outside the file's anonymous namespace: model.hpp declares it)
  
  namespace {
-@@ -307,10 +314,26 @@ TypeInfo block32(const Tensor& t) {
+@@ -308,10 +315,26 @@ TypeInfo block32(const Tensor& t) {
  // what each line of the load uploads, over both cards (FNX_PROF)
  std::map<int, std::pair<size_t, long>> g_put_note;
  std::mutex g_put_mu;
@@ -6825,7 +6891,7 @@ index 298c890..3f5170c 100644
      template <typename T> T* put(const void* host, size_t bytes, int line = __builtin_LINE()) {
          {
              std::lock_guard<std::mutex> g(g_put_mu);
-@@ -320,8 +343,10 @@ struct Up {
+@@ -321,8 +344,10 @@ struct Up {
          }
          void* d = nullptr;
          if (store) d = store->dev(c.dev, bytes);
@@ -6838,7 +6904,7 @@ index 298c890..3f5170c 100644
          ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
          c.bytes += bytes;
          return (T*) d;
-@@ -360,6 +385,7 @@ struct Up {
+@@ -361,6 +386,7 @@ struct Up {
          if (err != cudaSuccess)
              throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
                                       cudaGetErrorString(err));
@@ -6846,7 +6912,7 @@ index 298c890..3f5170c 100644
          c.host_bytes += bytes;
          return (uint8_t*) hp;
      }
-@@ -390,8 +416,8 @@ struct Up {
+@@ -391,8 +417,8 @@ struct Up {
          char* vp = nullptr;
          if (np) {
              ck(cudaMalloc((void**) &vp, pt.size()), "experts: the permanent ones' block");
@@ -6856,16 +6922,16 @@ index 298c890..3f5170c 100644
              c.perm_bytes += pt.size();
              c.bytes += pt.size();
          }
-@@ -453,7 +479,7 @@ struct Up {
+@@ -456,7 +482,7 @@ struct Up {
              ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
-             if (p == ec.arena_pool) continue;
+             if (p == ec.arena_pool || ec.arena_all) continue;
              ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
 -            if (track) track->push_back(ec.pool[p]);
 +            retain_device(ec.pool[p]);
              c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
          }
          ec.n_dyn = (int) owner.size();
-@@ -554,27 +580,6 @@ struct Up {
+@@ -557,27 +583,6 @@ struct Up {
          }
          return put<uint16_t>(h.data(), h.size() * 2);
      }
@@ -6893,7 +6959,7 @@ index 298c890..3f5170c 100644
      // bf16 values [n] as the split int8 layout (per 32 values: d = amax / 127, ggml's rounding)
      Q8S q8split_bf16(const uint16_t* v, size_t n) {
          std::vector<int8_t> q(n);
-@@ -595,24 +600,33 @@ struct Up {
+@@ -598,24 +603,33 @@ struct Up {
          s.d = put<uint16_t>(d.data(), d.size() * 2);
          return s;
      }
@@ -6940,7 +7006,7 @@ index 298c890..3f5170c 100644
          DW w;
          w.type = t.type;
          w.n_in = (int) t.ne[0];
-@@ -620,11 +634,11 @@ struct Up {
+@@ -623,11 +637,11 @@ struct Up {
          w.row_bytes = t.row_bytes();
          std::vector<uint8_t> h(rows.size() * w.row_bytes);
          for (size_t i = 0; i < rows.size(); ++i) std::memcpy(&h[i * w.row_bytes], row_of(t, rows[i], w.row_bytes), w.row_bytes);
@@ -6954,7 +7020,7 @@ index 298c890..3f5170c 100644
          if (t1.type != t2.type || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
          DW w;
          w.type = t1.type;
-@@ -635,13 +649,13 @@ struct Up {
+@@ -638,13 +652,13 @@ struct Up {
          size_t o = 0;
          for (int r : r1) { std::memcpy(&h[o], row_of(t1, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
          for (int r : r2) { std::memcpy(&h[o], row_of(t2, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
@@ -6970,7 +7036,7 @@ index 298c890..3f5170c 100644
          for (const Tensor* t : {&t2, &t3})
              if (t1.type != t->type || t1.ne[0] != t->ne[0]) throw std::runtime_error(t1.name + " and " + t->name + " do not stack");
          DW w;
-@@ -653,7 +667,7 @@ struct Up {
+@@ -656,7 +670,7 @@ struct Up {
          size_t o = 0;
          for (const auto& [t, rs] : {std::pair{&t1, &r1}, std::pair{&t2, &r2}, std::pair{&t3, &r3}})
              for (int r : *rs) { std::memcpy(&h[o], row_of(*t, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
@@ -6979,7 +7045,7 @@ index 298c890..3f5170c 100644
          return w;
      }
  #endif
-@@ -685,7 +699,7 @@ struct Up {
+@@ -688,7 +702,7 @@ struct Up {
          return put<float>(h.data(), h.size() * 4);
      }
      // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice
@@ -6988,7 +7054,7 @@ index 298c890..3f5170c 100644
          const TypeInfo ti = block32(t);
          DW w;
          w.type = t.type;
-@@ -700,7 +714,7 @@ struct Up {
+@@ -703,7 +717,7 @@ struct Up {
          for (int r = 0; r < w.n_out; ++r)
              for (size_t b = 0; b < blocks.size(); ++b)
                  std::memcpy(&h[(size_t) r * w.row_bytes + b * ti.bytes], t.data + (size_t) r * src_row + (size_t) blocks[b] * ti.bytes, ti.bytes);
@@ -6997,7 +7063,7 @@ index 298c890..3f5170c 100644
          return w;
      }
      // per expert: rows [r0, r1) (gate / up), expert-major
-@@ -859,25 +873,25 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -862,25 +876,25 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
      };
      const int ffs = c.fd1 - c.fd0, qkv = c.nq * 2 * HD + 2 * c.nkv * HD;
      auto attn = [&](LayerW& w, auto&& T) {
@@ -7029,7 +7095,7 @@ index 298c890..3f5170c 100644
              w.conv = up.f32_rows(T("ssm_conv1d.weight"), conv_rows, 4);
              std::vector<float> a, dt;
              const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
-@@ -903,7 +917,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -906,7 +920,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
          st.done(l);
      }
      c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
@@ -7038,7 +7104,7 @@ index 298c890..3f5170c 100644
      q8(c.out, "output.weight");
      shape(c.out, c.v1 - c.v0, N, "output.weight's rows");
      st.done(NL);
-@@ -911,7 +925,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -914,7 +928,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
          auto T = [&](const char* s) -> const Tensor& { return st.t(NL + 1, "blk." + std::to_string(NL) + "." + s); };
          attn(c.mtp, T);
          ffn(c.mtp, T);
@@ -7047,7 +7113,7 @@ index 298c890..3f5170c 100644
          c.mtp_enorm = up.f32(T("nextn.enorm.weight"), N);
          c.mtp_hnorm = up.f32(T("nextn.hnorm.weight"), N);
          c.mtp_head_norm = up.f32(T("nextn.shared_head_norm.weight"), N);
-@@ -930,13 +944,12 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+@@ -933,13 +947,12 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
  // once this card is through with it.
  // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory.
  // perm (FNX_EXPERT_DYN_GIB): those experts to VRAM for good as their layer loads, with no host copy
@@ -7065,7 +7131,7 @@ index 298c890..3f5170c 100644
      if (!perm.empty()) {
          c.perm_gu.assign((size_t) NL * NEXP, nullptr);
          c.perm_dn.assign((size_t) NL * NEXP, nullptr);
-@@ -1005,9 +1018,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1008,9 +1021,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                       " gate rows and 1 shared row k_router_route reads");
          w.router = up.bf16_cat(gi, gs, N);
          if (!is_attn(l)) {
@@ -7077,7 +7143,7 @@ index 298c890..3f5170c 100644
              w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
              std::vector<float> a, dt;
              const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
-@@ -1018,10 +1031,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1021,10 +1034,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
              w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
              w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
          } else {
@@ -7092,7 +7158,7 @@ index 298c890..3f5170c 100644
              w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
              w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
              const Tensor& iq = L(l, "indexer.q_proj.weight");
-@@ -1037,7 +1050,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1040,7 +1053,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
              w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
          }
          const char* pr = perm.empty() ? nullptr : perm[(size_t) l].data();
@@ -7101,7 +7167,7 @@ index 298c890..3f5170c 100644
              if (c.ff0 % 64 || c.ff1 % 64) throw std::runtime_error("FNX_LATENT: a card's ff range is not in NVFP4's 64-value blocks");
              const Tensor& lb = L(l, "lat_exps");
              w.gu_e = up.lat_rows2(lb, c.ff0, c.ff1, w.gu_e_stride, hg, pr, pr ? c.perm_gu.data() + (size_t) l * NEXP : nullptr);
-@@ -1048,7 +1061,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1051,7 +1064,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                  for (int k = 0; k < 3; ++k) esc[(size_t) e * 4 + k] *= NVFP4_PRE;
              }
              w.lat_esc = up.put<float>(esc.data(), esc.size() * 4);
@@ -7110,7 +7176,7 @@ index 298c890..3f5170c 100644
              // edge0_patch6.py, FNX_LAT_SPLIT: this card's half of the groups only (h: its place by its ff range, as in Engine::ffn_half)
              const int h = g_lat_split ? c.ff0 / (c.ff1 - c.ff0) : 0, ng = g_lat_split ? LAT_GH : LAT_G, g0 = h * ng;
              Tensor td = L(l, "lat_d");
-@@ -1077,8 +1090,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1080,8 +1093,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
          w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd, pr,
                                    pr ? c.perm_dn.data() + (size_t) l * NEXP : nullptr);
          }
@@ -7121,7 +7187,7 @@ index 298c890..3f5170c 100644
          if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
          if (l == PLE_LAYER) {
              const Tensor& pk = L(l, "ple_key.weight");
-@@ -1090,8 +1103,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1093,8 +1106,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
              if (pv.ne[0] != N || pv.ne[1] != N)
                  throw std::runtime_error("fnx: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
                                           ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
@@ -7132,7 +7198,7 @@ index 298c890..3f5170c 100644
              c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
              c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
              c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
-@@ -1106,11 +1119,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+@@ -1109,11 +1122,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
      c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
      c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
      c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
@@ -7146,7 +7212,7 @@ index 298c890..3f5170c 100644
          ue.expert_cache(resident, hgu, hdn, arena_score, perm);
          c.expert_bytes = c.bytes - before;
      } else if (host_experts) c.ec_host_gu = hgu, c.ec_host_dn = hdn;   // the holder: placed by a worker
-@@ -1279,7 +1292,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
+@@ -1282,7 +1295,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
      CardW sink;   // Up counts bytes into a CardW
      sink.dev = c.dev;
      mc.dev = c.dev;
@@ -7155,7 +7221,7 @@ index 298c890..3f5170c 100644
      auto bf16_of = [&](const Tensor& t) {
          if (t.type != T_BF16) throw std::runtime_error("mtp: " + t.name + " is not bf16");
          return (const uint16_t*) t.data;
-@@ -1319,33 +1332,33 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
+@@ -1322,33 +1335,33 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
          std::memcpy(h.data() + (size_t) NEXP * N, bf16_of(sg), (size_t) N * 2);
          w.router = up.put<uint16_t>(h.data(), h.size() * 2);
      }
@@ -7200,7 +7266,7 @@ index 298c890..3f5170c 100644
      for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
          if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
  }
-@@ -1361,7 +1374,7 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+@@ -1364,7 +1377,7 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
      CardW sink;   // Up counts bytes into a CardW
      sink.dev = c.dev;
      mc.dev = c.dev;
@@ -7209,7 +7275,7 @@ index 298c890..3f5170c 100644
      const std::string b = "blk." + std::to_string(NL) + ".";
      auto T = [&](const std::string& n) -> const Tensor& { return m.g.t(b + n); };
      std::vector<int> qrows_all, kvrows_all, woblocks;
-@@ -1384,10 +1397,10 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+@@ -1387,10 +1400,10 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
              throw std::runtime_error("mtp: " + gi.name + " / " + gs.name + " are not the " + std::to_string(NEXP) + " + 1 router rows of " + std::to_string(N));
          w.router = up.bf16_cat(gi, gs, N);
      }
@@ -7224,7 +7290,7 @@ index 298c890..3f5170c 100644
      w.q_norm = up.f32(T("attn_q_norm.weight"), HD);
      w.k_norm = up.f32(T("attn_k_norm.weight"), HD);
      {   // the indexer's queries then its key, one projection (the files' index_qk_proj)
-@@ -1396,21 +1409,21 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+@@ -1399,21 +1412,21 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
          if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
              throw std::runtime_error("mtp: " + iq.name + " / " + ik.name + " are not the indexer's " + std::to_string(QSA_HEADS * QSA_KEY) +
                                       " and " + std::to_string(QSA_KEY) + " rows of " + std::to_string(N));
@@ -7251,7 +7317,7 @@ index 298c890..3f5170c 100644
      }
      mc.norm_emb = up.f32(T("nextn.enorm.weight"), N);
      mc.norm_hid = up.f32(T("nextn.hnorm.weight"), D);
-@@ -1418,7 +1431,7 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
+@@ -1421,7 +1434,7 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>&
      mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
      mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
      std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
@@ -7260,7 +7326,7 @@ index 298c890..3f5170c 100644
      for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
          if (!d->s.q) throw std::runtime_error("mtp: a projection of blk." + std::to_string(NL) + " is not Q8_0");
  }
-@@ -1464,8 +1477,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
+@@ -1467,8 +1480,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
                  ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
                  CardW sink;   // Up counts bytes into a CardW
                  sink.dev = mc.dev = m.cards[c].dev;
@@ -7271,7 +7337,7 @@ index 298c890..3f5170c 100644
                  if (!mc.head.s.q) throw std::runtime_error("mtp: output.weight is not Q8_0");
              } catch (const std::exception& e) { errs[c] = e.what(); }
          });
-@@ -1548,7 +1561,11 @@ static void check_supported(const Gguf& g) {
+@@ -1551,7 +1564,11 @@ static void check_supported(const Gguf& g) {
      }
  }
  
@@ -7284,7 +7350,7 @@ index 298c890..3f5170c 100644
      // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
      {
          int ndev = 0;
-@@ -1566,7 +1583,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+@@ -1569,7 +1586,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
          const Tensor& lt = g.t("lat_labels");
          for (size_t i = 0; i < (size_t) NL * NEXP; ++i)
              if (((const int32_t*) lt.data)[i] < 0 || ((const int32_t*) lt.data)[i] >= LAT_G) throw std::runtime_error("FNX_LATENT: a group label out of 0..7");
@@ -7293,7 +7359,7 @@ index 298c890..3f5170c 100644
          if (const char* s = std::getenv("FNX_LAT_SPLIT")) g_lat_split = std::atoi(s) != 0;   // edge0_patch6.py
          if (g_lat_split && NCARD != 2) throw std::runtime_error("FNX_LAT_SPLIT: two cards");
          if (g_lat_split) std::fprintf(stderr, "fnx: FNX_LAT_SPLIT: D and U by group, four groups a card (two exchanges a layer more)\n");
-@@ -1756,8 +1773,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+@@ -1759,8 +1776,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
      for (int c = 0; c < NCARD; ++c)
          th.emplace_back([&, c] {
              try {
@@ -7305,7 +7371,7 @@ index 298c890..3f5170c 100644
              } catch (const std::exception& e) {
                  errs[c] = e.what();
                  st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
-@@ -2069,7 +2087,7 @@ void Model::place_experts() {
+@@ -2075,7 +2093,7 @@ void Model::place_experts() {
      each_card(cards, [&](CardW& c) {
          if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
          const size_t before = c.bytes;
@@ -7314,7 +7380,7 @@ index 298c890..3f5170c 100644
          if (resident.empty()) {   // every expert in VRAM: each layer's host copy is one block
              for (int l = 0; l < NL; ++l) {
                  LayerW& L = c.L[(size_t) l];
-@@ -2085,9 +2103,8 @@ void Model::place_experts() {
+@@ -2091,9 +2109,8 @@ void Model::place_experts() {
  }
  
  void Model::free_experts() {
@@ -7326,7 +7392,7 @@ index 298c890..3f5170c 100644
          c.bytes -= c.expert_bytes;
          c.expert_bytes = 0;
          c.ec = ExpertCache{};
-@@ -2097,7 +2114,7 @@ void Model::free_experts() {
+@@ -2103,7 +2120,7 @@ void Model::free_experts() {
              L.gu_e.p = L.down_e.p = nullptr;
              L.gu_e.ep = L.down_e.ep = nullptr;
          }
@@ -7335,7 +7401,7 @@ index 298c890..3f5170c 100644
  }
  
  // ---------------------------------------------------------------- the holder's tables for a worker
-@@ -2133,8 +2150,8 @@ void card_fields(CardW& c, F f) {
+@@ -2139,8 +2156,8 @@ void card_fields(CardW& c, F f) {
          f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
  }
  #if !FNX_27B && !FNX_Q35   // the 27B and Qwen4-35B have no holder (plain loads only)
@@ -7347,7 +7413,7 @@ index 298c890..3f5170c 100644
  // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
  template <typename F>
 diff --git a/engine/src/model.hpp b/engine/src/model.hpp
-index 01166cb..450a88f 100644
+index 5900b6273b642d35db08504619b17584b8d6cd83..dd01b3277217d8a15cf8be55c1f83aaed6a6dcf8 100644
 --- a/engine/src/model.hpp
 +++ b/engine/src/model.hpp
 @@ -4,10 +4,12 @@
@@ -7382,7 +7448,7 @@ index 01166cb..450a88f 100644
      // routed experts with some kept in RAM: a device table of where each expert's matrix is now, a VRAM slot of the
      // card's ExpertCache or its copy in mapped page-locked host memory; null: expert e at p + e * stride
      const char* const* ep = nullptr;
-@@ -241,12 +244,10 @@ struct CardW {
+@@ -245,12 +248,10 @@ struct CardW {
      ExpertCache ec;                    // n_slots 0: every routed expert in VRAM at its DW's p
      std::vector<const char*> ec_host_gu, ec_host_dn;   // ec.host_gu / host_dn on the host (null: a permanent expert)
      std::vector<int> ec_owner0, ec_slot0;   // ec.owner / slot_of as loaded (an arena engine starts from them again)
@@ -7395,7 +7461,7 @@ index 01166cb..450a88f 100644
      size_t perm_bytes = 0;
  };
  
-@@ -316,6 +317,7 @@ struct Model {
+@@ -320,6 +321,7 @@ struct Model {
      bool kept(int g) const { return keep.empty() || keep[(size_t) g] != 0; }
      void load_expert_mask();   // reads FNX_EXPERT_MASK once (unset: keep stays empty)
      explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
@@ -7403,7 +7469,7 @@ index 01166cb..450a88f 100644
      // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
      void choose_residency();
      // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its
-@@ -325,6 +327,10 @@ struct Model {
+@@ -329,6 +331,10 @@ struct Model {
      std::string image() const;          // HOLD: the cards' tables for a worker
      // ATTACH: the holder's tables, every address in them moved to where store mapped the holder's memory
      void restore(const std::string& image, const Store& store);
@@ -7415,7 +7481,7 @@ index 01166cb..450a88f 100644
  
  }  // namespace fnx
 diff --git a/engine/src/moe.cuh b/engine/src/moe.cuh
-index f62f9e9..2d6fb74 100644
+index df022c9b90341ca27902aa5ef4919c903a564d53..b4e98d6119d98857d1db4346bacb52f585edfe9e 100644
 --- a/engine/src/moe.cuh
 +++ b/engine/src/moe.cuh
 @@ -288,7 +288,7 @@ __device__ __forceinline__ bool rr_topk_fast(const float (&s)[NEXP / 32], const
@@ -7436,7 +7502,7 @@ index f62f9e9..2d6fb74 100644
          if (lam > 0.f) {
              unsigned tk = 0;
 diff --git a/engine/src/moe_mma.cu b/engine/src/moe_mma.cu
-index e6dbec6..c7abbf1 100644
+index e6dbec6c182e035ee928653b54dbc973159ba5db..c7abbf194ba4f2607b24650a7507c019346945f8 100644
 --- a/engine/src/moe_mma.cu
 +++ b/engine/src/moe_mma.cu
 @@ -34,9 +34,11 @@
@@ -7486,7 +7552,7 @@ index e6dbec6..c7abbf1 100644
  }
  
 diff --git a/engine/src/numa_ring.hpp b/engine/src/numa_ring.hpp
-index eb4b3be..f4cd89c 100644
+index eb4b3be083c9c910196a4e07f05efca1a4be20d6..f4cd89c2d878192128b854c45d6383b5e8e4d60d 100644
 --- a/engine/src/numa_ring.hpp
 +++ b/engine/src/numa_ring.hpp
 @@ -4,10 +4,11 @@
@@ -7530,7 +7596,7 @@ index eb4b3be..f4cd89c 100644
      RingNumaScope(const RingNumaScope&) = delete;
 diff --git a/engine/src/owned.hpp b/engine/src/owned.hpp
 deleted file mode 100644
-index b8635b7..0000000
+index b8635b76d850ee02afd6357a4930e371250abf96..0000000000000000000000000000000000000000
 --- a/engine/src/owned.hpp
 +++ /dev/null
 @@ -1,37 +0,0 @@
@@ -7571,8 +7637,25 @@ index b8635b7..0000000
 -}
 -
 -}  // namespace fnx
+diff --git a/engine/src/p100_cpu.cuh b/engine/src/p100_cpu.cuh
+index 4b86d57b67d79c49e49cf5834d88667f5af4fdd7..752a91ee039744bf3a36a74ea1c2c7a2cd209d2f 100644
+--- a/engine/src/p100_cpu.cuh
++++ b/engine/src/p100_cpu.cuh
+@@ -966,10 +966,10 @@ void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T,
+ // FNX_CPU_TAKE1=3: the down rows of the experts on the card and the CPU's rows in one launch (p100_moe_rows.cuh RowTake): the take
+ // is no launch of its own, and the wait for the host thread runs beside the card's own rows. For the path where the router posted
+ // the list (FNX_CPU_POST_RR): nothing of the card has to come before the rows
+-void p100_cpu_down_take(void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st) {
++void p100_cpu_down_take(const P100MoeTables* tables, void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st) {
+     auto* c = (CpuCard*) h;
+     g_row_take = RowTake{reinterpret_cast<const unsigned*>(c->d), reinterpret_cast<const char*>(c->stage_d), part, (int) CPU_HDR, T * TOPK};
+-    p100_moe_rows_phase_w(A, sa, jobs, njobs, njobs_cap, T, x, part, 1, st, nullptr, nullptr, nullptr, 0, nullptr);
++    p100_moe_rows_phase_w(tables, A, sa, jobs, njobs, njobs_cap, T, x, part, 1, st, nullptr, nullptr, nullptr, 0, nullptr);
+     g_row_take = RowTake{};
+ }
+ 
 diff --git a/engine/src/p100_iq_gemm.cuh b/engine/src/p100_iq_gemm.cuh
-index eb08c26..f2aeac9 100644
+index eb08c26ea043bddbbbacd347296f65ab15e66be6..f2aeac927b6e852d4e1fecf028a5503de239e196 100644
 --- a/engine/src/p100_iq_gemm.cuh
 +++ b/engine/src/p100_iq_gemm.cuh
 @@ -38,6 +38,16 @@ struct Tabs {
@@ -7644,7 +7727,7 @@ index eb08c26..f2aeac9 100644
      a.X = (const uint4*) X;
      a.Y = Y;
 diff --git a/engine/src/p100_moe.cu b/engine/src/p100_moe.cu
-index d945878..3a77c99 100644
+index d945878e30fccca1c5ff24d7442b46546ec0c3f3..3a77c99d353dca3502b4c9e64b51c3b58bac7265 100644
 --- a/engine/src/p100_moe.cu
 +++ b/engine/src/p100_moe.cu
 @@ -2,6 +2,7 @@
@@ -7704,10 +7787,10 @@ index d945878..3a77c99 100644
  
  }  // namespace fnx
 diff --git a/engine/src/p100_moe_rows.cuh b/engine/src/p100_moe_rows.cuh
-index 284edce..87240fd 100644
+index 55f83bfb84e54c0220e1431f1e5c02462f3b76d2..c339aacfa4fb80905c59846d075720bd0a8471e6 100644
 --- a/engine/src/p100_moe_rows.cuh
 +++ b/engine/src/p100_moe_rows.cuh
-@@ -866,15 +866,17 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
+@@ -926,15 +926,17 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
  }
  
  // Y[job.out[k] * n_out + row] = sum over the row of W[job.w][row][c] * x[job.y[k] * n_in + c]; x: FP16 rows, Y: floats
@@ -7729,7 +7812,7 @@ index 284edce..87240fd 100644
      a.wa = (const char*) A.p;
      a.sa = sa;
      a.row_bytes = A.row_bytes;
-@@ -909,8 +911,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
+@@ -971,8 +973,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
      const cudaError_t e = cudaGetLastError();
      if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe rows: ") + cudaGetErrorString(e));
  }
@@ -7742,7 +7825,7 @@ index 284edce..87240fd 100644
  
  bool p100_overlap_on() {
 diff --git a/engine/src/p100_over.hpp b/engine/src/p100_over.hpp
-index da6b606..cfd924d 100644
+index 416f0046c9018b72cce007b6e15f60a57daf4cf2..15daaac9630008564fc8d012a0f032eb19a6ac99 100644
 --- a/engine/src/p100_over.hpp
 +++ b/engine/src/p100_over.hpp
 @@ -30,10 +30,12 @@ void p100_dma_wait2_gu(void* h, void* st);
@@ -7757,11 +7840,20 @@ index da6b606..cfd924d 100644
 -void p100_moe_rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st);
 +void p100_moe_rows_phase(const P100MoeTables* tables, const DW& A, size_t sa, const Job* jobs, const int* njobs,
 +                         int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st);
+ int p100_rows_lanes_kq(int K);   // the lanes a K-quant row of K values takes in phases 0 and 1 (FNX_ROWS_G1, else FNX_ROW_G)
  void p100_jobs_split(Job* gu, Job* dn, const int* njobs, int layer, const int* list, void* st);
  void p100_cache_copy(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, const int* list, void* st);
- void p100_swiglu_after(const float* gu, int ffs, int P, uint16_t* h16, const int* list, void* st);
+@@ -65,7 +67,7 @@ void* p100_cpu_dev(void* h);   // for RouteTail::cpu_dev: the router's last bloc
+ void* p100_cpu_box(void* h);   // for RouteTail::cpu_box (FNX_CPU_POST_RR)
+ void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, const uint16_t* xh, void* st);
+ void p100_cpu_take(void* h, float* part, int T, bool check, void* st);
+-void p100_cpu_down_take(void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st);
++void p100_cpu_down_take(const P100MoeTables* tables, void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st);
+ void p100_cpu_report(void* h, bool check);
+ // FNX_CPU_EXACT=1: the CPU does the card's arithmetic (cpu_experts.hpp) and the card the SwiGLU between gate|up and down: on `st`, after
+ // the list's post (or a fork after its publish), wait for the CPU's gate|up rows and send their SwiGLU back. Nothing without the switch
 diff --git a/engine/src/pf_common.cuh b/engine/src/pf_common.cuh
-index 74c8897..dd79afb 100644
+index 74c8897bdee9df914984e42d10fa76928738f611..dd79afb2200a35d6dd163f2400e97ce20057f7f8 100644
 --- a/engine/src/pf_common.cuh
 +++ b/engine/src/pf_common.cuh
 @@ -15,8 +15,8 @@
@@ -7809,7 +7901,7 @@ index 74c8897..dd79afb 100644
  }
  
 diff --git a/engine/src/prefill.cu b/engine/src/prefill.cu
-index 9cf093c..fae4738 100644
+index ae7edf9ccba12e3172693bab83d7a62043a24178..f7fef5c574e2b2581becd24abe03d8ab30fcdd63 100644
 --- a/engine/src/prefill.cu
 +++ b/engine/src/prefill.cu
 @@ -14,6 +14,7 @@
@@ -7820,8 +7912,8 @@ index 9cf093c..fae4738 100644
  #if FNX_HIP
  #include "hip/rccl.h"
  #endif
-@@ -983,10 +984,10 @@ void Engine::prefill_alloc() {
-         Pf* p = new Pf;
+@@ -1011,10 +1012,10 @@ void Engine::prefill_alloc() {
+         if (p->sel_split && c == 0) std::fprintf(stderr, "fnx: FNX_PF_SEL_SPLIT: prompt groups' QSA selection halved between the cards from %d positions on\n", p->sel_min);
          ckb(cublasCreate(&p->blas), "create");
          {
 -            const int d = current_card();
@@ -7834,7 +7926,7 @@ index 9cf093c..fae4738 100644
          }
          ckb(cublasSetStream(p->blas, b.st), "stream");
          ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
-@@ -1049,7 +1050,7 @@ void Engine::prefill_alloc() {
+@@ -1081,7 +1082,7 @@ void Engine::prefill_alloc() {
              rec_set(dry), phase = std::max(phase, dry.off), dry.off = 0;
              ple_set(dry), phase = std::max(phase, dry.off);
          }
@@ -7843,7 +7935,7 @@ index 9cf093c..fae4738 100644
          for (auto set : {0, 1, 2, 3}) {
              Arena a{region, phase};
              if (set == 0) ffn_set(a);
-@@ -1057,59 +1058,59 @@ void Engine::prefill_alloc() {
+@@ -1089,59 +1090,59 @@ void Engine::prefill_alloc() {
              else if (set == 2) rec_set(a);
              else ple_set(a);
          }
@@ -7937,7 +8029,7 @@ index 9cf093c..fae4738 100644
          }
          p->dev = b.dev;
  #if FNX_HIP
-@@ -1121,10 +1122,10 @@ void Engine::prefill_alloc() {
+@@ -1153,10 +1154,10 @@ void Engine::prefill_alloc() {
          }
  #endif
          p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
@@ -7951,7 +8043,7 @@ index 9cf093c..fae4738 100644
          }
          if (const char* ap = std::getenv("FNX_PF_ATT_PIECES")) {
              char* end = nullptr;
-@@ -1135,11 +1136,11 @@ void Engine::prefill_alloc() {
+@@ -1167,11 +1168,11 @@ void Engine::prefill_alloc() {
          }
          for (cudaEvent_t& e : p->ev_piece) {
              ckc(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
@@ -7965,7 +8057,7 @@ index 9cf093c..fae4738 100644
          }
  #if FNX_HIP
          // HIP: the copy-engine receive is opt-in (FNX_PF_DMA=1, see r.dma above: a DMA read of a peer's host stores was not always complete on gfx1201), so the attention
-@@ -1150,14 +1151,14 @@ void Engine::prefill_alloc() {
+@@ -1182,14 +1183,14 @@ void Engine::prefill_alloc() {
  #endif
          if (p->attn_dma) {
              for (int s2 = 0; s2 < 2; ++s2) {
@@ -7984,7 +8076,7 @@ index 9cf093c..fae4738 100644
          }
          p->Rk[0] = p->R, p->bofk[0] = p->bo_f, p->injfk[0] = p->inj_f, p->ctlk[0] = p->ctl, p->boak[0] = p->bo_a,
          p->injak[0] = p->inj_a;
-@@ -1166,41 +1167,41 @@ void Engine::prefill_alloc() {
+@@ -1198,27 +1199,27 @@ void Engine::prefill_alloc() {
              if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
              p->pass = (int) pass;
              for (int k = 1; k < p->pass; ++k) {
@@ -8020,7 +8112,9 @@ index 9cf093c..fae4738 100644
 +            for (int k = 0; k < 2; ++k) p->lhb[k] = hpalloc<__half>(resources_, (size_t) pf_c_ * LAT_HW);
 +            p->lflags = hpalloc<unsigned>(resources_, 4);
          }
-         // FNX_PF_SP (idea 58, sp_patch.py): a second mixed, the gathers' host rows (half a chunk of rows of D, two sets), flags, stream
+         if (p->sel_split)   // FNX_PF_SEL_SPLIT: the mailboxes (a chunk's rows, two sets)
+             for (int k = 0; k < 2; ++k) p->smb[k] = hpalloc<unsigned long long>((size_t) pf_c_ * qsa_mb_words());
+@@ -1226,15 +1227,15 @@ void Engine::prefill_alloc() {
          if (env_int("FNX_PF_SP", 0) != 0 && NCARD == 2 && p->overlap && !p->ring_sm) {
              p->sp = true;
              p->mixk[0] = p->mixed;
@@ -8041,7 +8135,7 @@ index 9cf093c..fae4738 100644
                  }
              std::fprintf(stderr, "fnx: FNX_PF_SP: card %d reads hc on its ring part of a chunk's rows (passes of 2 chunks and more)\n", c);
          }
-@@ -1218,24 +1219,24 @@ void Engine::prefill_alloc() {
+@@ -1252,24 +1253,24 @@ void Engine::prefill_alloc() {
              if (used_rows && !p->used_rows && c == 0) std::fprintf(stderr, "fnx: FNX_PF_STAGE_USED: off, not with the latent experts\n");
              if (p->used_rows) {
                  ckc(cudaMallocHost(&p->cnt_h, NEXP * sizeof(int)), "pinned picks");
@@ -8074,7 +8168,7 @@ index 9cf093c..fae4738 100644
                  }
          }
          p->alloc_bytes = pf_card_bytes;
-@@ -1306,7 +1307,7 @@ void Engine::prefill_alloc() {
+@@ -1342,7 +1343,7 @@ void Engine::prefill_alloc() {
          if (env_int("FNX_PF_DMA_BARRIER", 0) != 0) {
              ckc(cudaSetDevice(p.dev), "set");
              ckc(cudaEventCreateWithFlags(&r.fence_ev, cudaEventDisableTiming), "event");
@@ -8083,7 +8177,7 @@ index 9cf093c..fae4738 100644
          }
          { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
          r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
-@@ -1345,7 +1346,7 @@ void Engine::prefill_stages() {
+@@ -1381,7 +1382,7 @@ void Engine::prefill_stages() {
          ckc(cudaSetDevice(p.dev), "set");
          pf_card_bytes = p.alloc_bytes;   // palloc's out-of-memory message says what this card's prompt path holds
          pf_carve = pf_lend_ ? &pf_stage_ranges_[(size_t) c] : nullptr;
@@ -8092,7 +8186,7 @@ index 9cf093c..fae4738 100644
          pf_carve = nullptr;
          p.alloc_bytes = pf_card_bytes;
          if (env_flag("FNX_PF_TIMING"))
-@@ -1430,33 +1431,41 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
+@@ -1466,33 +1467,41 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
      for (int k = 0; k < 2 * K; ++k)
          if (!pf_emb_[k]) {
              ckc(cudaMallocHost(&pf_emb_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned emb");
@@ -8149,7 +8243,7 @@ index 9cf093c..fae4738 100644
              // rows side by side on both CPUs (FNX_PF_EMBED_THREADS): a row touches only its own part of the buffers
              static const int threads = (int) env_int("FNX_PF_EMBED_THREADS", 12);
              const int n = (int) c.tokens.size(), p0 = h0 + (int) i, nth = n >= 256 ? std::max(1, threads) : 1;
-@@ -1479,17 +1488,17 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
+@@ -1515,17 +1524,17 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
              i += c.tokens.size();
          }
      };
@@ -8175,7 +8269,7 @@ index 9cf093c..fae4738 100644
      }
  #if FNX_Q35
      if (d2_) d2_pf_finish();
-@@ -1967,12 +1976,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+@@ -2031,12 +2040,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                          if (lph == lp1) {
                              if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 2, (int) l, C, s);
                              lat_bigrows(p.jobs_gu, p.njobs, pf_jobs_, L.lat_lab, s);
@@ -8190,7 +8284,7 @@ index 9cf093c..fae4738 100644
                              if (lchk) lat_check(p.part, (size_t) P * LAT_ELL, false, 16, (int) l, C, s);
                              lat_z16(p.part, p.topi, p.topw, L.lat_lab, L.lat_esc, C, reinterpret_cast<uint16_t*>(p.lat16), s);
                              if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 32, (int) l, C, s);
-@@ -1990,10 +1999,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+@@ -2054,10 +2063,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                          moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                          moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                      } else {
@@ -8203,7 +8297,7 @@ index 9cf093c..fae4738 100644
                      }
                      if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                          if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
-@@ -2189,12 +2198,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+@@ -2254,12 +2263,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                      if (lph == lp1) {
                          if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 2, (int) l, C, s);
                          lat_bigrows(p.jobs_gu, p.njobs, pf_jobs_, L.lat_lab, s);
@@ -8218,7 +8312,7 @@ index 9cf093c..fae4738 100644
                          if (lchk) lat_check(p.part, (size_t) P * LAT_ELL, false, 16, (int) l, C, s);
                          lat_z16(p.part, p.topi, p.topw, L.lat_lab, L.lat_esc, C, reinterpret_cast<uint16_t*>(p.lat16), s);
                          if (lchk) lat_check(p.lat16, (size_t) C * LAT_W, true, 32, (int) l, C, s);
-@@ -2212,10 +2221,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+@@ -2277,10 +2286,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                      moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                      moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                  } else {
@@ -8232,7 +8326,7 @@ index 9cf093c..fae4738 100644
                  if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                      if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
 diff --git a/engine/src/selftest.cu b/engine/src/selftest.cu
-index 89adefb..607e9c8 100644
+index 89adefbfe26a50f4ca5366c6822658609d5cc0fe..607e9c8753aca3e093ed6fe76c4495a747eb28a8 100644
 --- a/engine/src/selftest.cu
 +++ b/engine/src/selftest.cu
 @@ -22,6 +22,7 @@
@@ -8260,7 +8354,7 @@ index 89adefb..607e9c8 100644
      int bad = 0;
      for (int t = 0; t < ntok; ++t)
 diff --git a/engine/src/session.cpp b/engine/src/session.cpp
-index f1cb315..34aa21d 100644
+index f1cb3154e030785d9db44dcf292cdfefddfe7b6e..34aa21d5a6c347795795bb0bada532abfb85f0ce 100644
 --- a/engine/src/session.cpp
 +++ b/engine/src/session.cpp
 @@ -1,5 +1,10 @@
@@ -8737,7 +8831,7 @@ index f1cb315..34aa21d 100644
  
  }  // namespace fnx
 diff --git a/engine/src/session.hpp b/engine/src/session.hpp
-index c6b6426..e931031 100644
+index c6b64261d67fc221a2196e26eb62176d47e91d1f..e9310319e3e2cfbd9f43bab3787b7ad357858c03 100644
 --- a/engine/src/session.hpp
 +++ b/engine/src/session.hpp
 @@ -11,6 +11,7 @@
@@ -8761,7 +8855,7 @@ index c6b6426..e931031 100644
  // tokens), whether s penalizes at all, and a token drawn from a row's candidates (Engine::top_tokens) as Strata's sampler
 diff --git a/engine/src/speculative_sampling.hpp b/engine/src/speculative_sampling.hpp
 new file mode 100644
-index 0000000..8d21561
+index 0000000000000000000000000000000000000000..8d2156121d763a4a2379b6d3a38bce72bb1b81cc
 --- /dev/null
 +++ b/engine/src/speculative_sampling.hpp
 @@ -0,0 +1,41 @@
@@ -8807,7 +8901,7 @@ index 0000000..8d21561
 +
 +}  // namespace fnx
 diff --git a/engine/src/tensor_convert.hpp b/engine/src/tensor_convert.hpp
-index e630357..0380aa4 100644
+index e6303574083d06a4669fcd470ed28c2faf9fdb1a..0380aa46ac25f921897d0810b838c4e76ecf5a6a 100644
 --- a/engine/src/tensor_convert.hpp
 +++ b/engine/src/tensor_convert.hpp
 @@ -16,6 +16,8 @@
@@ -8879,7 +8973,7 @@ index e630357..0380aa4 100644
                  o += 32;
                  qs += 16;
 diff --git a/engine/tools/batch_check.hpp b/engine/tools/batch_check.hpp
-index 66dbd3f..75f2e2f 100644
+index 66dbd3fec30dd7f1e53f23f386d38dcaa27f81d3..75f2e2f6f6df6de3963a755dd000080c431001ee 100644
 --- a/engine/tools/batch_check.hpp
 +++ b/engine/tools/batch_check.hpp
 @@ -97,27 +97,29 @@ inline int batch_check(const fnx::Model& m, fnx::Engine& e, const fnx::Mtp& mtp,
@@ -8918,10 +9012,10 @@ index 66dbd3f..75f2e2f 100644
      };
      const char* mode = fnx::batch_drafts() == fnx::BatchDrafts::lookup ? "lookup drafts" : "lookup drafts and the draft layer's chain";
 diff --git a/engine/tools/cpu_exact_gpu_test.cu b/engine/tools/cpu_exact_gpu_test.cu
-index 9af8594..49c2630 100644
+index cb491b2df6d3dedc057d5c298106c1a73a7ed763..9ad0a5b6315cba45070bdf722d590739d65c9998 100644
 --- a/engine/tools/cpu_exact_gpu_test.cu
 +++ b/engine/tools/cpu_exact_gpu_test.cu
-@@ -10,6 +10,7 @@
+@@ -11,6 +11,7 @@
  #include "kernels.hpp"
  #include "model.hpp"
  #include "p100_over.hpp"
@@ -8929,7 +9023,7 @@ index 9af8594..49c2630 100644
  
  #include <cuda_fp16.h>
  #include <cuda_runtime.h>
-@@ -132,7 +133,7 @@ std::vector<T> host(const T* p, size_t n) {
+@@ -134,7 +135,7 @@ std::vector<T> host(const T* p, size_t n) {
      return v;
  }
  
@@ -8938,7 +9032,7 @@ index 9af8594..49c2630 100644
      const int ffs = FF / FNX_NCARD;   // the card's share of an expert's FF
      long n_gu = 0, b_gu = 0, n_h = 0, b_h = 0, n_dn = 0, b_dn = 0;
      cx::Pool pool(3, {});
-@@ -165,14 +166,14 @@ void test_rows(cudaStream_t st) {
+@@ -168,14 +169,14 @@ void test_rows(cudaStream_t st) {
                      ck(cudaMalloc(&dh1, (size_t) nt * ffs * 2), "malloc"), ck(cudaMalloc(&dh2, (size_t) nt * ffs * 2), "malloc"), ck(cudaMalloc(&dh3, (size_t) nt * ffs * 2), "malloc");
                      DW A;
                      A.p = dgu, A.type = gt, A.n_in = N, A.n_out = 2 * ffs, A.row_bytes = gb;
@@ -8955,20 +9049,22 @@ index 9af8594..49c2630 100644
                      ck(cudaStreamSynchronize(st), "rows down");
                      const std::vector<float> g_card = host(dg, (size_t) nt * 2 * ffs), o_card = host(dout, (size_t) nt * N);
                      const std::vector<uint16_t> h1 = host(dh1, (size_t) nt * ffs), h2 = host(dh2, (size_t) nt * ffs), h3 = host(dh3, (size_t) nt * ffs);
-@@ -215,8 +216,10 @@ int main(int argc, char** argv) {
+@@ -218,10 +219,12 @@ int main(int argc, char** argv) {
          std::printf("card %d: %s, sm_%d%d; CPU AVX2: %s\n", devn, p.name, p.major, p.minor, cx::have_simd() ? "yes" : "no");
          cudaStream_t st;
          ck(cudaStreamCreate(&st), "stream");
 +        scream::CudaResources resources;
 +        resources.stream(st);
          test_ops(1 << 23);
+         std::printf("FNX_ROWS_G1=%s: gate|up rows in %d lane(s), a 256-value down row in %d\n", std::getenv("FNX_ROWS_G1") ? std::getenv("FNX_ROWS_G1") : "unset",
+                     p100_rows_lanes_kq(N), p100_rows_lanes_kq(FF / FNX_NCARD));
 -        test_rows(st);
 +        test_rows(st, make_p100_moe_tables(resources, st));
      } catch (const std::exception& e) {
          std::printf("FAIL %s\n", e.what());
          return 2;
 diff --git a/engine/tools/fnx_run.cpp b/engine/tools/fnx_run.cpp
-index 54af935..446a36d 100644
+index 54af935dcce0731e1442c8a9fe34f1834c798efd..446a36d3c2a3af8841659b52c659d707a3430bb0 100644
 --- a/engine/tools/fnx_run.cpp
 +++ b/engine/tools/fnx_run.cpp
 @@ -37,6 +37,7 @@
@@ -9074,7 +9170,7 @@ index 54af935..446a36d 100644
                          "%.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
                          nl, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0, full ? full_ms / full : 0.0,
 diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
-index 1cd8b75..acfa97f 100644
+index 1cd8b7566a694d0f6efa8151985dc6375873e4be..acfa97f11c4f7cfc7732cf1efd3c3984595b68f4 100644
 --- a/engine/tools/sfnx.cpp
 +++ b/engine/tools/sfnx.cpp
 @@ -1,8 +1,10 @@
@@ -9903,7 +9999,7 @@ index 1cd8b75..acfa97f 100644
 +    return scream::run_model_worker<SplitModelWorker>(argc, argv);
  }
 diff --git a/engine/tools/sfnx_input.hpp b/engine/tools/sfnx_input.hpp
-index 9577e58..93834b3 100644
+index 9577e58b02bb5e4e03ccbbb59db381789ad20e47..93834b392b212bf8bd60e58dfdb42c2bd2ff8842 100644
 --- a/engine/tools/sfnx_input.hpp
 +++ b/engine/tools/sfnx_input.hpp
 @@ -2,13 +2,12 @@
