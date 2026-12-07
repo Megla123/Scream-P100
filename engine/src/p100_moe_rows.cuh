@@ -133,6 +133,18 @@ __device__ __forceinline__ void group_load(const uint8_t* p, const int avail, ui
     for (int i = 0; i < kGrW<TY>; ++i) W[i] = s2 ? (V[i] >> 16) | (V[i + 1] << 16) : V[i];
 }
 
+// FNX_CPU_TAKE1=3 (p100_cpu_down_take): the CPU path's rows taken in the down rows' first launch. Its grid gets n more rows of
+// blocks after the jobs' (a block a staged row: the first block of the row waits for the host thread's flag and copies the row
+// into its place in `part`, as k_cpu_take does); the jobs' blocks are dispatched before them, so they wait in slots that are free.
+// dev: the card's CpuDev as words (1 the list's number, 2 the host thread's flag, 3 the error bits)
+struct RowTake {
+    const unsigned* dev = nullptr;
+    const char* stage = nullptr;
+    float* part = nullptr;
+    int hdr = 0, n = 0;
+};
+thread_local RowTake g_row_take;
+
 struct RowArgs {
     Tabs t;
     const char* wa;
@@ -150,6 +162,11 @@ struct RowArgs {
     const unsigned* wwant;
     const int* wlist;
     int wlayer;
+    // FNX_CPU_TAKE1=3 (RowTake): the grid's rows from tk_y0 on are the CPU's staged rows
+    const unsigned* tk_dev;
+    const char* tk_stage;
+    float* tk_part;
+    int tk_hdr, tk_y0, tk_n;
     unsigned* werr;
 };
 
@@ -276,6 +293,32 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     constexpr int RUNS = kRunsGr<TY>, GB = kGrBytes<TY>;
     extern __shared__ uint4 tab[];
     const int tid = int(threadIdx.x), ji = int(blockIdx.y);
+    if (a.tk_n && ji >= a.tk_y0) {   // FNX_CPU_TAKE1=3: a staged row of the CPU path (k_cpu_take's steps)
+        if (blockIdx.x != 0) return;
+        unsigned* dv = const_cast<unsigned*>(a.tk_dev);
+        const unsigned want = *(volatile unsigned*) &dv[1];
+        if (want == 0) return;
+        if (tid == 0) {
+            const long long t0 = clock64();
+            while ((int) (*(volatile unsigned*) &dv[2] - want) < 0) {
+                if (*(volatile unsigned*) &dv[3] & 1u) break;   // another block gave up
+                if (clock64() - t0 > 4000000000LL) {   // ~3 s: the host thread is gone
+                    atomicOr(&dv[3], 1u);
+                    break;
+                }
+            }
+            __threadfence();
+        }
+        __syncthreads();
+        if (*(volatile unsigned*) &dv[3] & 1u) return;
+        const int* hd = reinterpret_cast<const int*>(a.tk_stage);
+        const int r = ji - a.tk_y0;
+        if (r >= *(volatile const int*) &hd[0] || (unsigned) *(volatile const int*) &hd[1] != want) return;
+        const float4* src = reinterpret_cast<const float4*>(a.tk_stage + a.tk_hdr) + (size_t) r * (a.N / 4);
+        float4* dst = reinterpret_cast<float4*>(a.tk_part) + (size_t) *(volatile const int*) &hd[8 + r] * (a.N / 4);
+        for (int i = tid; i < a.N / 4; i += BT) dst[i] = src[i];
+        return;
+    }
     if (ji >= *a.njobs) return;
     const Job* const J = a.jobs + ji;
     int we_i = __ldg(&J->w);
@@ -354,7 +397,7 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
 template <int TY, int BT, int G = kRowG<TY>>
 void rows_launch_bt(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     constexpr size_t smem = size_t(TabU<TY>::n) * 16;
-    const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap);
+    const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap + a.tk_n);
     if (T <= 1) k_moe_rows<TY, 1, BT, G><<<grid, BT, smem, s>>>(a);
     else if (T == 2) k_moe_rows<TY, 2, BT, G><<<grid, BT, smem, s>>>(a);
     else if (T == 3) k_moe_rows<TY, 3, BT, G><<<grid, BT, smem, s>>>(a);
@@ -780,6 +823,16 @@ void rows_d_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     else if (T <= 12) k_moe_rows_d<TY, 12, RB><<<g, RB * 32, 12 * 640 + w6, s>>>(a);
     else k_moe_rows_d<TY, 16, RB><<<g, RB * 32, 16 * 640 + w6, s>>>(a);
 }
+// FNX_ROWS_G1 (below): 0, 4 or 8
+inline int rows_g1() {
+    static const int v = [] {
+        const char* e = std::getenv("FNX_ROWS_G1");
+        const int g = e ? std::atoi(e) : 0;
+        if (g != 0 && g != 4 && g != 8) throw std::runtime_error("FNX_ROWS_G1: 0, 4 or 8 lanes a gate|up row");
+        return g;
+    }();
+    return v;
+}
 
 template <int TY>
 void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
@@ -802,7 +855,8 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
         }
     }
     if constexpr (TY == 13 || TY == 46) {   // FNX_ROWS_W, down
-        if (rows_w_on() && a.phase != 2 && a.K == 256 && a.row_bytes == (TY == 13 ? 176u : 212u) && T <= MAXT &&
+        // not with FNX_CPU_TAKE1=3: the CPU's staged rows ride in k_moe_rows' grid (tk_n), which these kernels do not have
+        if (rows_w_on() && !a.tk_n && a.phase != 2 && a.K == 256 && a.row_bytes == (TY == 13 ? 176u : 212u) && T <= MAXT &&
             (a.ep || (reinterpret_cast<uintptr_t>(a.wa) & 15) == 0) && (a.sa & 15) == 0 && a.sa * NEXP < (size_t(1) << 32) && a.ldx_u == 32 && a.N % 32 == 0) {
             if constexpr (TY == 13) rows_d_launch<13, 2>(a, T, njobs_cap, s);
             else rows_d_launch<46, 4>(a, T, njobs_cap, s);
@@ -825,14 +879,13 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     // row (K >= 1024, gate|up) takes G1 lanes, a row of one group (K <= 256: Qwen4-35B's K-quant down, a card's 256 of 512 values) one.
     // By type alone (kRowG) a Q5_K down row took 2 lanes of which one had nothing, and the gate|up launch had ~32 blocks for 56 SMs.
     // Tables (IQ types) keep their launch: these instantiations are for the table-free types
-    static const int g1 = [] {
-        const char* e = std::getenv("FNX_ROWS_G1");
-        const int v = e ? std::atoi(e) : 0;
-        if (v != 0 && v != 4 && v != 8) throw std::runtime_error("FNX_ROWS_G1: 0, 4 or 8 lanes a gate|up row");
-        return v;
-    }();
+    // FNX_ROWS_P2_G1=1: phase 2 (the experts copied in for this window) takes the same lanes as phases 0 and 1, so a copied-in
+    // expert's row adds its parts in the order a resident one's does (and FNX_CPU_EXACT's): what is lent changes no value. As
+    // before, phase 2 took FNX_ROW_G's lanes (FNX_ROWS_BT2's blocks)
+    static const bool p2_g1 = [] { const char* e = std::getenv("FNX_ROWS_P2_G1"); return e && std::atoi(e) != 0; }();
+    const int g1 = rows_g1();
     if constexpr (TabU<TY>::n == 0) {
-        if (g1 && a.phase != 2) {
+        if (g1 && (a.phase != 2 || p2_g1)) {
             if (a.K <= 256) rows_launch_bt<TY, 128, 1>(a, T, njobs_cap, s);
             else if (a.K < 1024 || g1 == 4) rows_launch_bt<TY, 128, 4>(a, T, njobs_cap, s);
             else rows_launch_bt<TY, 128, 8>(a, T, njobs_cap, s);
@@ -846,6 +899,13 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
 }
 
 }  // namespace
+
+// the lanes a K-quant row of K values takes in phases 0 and 1 (rows_launch): FNX_CPU_EXACT adds a gate|up row's parts as they do.
+// With FNX_ROWS_G1 by the row's length (Qwen4-35B's 2,048-value gate|up rows 4 or 8 lanes, its 256-value down rows 1), else FNX_ROW_G
+int p100_rows_lanes_kq(int K) {
+    if (const int g1 = rows_g1()) return K <= 256 ? 1 : (K < 1024 || g1 == 4) ? 4 : 8;
+    return FNX_ROW_G;
+}
 
 bool p100_rows_on() {
     static const bool on = [] {
@@ -889,6 +949,8 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
     a.phase = phase;
     a.ldcg = rows_ldcg();
     a.wdone = phase == 2 ? done : nullptr, a.wwant = want, a.wlist = list, a.wlayer = layer, a.werr = err;
+    if (phase == 1 && g_row_take.n > 0)
+        a.tk_dev = g_row_take.dev, a.tk_stage = g_row_take.stage, a.tk_part = g_row_take.part, a.tk_hdr = g_row_take.hdr, a.tk_y0 = njobs_cap, a.tk_n = g_row_take.n;
     switch (A.type) {
         case T_IQ3_XXS: rows_launch<18>(a, T, njobs_cap, s); break;
         case T_IQ3_S: rows_launch<21>(a, T, njobs_cap, s); break;
@@ -972,7 +1034,7 @@ __global__ void __launch_bounds__(256) k_tail_slots(ExpertCache ec, int p, int c
 __device__ __forceinline__ void pf_plan(const int* __restrict__ guess, int T, int layer, const ExpertCache& ec, const int* __restrict__ want, int* list) {
     __shared__ unsigned seen[NEXP / 32];
     const int lane = threadIdx.x, w = min(*want, TOPK), base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
-    if (w <= 0 || (ec.arena_full && (p != ec.arena_pool || lent == 0))) {
+    if (w <= 0 || (ec.arena_full && ((p != ec.arena_pool && !ec.arena_all) || lent == 0))) {
         if (lane == 0) list[0] = 0;
         return;
     }

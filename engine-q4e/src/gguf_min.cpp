@@ -5,7 +5,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -172,6 +175,38 @@ void GgufMin::load(const std::string& path, bool meta) {
     }
     const size_t hdr = (size_t) (r.p - base);
     const size_t data0 = (hdr + alignment - 1) / alignment * alignment;
+    // Q4E_MTP_BLOB=file (7 Dec): the MTP layer's bytes (blk.40.*, one run of the first shard, [lo, hi): up to the next tensor or the
+    // file's end) read from that file instead, as graft_mtp.py of unsloth/Qwen4-35B-A3B-GGUF patches them in place: the same header
+    // and offsets, only the run's bytes new (the Qwen4 MTP update of 7 Dec without a 24.7 GB copy of the shard)
+    const char* mb = meta ? std::getenv("Q4E_MTP_BLOB") : nullptr;
+    const uint8_t* blob = nullptr;
+    size_t lo = 0, hi = 0;
+    if (mb && *mb) {
+        uint64_t a = UINT64_MAX, b = 0, nx = UINT64_MAX;
+        int n40 = 0;
+        for (size_t k = 0; k < ts.size(); ++k)
+            if (ts[k].name.rfind("blk.40.", 0) == 0) a = std::min(a, offs[k]), b = std::max(b, offs[k]), ++n40;
+        if (!n40) throw std::runtime_error("gguf_min: Q4E_MTP_BLOB but no blk.40 tensors in " + path);
+        for (size_t k = 0; k < ts.size(); ++k)
+            if (ts[k].name.rfind("blk.40.", 0) != 0) {
+                if (offs[k] > a && offs[k] < b) throw std::runtime_error("gguf_min: blk.40 is not one run in " + path);
+                if (offs[k] > b) nx = std::min(nx, offs[k]);
+            }
+        lo = data0 + a, hi = nx == UINT64_MAX ? m.size : data0 + nx;
+        Map bm;
+        bm.fd = open(mb, O_RDONLY);
+        if (bm.fd < 0) throw std::runtime_error(std::string("gguf_min: cannot open ") + mb);
+        struct stat bs{};
+        fstat(bm.fd, &bs);
+        bm.size = (size_t) bs.st_size;
+        if (bm.size != hi - lo)
+            throw std::runtime_error(std::string("gguf_min: ") + mb + " holds " + std::to_string(bm.size) + " bytes, the MTP run " + std::to_string(hi - lo));
+        bm.base = mmap(nullptr, bm.size, PROT_READ, MAP_SHARED, bm.fd, 0);
+        if (bm.base == MAP_FAILED) throw std::runtime_error(std::string("gguf_min: cannot map ") + mb);
+        maps_.push_back(bm);
+        blob = (const uint8_t*) bm.base;
+        std::fprintf(stderr, "q4e: the MTP layer (%d tensors, bytes %zu .. %zu, %.1f MB) from %s\n", n40, lo, hi, (hi - lo) / 1e6, mb);
+    }
     for (size_t k = 0; k < ts.size(); ++k) {
         GTensor& x = ts[k];
         const GTypeInfo ti = gtype_info(x.type);
@@ -179,6 +214,10 @@ void GgufMin::load(const std::string& path, bool meta) {
         x.nbytes = (size_t) (n / ti.block) * ti.bytes;
         x.data = base + data0 + offs[k];
         if (data0 + offs[k] + x.nbytes > m.size) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past " + path);
+        if (blob && x.name.rfind("blk.40.", 0) == 0) {
+            if (data0 + offs[k] + x.nbytes > hi) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past the MTP run");
+            x.data = blob + (data0 + offs[k] - lo);
+        }
         tensors_[x.name] = x;
     }
 }

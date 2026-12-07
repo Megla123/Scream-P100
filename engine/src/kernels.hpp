@@ -64,7 +64,14 @@ void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int
 // hc_blocks()) that needs every one of them resident: nothing else may run beside it. err: bit 4 set when its barrier
 // timed out.
 size_t hc_scratch_floats(int T);
-int hc_blocks();    // the read's blocks of work; a card with fewer SMs runs them on one block per SM
+int hc_blocks();
+void qsa_set_cm(unsigned* cm);   // FNX_QSA_SEL=2: the card's chunk-maxima buffer, MAXT * qsa_cm_words() words (on the card)
+int qsa_cm_words();
+int qsa_sel_mode();              // FNX_QSA_SEL (0, 1 or 2)
+int qsa_deep_min_pos();          // FNX_QSA_SEL=2: the position from which a window's rows take the chunk path
+void qsa_set_deep(bool deep);    // FNX_QSA_SEL=2: the windows about to be captured reach it (the engine; part of a window graph's key)
+void qsa_set_cm_test();
+void qsa_sel_stats(bool print);   // FNX_QSA_SELSTAT=1: false at the engine's start (on), true at its end (stderr); the current card          // FNX_QSA_SELTEST=1: FNX_QSA_SEL=2 against 1 on made-up scores (stderr)    // the read's blocks of work; a card with fewer SMs runs them on one block per SM
 // sizes the read's grid to the current card (before its first hc_read or hc_preset_barrier) and zeroes the barrier
 // counter of scratch, the card's one hc scratch (the counter counts in generations of the grid it ran with); returns the
 // grid. cap > 0: at most cap blocks, as a card with that many SMs would run (kbench)
@@ -214,6 +221,11 @@ void set_prompt_rows(int rows);
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
                float eps, Rope base, void* st);
 // the scores and the selection of rows whose query is in q
+// FNX_PF_SEL_SPLIT: a group's selection for every card (qsa_select with card -1) split into this card's cells and the other card's mailbox
+// rows (u64 words: qsa_mb_words() a row), and the other card's rows from this card's mailbox into its cells
+void qsa_sel_split(const int* full, const int* nfull, int T, const int* pos0, int card, int* cells, int* n_cells, void* peer_mb, unsigned tag, void* st);
+void qsa_sel_recv(const void* mb, int T, const int* pos0, int card, int* cells, int* n_cells, unsigned tag, unsigned* err, void* st);
+size_t qsa_mb_words();
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st);
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
@@ -295,6 +307,7 @@ struct RouteTail {
     const unsigned* keep = nullptr;   // FNX_EXPERT_MASK (maska_patch.py): the layer's kept experts, a bit each (null: every one)
     int cpu = 0;                      // FNX_CPU_EXPERTS (p100_cpu.cuh): the plan lists the layer's misses and gives them no slot
     void* cpu_dev = nullptr;          // and the router's last block numbers the list for the wait (CpuDev's seq and want) and marks its jobs
+    void* cpu_box = nullptr;          // FNX_CPU_POST_RR: and posts the list, the picks and the rows into the CPU's mailbox itself (no k_cpu_post)
     // cpu 2 (FNX_CPU_SHARE below 100): cpu_share per cent of the misses (to the nearest whole expert; those with the fewest rows) listed in cpu_list
     // for the CPU; the others take slots as without the CPU path (list, and box: the copy engine's mailbox)
     int* cpu_list = nullptr;
@@ -347,7 +360,7 @@ void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache&
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
 // FNX_ARENA: the arena pool's first `to` slots lent where `from` were (from < to: slots [from, to) lent, their experts
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
-void arena_slots(const ExpertCache& ec, int from, int to, void* st);
+void arena_slots(const ExpertCache& ec, int p, int from, int to, void* st);   // pool p (the arena pool; any with FNX_ARENA_ALL)
 // part rows of N from silu(gate) * up of the gu rows
 void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st);
 // GP100: the decode window's routed experts, a lane per row (p100_moe_rows.cuh); x: FP16 rows
@@ -374,6 +387,7 @@ struct Ring {
     void* next_ag;
     void* peer_in[NCARD] = {};   // every card's `in` (the one-hop sum reads each card's mailbox)
     bool onehop = false;         // NCARD > 2 and fp16 words: one hop for a window's sum (k_ring_a2a), the ring's 2 (NCARD - 1) hops otherwise
+    bool x1 = false;             // FNX_RING_X1=1 (two cards): the ring's window sums in one round trip, the same bits (k_ring_x1)
     // FNX_PEER (AMD, src/hip/peer.h): the one-hop sum pushed into the other cards' device memory instead of read from host mailboxes. pk: this card's mailbox
     // [2 sets][NCARD sources][MAXT * N / 2] tagged words (fine-grained device memory); peer_pk[d]: card d's
     void* pk = nullptr;

@@ -9,6 +9,14 @@
  "exe": "{{EXE}}",
  "cwd": "{{RELEASE}}/engine-q4e",
  "log": "{{LOGS}}/q4e.log",
+ "vision": {
+  "exe": "{{VISION_EXE}}",
+  "mmproj": "{{MODELS}}/mmproj-F16.gguf",
+  "model": "{{MODELS}}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "gpu": false,
+  "max_tokens": 1024,
+  "cuda_device": 0
+ },
  "args": [
   "--native",
   "{{MODELS}}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
@@ -25,11 +33,17 @@
   "--conversation-cache-mib",
   "0",
   "--batch",
-  "4"
+  "4",
+  "--vision"
  ],
  "env": {
   "Q4E_SLOT_CTX": "8192",
   "Q4E_KV_KEEP_TIER_MIB": "1500",
-  "Q4E_KV_MIN_CACHE": "20480"
+  "Q4E_KV_MIN_CACHE": "20480",
+  "Q4E_PF_HCSPLIT": "1",
+  "Q4E_PF_TSKIP": "1",
+  "Q4E_PF_GDNSIDE": "2",
+  "Q4E_SELR": "2",
+  "Q4E_ON": "scorep,kvrows,selfast"
  }
 }

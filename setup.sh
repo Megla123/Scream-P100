@@ -34,7 +34,8 @@
 #                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; an engine of its own: run 'MODEL=q35 bash build.sh' first; of the
 #                    options below that change the profile only --no-pictures; docs/QWEN4-35B.md)
 #   --engine E       for --model qwen4_35b: split (default), strata-split-2; q4e: our own engine for several conversations at once
-#                    (run 'bash engine-q4e/build.sh' first; four at a time, no pictures; docs/Q4E.md). The other models: split only
+#                    (run 'bash engine-q4e/build.sh' first; four at a time, pictures as on split; docs/Q4E.md). The other models:
+#                    split only
 #   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
 #   --strata DIR     an existing Strata checkout at v0.2.9 instead of DATA/strata-v0.2.9
 #   --no-pictures    no projector download, no encoder build, a profile without pictures
@@ -77,7 +78,9 @@ STRATA_COMMIT=c62d5e3a15b40ea51c96aae9e8d36928965f53ab
 ISTA=https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09   # Strata's pin
 UNSLOTH=https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/084c631ac221016019d6e0a863afe92d90edd3b0/UD-Q4_K_XL
 EDGE0=https://huggingface.co/Edge0/Edge0-145B-NVFP4/resolve/cf9b3679e7da201a658a694e1730607193f2b032
-QWEN4=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL
+# Qwen4-35B-A3B: unsloth's revision with Qwen's MTP update of 7 Dec 2026 (only the draft layer's bytes are new; a first shard of the
+# release before it, 85a51187, is updated in place below)
+QWEN4=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL
 IQ3_S=(Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf)
 Q4_K_XL=(Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf
          Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf)
@@ -102,7 +105,7 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
                 [${EDGE0_FILES[1]}]=a39b0c127983b85d07326c8bad49260d6b475293b46e4166428c91a765ee593a
                 [${EDGE0_FILES[2]}]=fbb25caaa0dcf45ef62f1a4945dcf98a53a166934a3b461b166fbafa831d87ca
                 [${EDGE0_FILES[3]}]=ce9b4a20b92c5c866e65d84a3884c104986522471cf11cc5f797a153affbcc06
-                [${QWEN4_FILES[0]}]=c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
+                [${QWEN4_FILES[0]}]=df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
                 [${QWEN4_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
                 [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
                 [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
@@ -143,7 +146,6 @@ done
 [ "$FAST" = 0 ] || [ "$MODEL" = q4_k_xl ] || die "--fast: only with --model q4_k_xl (the settings were measured on UD-Q4_K_XL only)"
 [ "$FAST" = 0 ] || [ "$PRIOR" = 0 ] || die "--fast sets FNX_ROUTE_PRIOR=1.0 itself: leave --route-prior out"
 [ "$ENGINE" = split ] || [ "$MODEL" = qwen4_35b ] || die "--engine q4e: only with --model qwen4_35b"
-[ "$ENGINE" = split ] || PICTURES=0   # q4e reads no pictures
 if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
     die "--model qwen4_35b: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"
@@ -309,6 +311,33 @@ check_sha() {   # name path: the file's SHA-256 against the table (a few minutes
   say "checking $1 (SHA-256)"
   [ "$(sha256sum "$2" | cut -d' ' -f1)" = "${SHA[$1]}" ]
 }
+# Qwen4-35B-A3B's MTP update (7 Dec 2026): of the first shard only the draft layer's run of bytes changed (blk.40, 594 MB of
+# 24.7 GB). A first shard of the release before it (85a51187: its run's SHA-256 below) gets the new run from Hugging Face and is
+# then checked whole against the new release's SHA-256, as unsloth's MTP/graft_mtp.py does. Stop a server using it first
+QWEN4_MTP_RUN=(23421977696 24015863904)   # the run's first byte and the byte after it
+QWEN4_MTP_OLD=0685463a1d6f8f93db4f2f6773c0e0d55cc2e73bdcc1c2b233bef557f0540dbb
+QWEN4_MTP_NEW=ff6c85ba40005156864b4a4524042eef7cde970bc0b577ac1d48bbb6a6430948
+qwen4_mtp_update() {
+  local f=${QWEN4_FILES[0]} a=${QWEN4_MTP_RUN[0]} b=${QWEN4_MTP_RUN[1]}
+  local p=$MODELS/$f
+  [ -f "$p" ] && [ "$(stat -L -c %s "$p")" = "${SIZE[$f]}" ] || return 0
+  local h
+  # dd reads the run and stops: tail | head ended tail with SIGPIPE, and pipefail the script with 141 (#44)
+  h=$(dd if="$p" iflag=skip_bytes,count_bytes skip="$a" count=$((b - a)) bs=4M status=none | sha256sum | cut -d' ' -f1)
+  [ "$h" = "$QWEN4_MTP_OLD" ] || return 0   # the new run already, or another file (its SHA-256 check below says so)
+  if [ "$CHECK" = 1 ]; then todo "update $f to Qwen4's MTP update of 7 Dec (594 MB)"; return 0; fi
+  say "$f: Qwen4's MTP update of 7 Dec 2026, downloading the draft layer's 594 MB"
+  local auth=()
+  [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+  curl -L --fail --retry 5 --retry-delay 20 ${auth[@]+"${auth[@]}"} -r "$a-$((b - 1))" -o "$p.mtp" "${URL[$f]}" \
+    || die "download of $f's MTP layer failed (run again)"
+  [ "$(stat -L -c %s "$p.mtp")" = $((b - a)) ] && [ "$(sha256sum "$p.mtp" | cut -d' ' -f1)" = "$QWEN4_MTP_NEW" ] \
+    || die "$p.mtp is not the new MTP layer; delete it and run again"
+  dd if="$p.mtp" of="$p" bs=4M oflag=seek_bytes seek="$a" conv=notrunc,fsync status=none || die "writing $p failed"
+  rm -f "$p.mtp"
+  if [ -f "$MODELS/.verified" ]; then sed -i "/^$f /d" "$MODELS/.verified"; fi   # checked whole again below
+}
+[ "$MODEL" = qwen4_35b ] && qwen4_mtp_update
 for f in "${NEEDED[@]}"; do
   p=$MODELS/$f
   if [ -f "$p" ] && [ "$(stat -L -c %s "$p")" = "${SIZE[$f]}" ] && verified "$f"; then
@@ -407,9 +436,16 @@ else
   [ -x "$HOSTCC" ] || HOSTCC=$(command -v gcc || true)
   [ -n "$HOSTCC" ] || die "no C compiler for the picture encoder (install gcc-13)"
   say "building the picture encoder (nvcc $CUDA_VER, $HOSTCXX)"
+  # strata-vision's default (STRATA_PORTABLE=ON) has an AVX2 floor; on a CPU without AVX2 (Xeon E5 v1 / v2, #33) it is built for
+  # this CPU instead, as Strata's setup.py does everywhere (STRATA_PORTABLE=OFF). Other CPUs keep the portable build as before
+  native=()
+  if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+    native=(-DSTRATA_PORTABLE=OFF)
+    say "this CPU has no AVX2: the picture encoder is built for it (STRATA_PORTABLE=OFF)"
+  fi
   cmake -S "$STRATA/tools/vision" -B "$STRATA/build-vision" -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$GG" \
     -DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_CUDA_COMPILER="$NVCC" \
-    -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_C_COMPILER="$HOSTCC" -DCMAKE_CXX_COMPILER="$HOSTCXX"
+    -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_C_COMPILER="$HOSTCC" -DCMAKE_CXX_COMPILER="$HOSTCXX" ${native[@]+"${native[@]}"}
   nice -n 10 cmake --build "$STRATA/build-vision" --target strata-vision -j "${JOBS:-6}"
   [ -x "$VISION" ] || die "the build gave no $VISION"
 fi

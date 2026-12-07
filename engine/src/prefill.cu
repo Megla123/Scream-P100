@@ -478,6 +478,13 @@ struct Engine::Pf {
     int *cells, *ncells;
     float* scores;                    // QSA scores of a group's rows
     int qsa_pf_rows = 256;            // a group's rows for QSA's block selection (FNX_PF_QSA_ROWS, a multiple of MAXT)
+    // FNX_PF_SEL_SPLIT=1: each card scores and selects half of a group's rows for both cards; the other card's blocks go to its mailbox
+    // (pinned host rows, two sets by tag parity: smb this card's, snmb the other card's). From FNX_PF_SEL_SPLIT_MIN positions on (default 131072)
+    bool sel_split = false;
+    int sel_min = 131072;
+    unsigned sel_seq = 0;
+    unsigned long long *smb[2] = {}, *snmb[2] = {};
+    int *sfull = nullptr, *snfull = nullptr;
     float *ple_emb, *ple_key, *ple_val, *ple_tmp;
     int* ctl;                         // [1 + chunk rows / MAXT][2]: the chunk's (position, tag), then each group's
     Ring ring;
@@ -747,6 +754,24 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 
 // the sum of x (C rows of N) over the cards on card g, one way round (each card's link is busy both ways already: it
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
+// FNX_PF_SEL_SPLIT: a group's QSA selection with its rows halved between the two cards (this card selects half `card` for both cards,
+// sends the other card's blocks to its mailbox and takes the other half's from its own). The same cells as each card selecting every row.
+// false (and nothing done): not split here (off, a group of a size that does not halve into whole MAXT groups, or above sel_min's depth)
+bool pf_sel_split(Engine::Pf& p, const uint16_t* pooled, const KvPages& pg, int card, int max_pools, int r0, int Tg, int pos_host, unsigned* err,
+                  cudaStream_t s) {
+    if (NCARD != 2 || !p.sel_split || Tg % (2 * MAXT) != 0 || pos_host + Tg < p.sel_min) return false;
+    const int h = Tg / 2, rm = r0 + card * h, rt = r0 + (1 - card) * h;
+    const unsigned tag = ++p.sel_seq;   // both cards make the same calls in the same order
+    const int set = (int) (tag & 1u);
+    const size_t mw = qsa_mb_words();
+    const int* cm = p.ctl + 2 + 2 * (rm / MAXT);
+    const int* ct = p.ctl + 2 + 2 * (rt / MAXT);
+    qsa_select(p.qidx + (size_t) rm * 512, pooled, pg, p.scores, p.sfull, p.snfull, max_pools, cm, h, -1, s);
+    qsa_sel_split(p.sfull, p.snfull, h, cm, card, p.cells + (size_t) rm * qsa_maxsel(), p.ncells + rm, p.snmb[set] + (size_t) rm * mw, tag, s);
+    qsa_sel_recv(p.smb[set] + (size_t) rt * mw, h, ct, card, p.cells + (size_t) rt * qsa_maxsel(), p.ncells + rt, tag, err, s);
+    return true;
+}
+
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool rs_only = false) {
     const unsigned seq = ++p.seq;
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C, m->lat);
@@ -777,7 +802,7 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
 // into base. Flags [set][0]: the rows are in; [set][1]: the receiver has them (the sender's next use of the set waits for that). Every
 // card makes the same calls in the same order (seq)
 void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_gather: two cards");
+    if (NCARD != 2) throw std::runtime_error("pf_gather: two cards only");
     const unsigned seq = ++p.gseq;
     const int set = (int) (seq & 1u), own = (g + 1) % NCARD, oth = g;
     auto r0 = [&](int k) { return k * C / NCARD; };
@@ -812,7 +837,7 @@ __global__ void k_lat_zadd(const __half* __restrict__ z, __half* __restrict__ r,
 // of this card's groups into lrx (pf_lat_zadd adds this card's, a pass later). Every card makes the same calls in the same order (lseq), and
 // the exchange is the last thing a card queues in its pass: the other card's send must be queued before this card queues more
 void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_lat_swap: two cards");
+    if (NCARD != 2) throw std::runtime_error("pf_lat_swap: two cards only");
     if (!p.lrx || !p.lflags || !p.lnflags) throw std::runtime_error("FNX_LAT_SPLIT: the prompt path's latent exchange buffers");
     const unsigned seq = ++p.lseq;
     const int set = (int) (seq & 1u), own = h * LAT_HW, oth = (1 - h) * LAT_HW;   // lat16's columns: this card's groups, the other's
@@ -981,6 +1006,9 @@ void Engine::prefill_alloc() {
         pf_card_bytes = 0;
         pf_carve = pf_lend_ ? &pf_ranges_[(size_t) c] : nullptr;
         Pf* p = new Pf;
+        p->sel_split = NCARD == 2 && env_int("FNX_PF_SEL_SPLIT", 0) != 0;
+        p->sel_min = (int) env_int("FNX_PF_SEL_SPLIT_MIN", 131072);
+        if (p->sel_split && c == 0) std::fprintf(stderr, "fnx: FNX_PF_SEL_SPLIT: prompt groups' QSA selection halved between the cards from %d positions on\n", p->sel_min);
         ckb(cublasCreate(&p->blas), "create");
         {
             const int d = current_card();
@@ -1025,6 +1053,10 @@ void Engine::prefill_alloc() {
                 p->qsa_pf_rows = (int) v;
             }
             p->scores = a.take<float>((size_t) std::max(attn_rows(), p->qsa_pf_rows) * (max_ctx_ / 4));
+            if (p->sel_split) {
+                p->sfull = a.take<int>((size_t) (p->qsa_pf_rows / 2) * qsa_maxsel());
+                p->snfull = a.take<int>(p->qsa_pf_rows / 2);
+            }
             p->apart[0] = a.take<float>(NCARD * attn_prompt_block_floats(pf_c_));
             if (p100_attn_on() && kv_q8()) p->pa_scratch = a.take<float>(p100_attn_scratch_floats());
         };
@@ -1188,6 +1220,8 @@ void Engine::prefill_alloc() {
             for (int k = 0; k < 2; ++k) p->lhb[k] = hpalloc<__half>((size_t) pf_c_ * LAT_HW);
             p->lflags = hpalloc<unsigned>(4);
         }
+        if (p->sel_split)   // FNX_PF_SEL_SPLIT: the mailboxes (a chunk's rows, two sets)
+            for (int k = 0; k < 2; ++k) p->smb[k] = hpalloc<unsigned long long>((size_t) pf_c_ * qsa_mb_words());
         // FNX_PF_SP (idea 58, sp_patch.py): a second mixed, the gathers' host rows (half a chunk of rows of D, two sets), flags, stream
         if (env_int("FNX_PF_SP", 0) != 0 && NCARD == 2 && p->overlap && !p->ring_sm) {
             p->sp = true;
@@ -1262,6 +1296,8 @@ void Engine::prefill_alloc() {
             for (int k = 0; k < 2; ++k) pf_[c]->lnhb[k] = pf_[(c + 1) % NCARD]->lhb[k];
             pf_[c]->lnflags = pf_[(c + 1) % NCARD]->lflags;
         }
+    for (int c = 0; c < NCARD; ++c)   // FNX_PF_SEL_SPLIT: each card's selections for the other card land in the other card's mailbox
+        for (int k = 0; k < 2; ++k) pf_[c]->snmb[k] = pf_[(c + 1) % NCARD]->smb[k];
     for (int c = 0; c < NCARD; ++c) {   // FNX_PF_SP: each card's gathers land in the other card's host rows
         Pf& p = *pf_[c];
         const Pf& n = *pf_[(c + 1) % NCARD];
@@ -1506,6 +1542,33 @@ void Engine::d2_pf_begin(int n_tokens) {
     d2.pf_from = std::max(pos_, end - D2WIN), d2.pf_to = end;
     for (auto& h : d2.pf_have) h.clear();
 }
+// a tap's product for n rows: fc's block of the layer (f16 in p.wh, nr of its rows) . the rows' f16 (ph16), summed in f32 into ptmp
+static void d2_pf_gemm(Engine::Pf& p, int nr, int n, const uint16_t* ph16, float* ptmp) {
+    // summed in f32 (the prompt path's own products sum in f16 with FNX_PF_F16ACC: over 2048 terms that left these rows a cosine
+    // of 0.98 to the ones a window makes, w51)
+    const float one = 1.0f, zero = 0.0f;
+    ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n, N, &one, p.wh, CUDA_R_16F, N, reinterpret_cast<const __half*>(ph16), CUDA_R_16F, N, &zero,
+                     ptmp, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dflash2: gemm");
+}
+// At load: the tap's product once for every row count it can take (1..D2WIN), on every card. It is the prompt path's only product with
+// f32 sums, the one cuBLAS hands to cuBLASLt, whose kernels CUDA loads when first used (CUDA_MODULE_LOADING's default, LAZY); a narrow
+// tap at the window's edge picked a split-K kernel no earlier product had used, and a load in the middle of a read waits for the card's
+// streams to drain. Loading them all here leaves no first use for a read; the values a read computes are the same
+void Engine::d2_pf_warm() {
+    if (pf_.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int slice = (int) std::min<size_t>(N, PF_WH / N / 128 * 128);
+    for (int c = 0; c < NCARD; ++c) {
+        ckc(cudaSetDevice(cb_[(size_t) c]->dev), "set");
+        Pf& p = *pf_[(size_t) c];
+        const D2Card& d = d2_->cards[(size_t) c];
+        for (int r0 = 0; r0 < N; r0 += slice)
+            for (int n = 1; n <= D2WIN; ++n) d2_pf_gemm(p, std::min(slice, N - r0), n, d.ph16, d.ptmp + r0);
+    }
+    for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: warm-up sync");
+    std::fprintf(stderr, "fnx: dflash2: the prompt taps' product for 1..%d rows on every card, in %.1f s\n", D2WIN,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
 void Engine::d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, int nrows, void* st) {
     Dflash2& d2 = *d2_;
     const int k = d2.tap_of[l];
@@ -1521,11 +1584,7 @@ void Engine::d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, i
     for (int r0 = 0; r0 < N; r0 += slice) {
         const int nr = std::min(slice, N - r0);
         k_q8s_f16<<<grid_for((size_t) nr * N), 256, 0, s>>>(w.q + (size_t) r0 * N, w.d + (size_t) r0 * N / 32, (size_t) nr * N, p.wh);
-        // summed in f32 (the prompt path's own products sum in f16 with FNX_PF_F16ACC: over 2048 terms that left these rows a cosine
-        // of 0.98 to the ones a window makes, w51)
-        const float one = 1.0f, zero = 0.0f;
-        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n, N, &one, p.wh, CUDA_R_16F, N, reinterpret_cast<const __half*>(d.ph16), CUDA_R_16F, N, &zero,
-                         d.ptmp + r0, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dflash2: gemm");
+        d2_pf_gemm(p, nr, n, d.ph16, d.ptmp + r0);
     }
     d2_acc(d.pcx + (size_t) (a - d2.pf_from) * N, d.ptmp, (size_t) n * N, k > 0, s);
     if (k == 0) d2.pf_have[c].push_back({a - d2.pf_from, a - d2.pf_from + n});
@@ -1537,7 +1596,7 @@ void Engine::d2_pf_finish() {
     if (from < 0 || n <= 0) return;
     for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt sync");
     // what a card did not sum itself comes from the other one
-    static_assert(NCARD == 2, "d2_pf_finish: two cards");
+    if (NCARD != 2) throw std::runtime_error("d2_pf_finish: two cards only");
     bool whole = true;
     for (int c = 0; c < NCARD && whole; ++c) {
         std::vector<char> have((size_t) n, 0), oth((size_t) n, 0);
@@ -1810,13 +1869,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                        L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, mx + (size_t) r0 * N, p.inj_a + (size_t) r0 * HC,
                                        nr, s, C);
                         ckc(cudaEventRecord(p.ev_hcd[j], s), "hc read done");
+#if FNX_Q35
+                        // the DFlash 2 drafter's context: this layer's mixed input, the rows this card read. Issued before the gather: its
+                        // product (a few rows wide at the drafter window's edge) can be cuBLAS's first use of a kernel, and CUDA's lazy
+                        // loading then waits for this card's streams to drain, which never happens once ag_st waits for the other card's
+                        // rows that this thread has yet to issue (a 942k prompt stopped at 933,888 that way). s runs the same work in the
+                        // same order either way: the gather waits for ev_hcd, recorded before the tap
+                        if (d2_ && nr > 0) d2_pf_tap(c, p, l, mx + (size_t) r0 * N, pos0[(size_t) j] + r0, nr, s);
+#endif
                         ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hcd[j], 0), "gather after the hc read");
                         pf_gather(p, c, mx, N, C, p.ag_st);
                         ckc(cudaEventRecord(p.ev_agd[j], p.ag_st), "gather done");
-#if FNX_Q35
-                        if (d2_ && nr > 0)   // the DFlash 2 drafter's context: this layer's mixed input, the rows this card read
-                            d2_pf_tap(c, p, l, mx + (size_t) r0 * N, pos0[(size_t) j] + r0, nr, s);
-#endif
                     } else {
                         pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, mx,
                                    p.inj_a, C, s);
@@ -1864,8 +1927,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         for (int g = 0; g * AR < C; ++g) {
                             const int q0 = g * AR, Tg = std::min(AR, C - q0);
                             const int* gctl = p.ctl + 2 + 2 * (q0 / MAXT);
-                            qsa_select(p.qidx + (size_t) q0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) q0 * qsa_maxsel(),
-                                       p.ncells + q0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                            if (!pf_sel_split(p, b.qsa_pooled[l], b.pg, b.att_ring.card, max_ctx_ / 4, q0, Tg, pos0[(size_t) j] + q0, b.ring.err, s))
+                                qsa_select(p.qidx + (size_t) q0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) q0 * qsa_maxsel(),
+                                           p.ncells + q0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                             if (!p.attn_dec) continue;
                             attn(p.qg + (size_t) q0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) q0 * w.nq * HD, b.att_ring,
                                  (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) q0 * qsa_maxsel(),
@@ -2095,8 +2159,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     for (int g = 0; g * AR < C; ++g) {
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
-                        qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
-                                   p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                        if (!pf_sel_split(p, b.qsa_pooled[l], b.pg, b.att_ring.card, max_ctx_ / 4, r0, Tg, pos0[(size_t) j] + r0, b.ring.err, s))
+                            qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
+                                       p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                         if (!p.attn_dec) continue;
                         attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),

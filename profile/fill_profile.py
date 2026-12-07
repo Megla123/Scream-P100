@@ -15,7 +15,7 @@
              qwen4-35b-q4_k_xl-768k.template.json (docs/QWEN4-35B.md; its draft layer is in the GGUF, so --mtp is unused, and its
              engine is build-q35/split/strata-split-2; with --engine q4e qwen4-35b-q4e-768k.template.json and engine-q4e/build/q4e)
 --engine     for qwen4_35b: split (default), strata-split-2; or q4e, our own engine for several conversations at once
-             (docs/Q4E.md: four at a time, no pictures). The other models: split only
+             (docs/Q4E.md: four at a time, pictures in each). The other models: split only
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
 --tokenizer  the tokenizer folder (vocab.json, merges.txt, chat_template.jinja ...; README, "The tokenizer folder")
 --vision-exe Strata's strata-vision; leave it out to run without pictures (the "vision" block and --vision go)
@@ -143,13 +143,12 @@ def main():
     if len(cards) != 2 or not all(c.strip().isdigit() for c in cards) or cards[0].strip() == cards[1].strip():
         sys.exit("--gpu: two different card numbers, e.g. 0,1")
     template, files = MODELS[a.model]
-    if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build, no pictures
+    if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
         if a.model != "qwen4_35b":
             sys.exit("--engine q4e: only with --model qwen4_35b")
         template = "qwen4-35b-q4e-768k.template.json"
         if not a.exe:
             a.exe = str(RELEASE / "engine-q4e" / "build" / "q4e")
-        a.vision_exe = None
     if a.model == "qwen4_35b":
         # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path, the picture encoder on the CPU
         # (docs/QWEN4-35B.md)

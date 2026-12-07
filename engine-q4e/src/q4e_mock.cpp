@@ -48,7 +48,7 @@ public:
         : ctx_(a.max_ctx), vocab_(env_int("Q4E_MOCK_VOCAB", 248320)), window_(std::max(1, env_int("Q4E_MOCK_WINDOW", 16))),
           ckpt_(std::max(1, env_int("Q4E_MOCK_CKPT", 256))), chunk_(std::max(1, env_int("Q4E_MOCK_CHUNK", 64))),
           chunk_ms_(env_int("Q4E_MOCK_CHUNK_MS", 0)), token_ms_(env_int("Q4E_MOCK_TOKEN_MS", 0)),
-          miss_(std::max(1, env_int("Q4E_MOCK_DRAFT_MISS", 5))), margin_((float) env_int("Q4E_MOCK_MARGIN", 2)), mtp_(a.spec > 0) {
+          miss_(std::max(1, env_int("Q4E_MOCK_DRAFT_MISS", 5))), margin_((float) env_int("Q4E_MOCK_MARGIN", 2)), mtp_(a.spec > 0), vision_(a.vision) {
         if (const char* p = std::getenv("Q4E_MOCK_SCRIPT")) script_path_ = p;
         if (const char* p = std::getenv("Q4E_MOCK_LOG")) log_path_ = p;
         row_.assign((size_t) vocab_, 0.f);
@@ -60,6 +60,17 @@ public:
     bool is_eos(int t) const override { return t == 248046 || t == 248044 || t == eos_; }
     int max_window() const override { return window_; }
     const std::vector<int>& tokens() const override { return toks_; }
+    // pictures (--vision): rows of 8 floats; the log shows each picture's cell, grid and first value (null rows: -1)
+    int image_pad() const override { return vision_ ? 248056 : -1; }
+    int image_width() const override { return vision_ ? 8 : 0; }
+    void set_images(const std::vector<q4e::Image>& images) override {
+        if (!images.empty() && !vision_) throw std::runtime_error("q4e-mock: images need --vision");
+        std::string s;
+        for (const q4e::Image& im : images)
+            s += std::string(s.empty() ? "" : ",") + "[" + std::to_string(im.cell) + "," + std::to_string(im.n) + "," + std::to_string(im.nx) +
+                 "," + std::to_string(im.ny) + "," + (im.rows ? std::to_string(im.rows[0]) : std::string("-1")) + "]";
+        log("{\"ev\":\"images\",\"images\":[" + s + "]}");
+    }
 
     int rewind(int p) override {
         const int kept = p >= (int) toks_.size() ? (int) toks_.size() : p / ckpt_ * ckpt_;
@@ -205,7 +216,7 @@ private:
 
     const int ctx_, vocab_, window_, ckpt_, chunk_, chunk_ms_, token_ms_, miss_;
     const float margin_;
-    const bool mtp_;
+    const bool mtp_, vision_;
     int eos_ = 248046;
     long drafted_ = 0;
     std::string script_path_, log_path_;

@@ -145,6 +145,56 @@ int main() {
         cand("a2b16", k_hcA<2, T>, 2, k_hcB<T, 16>, 16, false);
         cand("a2b8", k_hcA<2, T>, 2, k_hcB<T, 8>, 8, false);
         cand("a1b16p", k_hcA<1, T>, 1, k_hcB<T, 16>, 16, true);
+        {   // PW (7 Dec): the windows' pair (T 1: k_hcA<1, 1>, 256 threads; T >= 2: k_hcA<1, T, false, 32>) + k_hcB<T, 16>, the weights'
+            // loads before the staging or after it
+            const size_t smA = (size_t) T * (N + N / 8) * 4;
+            auto pair = [&](auto pw) {
+                constexpr bool P = decltype(pw)::value;
+                if constexpr (T == 1) k_hcA<1, T, false, 8, false, P><<<dim3((MD + 7) / 8, HC), 256, smA, st>>>(res, w, sqp, eps, dq, dd, MD, lip);
+                else k_hcA<1, T, false, 32, false, P><<<dim3(14, HC), 1024, smA, st>>>(res, w, sqp, eps, dq, dd, MD, lip);
+                k_hcB<T, 16, false, false, P><<<N / 16, 128, 0, st>>>(res, w, sqp, eps, lip, li1, uq, ud, mx1);
+            };
+            CK(cudaFuncSetAttribute(k_hcA<1, T, false, 32, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smA));
+            CK(cudaFuncSetAttribute(k_hcA<1, T, false, 32, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smA));
+            for (int pw = 0; pw < 2; ++pw) {
+                CK(cudaMemset(li1, 0, (size_t) TMAX * MD * 4));
+                CK(cudaMemset(mx1, 0, (size_t) TMAX * N * 4));
+                const float tp = pw ? time_graph(st, [&] { pair(std::true_type{}); }) : time_graph(st, [&] { pair(std::false_type{}); });
+                CK(cudaMemcpy(m1.data(), mx1, m1.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(l1.data(), li1, l1.size() * 4, cudaMemcpyDeviceToHost));
+                bool same = std::memcmp(m0.data(), m1.data(), m0.size() * 4) == 0;
+                for (int t = 0; t < T; ++t)
+                    for (int s = 0; s < HC; ++s) same = same && std::memcmp(&l0[t * MD + LR + s], &l1[t * MD + LR + s], 4) == 0;
+                std::printf(" | pair%s %5.1f%s", pw ? " PW" : "", tp, same ? "" : " DIFF");
+            }
+            const float pa = time_graph(st, [&] {
+                if constexpr (T == 1) k_hcA<1, T, false, 8, false, true><<<dim3((MD + 7) / 8, HC), 256, smA, st>>>(res, w, sqp, eps, dq, dd, MD, lip);
+                else k_hcA<1, T, false, 32, false, true><<<dim3(14, HC), 1024, smA, st>>>(res, w, sqp, eps, dq, dd, MD, lip);
+            });
+            const float pb = time_graph(st, [&] { k_hcB<T, 16, false, false, true><<<N / 16, 128, 0, st>>>(res, w, sqp, eps, lip, li1, uq, ud, mx1); });
+            std::printf(" (PW hcA %5.1f hcB %5.1f)", pa, pb);
+            // hcB4 (7 Dec): a lane a (column, part, stream), CPB columns a block, after the windows' k_hcA
+            auto b4 = [&](auto cpb) {
+                constexpr int C = decltype(cpb)::value;
+                CK(cudaMemset(li1, 0, (size_t) TMAX * MD * 4));
+                CK(cudaMemset(mx1, 0, (size_t) TMAX * N * 4));
+                const float tp = time_graph(st, [&] {
+                    if constexpr (T == 1) k_hcA<1, T><<<dim3((MD + 7) / 8, HC), 256, smA, st>>>(res, w, sqp, eps, dq, dd, MD, lip);
+                    else k_hcA<1, T, false, 32><<<dim3(14, HC), 1024, smA, st>>>(res, w, sqp, eps, dq, dd, MD, lip);
+                    k_hcB4<T, C><<<N / C, C * 32, 0, st>>>(res, w, sqp, eps, lip, li1, uq, ud, mx1);
+                });
+                const float tb4 = time_graph(st, [&] { k_hcB4<T, C><<<N / C, C * 32, 0, st>>>(res, w, sqp, eps, lip, li1, uq, ud, mx1); });
+                CK(cudaMemcpy(m1.data(), mx1, m1.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(l1.data(), li1, l1.size() * 4, cudaMemcpyDeviceToHost));
+                bool same = std::memcmp(m0.data(), m1.data(), m0.size() * 4) == 0;
+                for (int t = 0; t < T; ++t)
+                    for (int s = 0; s < HC; ++s) same = same && std::memcmp(&l0[t * MD + LR + s], &l1[t * MD + LR + s], 4) == 0;
+                std::printf(" | pair B4/%d %5.1f (hcB4 %5.1f)%s", C, tp, tb4, same ? "" : " DIFF");
+            };
+            b4(std::integral_constant<int, 4>{});
+            b4(std::integral_constant<int, 8>{});
+            b4(std::integral_constant<int, 16>{});
+        }
         std::printf("\n");
     };
     run(std::integral_constant<int, 1>{});

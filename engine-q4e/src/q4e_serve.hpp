@@ -20,11 +20,25 @@
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace q4e {
+
+// images (7 Dec, as Strata's GENI): token ids at or above IMAGE_TOK are image cells, IMAGE_TOK | a hash of the picture and the
+// cell, so a conversation's prefix matches a picture by what it is (q4e_win.cuh has the same constant for the kernels)
+#ifndef Q4E_IMAGE_TOK
+#define Q4E_IMAGE_TOK
+constexpr int IMAGE_TOK = 1 << 30;
+#endif
+// a picture in a prompt: its first cell, its n = nx * ny cells (a row of the grid after another), the encoder's n rows of the
+// model's width (while a read needs them; null after it)
+struct Image {
+    int cell = 0, n = 0, nx = 0, ny = 0;
+    const float* rows = nullptr;
+};
 
 // one conversation as the serving loop sees it: its tokens, a prompt read, windows that check drafts
 class ServeEngine {
@@ -62,6 +76,15 @@ public:
     }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
+
+    // ---- images (GENI, --vision): the image-pad token a prompt's picture runs are made of (-1: no images), and the
+    // pictures of the conversation the next read goes on with (all of them, in cell order; none: text only). Their rows
+    // are read until the request ends; then the same pictures again without rows
+    virtual int image_pad() const { return -1; }
+    virtual int image_width() const { return 0; }   // an embedding row's floats (the model's width)
+    virtual void set_images(const std::vector<Image>& images) {
+        if (!images.empty()) throw std::runtime_error("images are not supported by this engine");
+    }
 
     // ---- batch slots (--batch N, BGEN): conversations that decode together, one token each a window. 0: none
     virtual int batch_slots() const { return 0; }
@@ -120,6 +143,7 @@ struct ServeArgs {
     int lookup = 0;    // --lookup: prompt-lookup drafts a window (0: none)
     int batch = 1;
     long cache_mib = 0;
+    bool vision = false;   // --vision: GENI requests (pictures as strata-vision's embeddings)
 };
 ServeArgs parse_serve_args(int argc, char** argv);
 bool wants_serve(int argc, char** argv);   // --serve among the arguments
@@ -144,9 +168,20 @@ struct GenRequest {
     int max_new = 0;
     Sampling s;
     std::vector<int> ids;
+    // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in
+    std::vector<Image> images;
+    std::vector<float> img_rows;
+    std::vector<Image> with_rows(int width) const {
+        std::vector<Image> v = images;
+        size_t o = 0;
+        for (Image& im : v) im.rows = img_rows.data() + o, o += (size_t) im.n * width;
+        return v;
+    }
 };
-// GEN <max_new> [key=value ...] <ids csv>, or BGEN <slot> <max_new> ... (throws std::runtime_error with the reason)
-GenRequest parse_gen(const std::string& line, int vocab);
+// GEN <max_new> [key=value ...] <ids csv>, or BGEN <slot> <max_new> ...; GENI <max_new> [key=value ...] <embeddings file> <ids
+// csv> with pictures (img_pad: the image-pad token, width: the rows' width; -1 / 0: the engine takes none). Throws
+// std::runtime_error with the reason
+GenRequest parse_gen(const std::string& line, int vocab, int img_pad = -1, int width = 0);
 
 // prompt lookup: the longest n-gram (nmax .. nmin tokens) that ends ctx and occurs earlier in it, at its latest place; up to
 // k of the tokens that followed it there; matched: the n-gram's length (0: none)

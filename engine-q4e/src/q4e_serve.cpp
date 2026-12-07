@@ -51,6 +51,75 @@ float field_float(const std::string& key, const std::string& v) {
     return (float) x;
 }
 
+uint64_t mix64(uint64_t x) {   // splitmix64's finalizer
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+    const unsigned char* b = (const unsigned char*) p;
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+uint64_t field_hex64(const std::string& key, const std::string& v) {
+    if (v.empty() || v.size() > 16 || v.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        throw std::runtime_error("GEN: " + key + " entry '" + v.substr(0, 40) + "' is not a 64-bit hex key");
+    return std::stoull(v, nullptr, 16);
+}
+
+// a GENI prompt's pictures, as Strata's sfnx attach_images: the file's records (int32 'SVE1', n, nx, ny, width, then n x width
+// floats) in prompt order, each on its run of n image-pad tokens. A picture's cells get ids IMAGE_TOK | mix64(key + j), the key
+// from its grid and the server's hash of it (img_keys), else its rows: the same ids as Strata's, so a prefix matches by picture
+void attach_images(GenRequest& r, const std::string& path, const std::vector<uint64_t>& keys, int pad, int width) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("GENI: cannot open " + path);
+    for (;;) {
+        int32_t h[5];
+        const size_t got = std::fread(h, 4, 5, f);
+        if (got == 0) break;
+        if (got != 5 || h[0] != 0x31455653 || h[1] < 1 || h[2] < 1 || h[3] < 1 || (int64_t) h[2] * h[3] != h[1] || h[4] != width) {
+            std::fclose(f);
+            throw std::runtime_error("GENI: bad embeddings file (expected strata-vision records of width " + std::to_string(width) + ")");
+        }
+        const size_t off = r.img_rows.size(), cnt = (size_t) h[1] * width;
+        r.img_rows.resize(off + cnt);
+        if (std::fread(r.img_rows.data() + off, 4, cnt, f) != cnt) {
+            std::fclose(f);
+            throw std::runtime_error("GENI: short embeddings file");
+        }
+        Image im;
+        im.n = h[1], im.nx = h[2], im.ny = h[3];
+        r.images.push_back(im);
+    }
+    std::fclose(f);
+    if (!keys.empty() && keys.size() != r.images.size()) throw std::runtime_error("GENI: img_keys and the file's images differ in number");
+    size_t k = 0, off = 0;
+    for (size_t i = 0; i < r.ids.size();) {
+        if (r.ids[i] != pad) {
+            ++i;
+            continue;
+        }
+        if (k >= r.images.size()) throw std::runtime_error("GENI: the prompt has more images than the embeddings file");
+        Image& im = r.images[k];
+        const int64_t grid[3] = {im.n, im.nx, im.ny};
+        uint64_t key = fnv1a(grid, sizeof grid);
+        key = keys.empty() ? fnv1a(r.img_rows.data() + off, (size_t) im.n * width * 4, key) : fnv1a(&keys[k], 8, key);
+        for (int j = 0; j < im.n; ++j) {
+            if (i + j >= r.ids.size() || r.ids[i + j] != pad)
+                throw std::runtime_error("GENI: image " + std::to_string(k + 1) + " has " + std::to_string(im.n) + " rows but fewer image-pad tokens");
+            r.ids[i + j] = IMAGE_TOK | (int) (mix64(key + (uint64_t) j) & (uint64_t) (IMAGE_TOK - 1));
+        }
+        im.cell = (int) i;
+        i += im.n;
+        off += (size_t) im.n * width;
+        ++k;
+    }
+    if (k != r.images.size()) throw std::runtime_error("GENI: the embeddings file has more images than the prompt");
+    if (r.ids.back() >= IMAGE_TOK) throw std::runtime_error("GENI: the prompt cannot end in an image");
+}
+
 std::vector<std::string> split_commas(const std::string& s) {
     std::vector<std::string> out(1);
     for (char ch : s) {
@@ -328,6 +397,7 @@ ServeArgs parse_serve_args(int argc, char** argv) {
         else if (k == "--draft-vocab") a.draft_vocab = val();
         else if (k == "--conversation-cache-mib") a.cache_mib = num(val());
         else if (k == "--batch") a.batch = num(val());
+        else if (k == "--vision") a.vision = true;
         else if (k == "--layer-split") val();   // Strata's layer split: q4e splits every layer across the cards
         else throw std::runtime_error("unknown argument " + k);
     }
@@ -337,16 +407,19 @@ ServeArgs parse_serve_args(int argc, char** argv) {
     return a;
 }
 
-GenRequest parse_gen(const std::string& line, int vocab) {
+GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width) {
     std::istringstream is(line);
-    std::string cmd, word, ids;
+    std::string cmd, word, ids, emb;
+    std::vector<uint64_t> img_keys;
     GenRequest r;
     is >> cmd;
-    if (cmd == "BGEN") {
+    const bool images = cmd == "GENI" || cmd == "BGENI";
+    if (images && (img_pad < 0 || width <= 0)) throw std::runtime_error(cmd + ": this engine was started without --vision");
+    if (cmd == "BGEN" || cmd == "BGENI") {
         if (!(is >> word)) throw std::runtime_error("BGEN: no slot");
         r.slot = field_int("slot", word);
         if (r.slot < 0 || r.slot >= MAX_SLOTS) throw std::runtime_error("BGEN: slot " + word + " outside 0.." + std::to_string(MAX_SLOTS - 1));
-    } else if (cmd != "GEN") {
+    } else if (cmd != "GEN" && cmd != "GENI") {
         throw std::runtime_error(cmd + ": not supported by q4e");
     }
     if (!(is >> word)) throw std::runtime_error("GEN: no max_new");
@@ -355,11 +428,15 @@ GenRequest parse_gen(const std::string& line, int vocab) {
     while (is >> word) {
         const size_t eq = word.find('=');
         if (eq == std::string::npos) {
-            ids = word;
+            if (images && !(is >> ids)) throw std::runtime_error(cmd + ": no token ids after the embeddings file");
+            (images ? emb : ids) = word;
             break;
         }
         const std::string k = word.substr(0, eq), v = word.substr(eq + 1);
-        if (k == "temperature") r.s.temperature = field_float(k, v);
+        if (k == "img_keys") {
+            for (const std::string& h : split_commas(v)) img_keys.push_back(field_hex64(k, h));
+        }
+        else if (k == "temperature") r.s.temperature = field_float(k, v);
         else if (k == "top_p") r.s.top_p = field_float(k, v);
         else if (k == "top_k") r.s.top_k = field_int(k, v);
         else if (k == "min_p") r.s.min_p = field_float(k, v);
@@ -388,6 +465,8 @@ GenRequest parse_gen(const std::string& line, int vocab) {
         if (v < 0 || v >= vocab) throw std::runtime_error("GEN: token id " + t + " outside the vocabulary");
         r.ids.push_back((int) v);
     }
+    if (images) attach_images(r, emb, img_keys, img_pad, width);
+    else if (!img_keys.empty()) throw std::runtime_error("GEN: img_keys without images");
     return r;
 }
 
@@ -411,7 +490,7 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int k, int nmin, int
     }
     if (best < nmin || at < 0) return {};
     std::vector<int> d;
-    for (int j = at + 1; j < L && (int) d.size() < k; ++j) d.push_back(ctx[(size_t) j]);
+    for (int j = at + 1; j < L && (int) d.size() < k && ctx[(size_t) j] < IMAGE_TOK; ++j) d.push_back(ctx[(size_t) j]);   // (no image cells)
     if (matched && !d.empty()) *matched = best;
     return d;
 }
@@ -816,6 +895,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         auto last_pp = Clock::now() - std::chrono::hours(1);
         int first = -1;
         try {
+            e.set_images(r.with_rows(e.image_width()));   // the prompt's pictures for the slot the read takes
             first = e.batch_read(i, r.ids.data(), total, kept, [&](int done) {
                 read = done;
                 if (done >= total - kept || ms_since(last_pp) >= PP_EVERY_MS) {
@@ -898,23 +978,23 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             o.say("ERR VRAM: q4e has no elastic expert cache");
             continue;
         }
-        if (cmd != "GEN" && cmd != "BGEN") {
+        if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
             o.say("ERR " + cmd + ": not supported by q4e");
             continue;
         }
-        if (cmd == "BGEN" && nbatch < 2) {
+        if ((cmd == "BGEN" || cmd == "BGENI") && nbatch < 2) {
             o.say("ERR BGEN: q4e runs without --batch");
             continue;
         }
         GenRequest r;
         try {
-            r = parse_gen(line, e.vocab());
+            r = parse_gen(line, e.vocab(), a.vision ? e.image_pad() : -1, a.vision ? e.image_width() : 0);
             if ((long) r.ids.size() + r.max_new + 8 > max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
         } catch (const std::exception& ex) {
             o.say(std::string("ERR ") + ex.what());
             continue;
         }
-        if (cmd == "BGEN") {
+        if (cmd == "BGEN" || cmd == "BGENI") {
             try {
                 admit(r, seq);
             } catch (const std::exception& ex) {
@@ -926,7 +1006,16 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         }
         inp->begin(seq);
         try {
-            e.batch_hold();   // the decoding slots (if any) wait while this one runs alone
+            try {
+                e.batch_hold();   // the decoding slots (if any) wait while this one runs alone
+            } catch (const std::runtime_error& ex) {   // slot 0's decoding conversation has nowhere to go: refused, the engine as it was
+                const std::string w = ex.what();
+                if (w.rfind("refused: ", 0) != 0) throw;
+                o.say("ERR GEN: " + w.substr(9));
+                inp->end();
+                continue;
+            }
+            e.set_images(r.with_rows(e.image_width()));   // the request's pictures (none: text positions), before anything is read
             e.batch_adopt(r.ids.data(), (int) r.ids.size());
             const auto t0 = Clock::now();
             const std::vector<int>& h = e.tokens();

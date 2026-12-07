@@ -254,6 +254,77 @@ def refused_lines():
     e.close()
 
 
+def sve(path, pics):
+    """strata-vision's records: pics = [(nx, ny, first value)], rows of the mock's width 8 (value, value + 1, ...)"""
+    import struct
+    with open(path, "wb") as f:
+        for nx, ny, v in pics:
+            f.write(struct.pack("<5i", 0x31455653, nx * ny, nx, ny, 8))
+            f.write(struct.pack(f"<{nx * ny * 8}f", *[v + i for i in range(nx * ny * 8)]))
+    return str(path)
+
+
+@test
+def pictures():
+    """GENI (7 Dec): each picture's run of image-pad tokens becomes cells IMAGE_TOK | hash (Strata's ids), the engine gets the
+    pictures with their rows before the read; the same pictures reuse the conversation, another key not"""
+    import json
+    PAD, IMG = 248056, 1 << 30
+    log = TMP / "pics.log"
+    f = sve(TMP / "a.sve", [(2, 2, 1.0), (2, 1, 50.0)])
+    ids = [1, 2] + [PAD] * 4 + [3] + [PAD] * 2 + [4, 5]
+    e = Engine(("--vision",), Q4E_MOCK_LOG=log, Q4E_MOCK_CKPT=1)
+
+    def geni(ids, keys, path=f, max_new=3):
+        e.send(f"GENI {max_new}{' ' + keys if keys else ''} {path} {','.join(map(str, ids))}")
+        lines = [e.line()]
+        while lines[-1].split()[0] not in ("DONE", "ERR"):
+            lines.append(e.line())
+        return lines
+
+    def events(kind):
+        return [json.loads(x) for x in open(log) if f'"ev":"{kind}"' in x]
+
+    out = geni(ids, "img_keys=aa,bb")
+    assert out[-1].startswith("DONE"), out
+    read = events("read")[-1]["tokens"]
+    cells = [t for t in read if t >= IMG]
+    assert len(cells) == 6 and len(set(cells)) == 6 and read[:2] == [1, 2] and read[6] == 3 and read[9:] == [4, 5], read
+    ims = events("images")
+    assert ims[-1]["images"] == [[2, 4, 2, 2, 1.0], [7, 2, 2, 1, 50.0]], ims[-1:]
+    # the same pictures, the conversation goes on: every cell reused, the ids the same
+    out = geni(ids + [6, 7], "img_keys=aa,bb")
+    assert out[0] == "RESUME 11" and out[-1].startswith("DONE"), out
+    assert events("read")[-1]["tokens"][:11] == read, events("read")[-1]
+    # another key for the first picture: the reuse stops at its first cell
+    out = geni(ids, "img_keys=ab,bb")
+    assert out[0] == "RESUME 2", out
+    # no keys: the key comes from the rows (the same rows, the same ids each time)
+    geni(ids, "")
+    r1 = events("read")[-1]["tokens"]
+    out = geni(ids, "")
+    assert out[0] == "RESUME 10" and r1[2] >= IMG and r1[2] != read[2], (out, r1[:4])
+    # a text request after pictures: none for the engine, the reuse ends before the first picture
+    toks, done, resume, _ = e.gen([1, 2, 9, 9], max_new=2)
+    assert resume == 2 and events("images")[-1]["images"] == [], (resume, events("images")[-1:])
+    for bad in (f"GENI 3 {f} 1,{PAD},3",                                     # fewer pads than the picture's cells
+                f"GENI 3 {f} 1,2,3",                                          # pictures without pads
+                f"GENI 3 {f} 1," + ",".join([str(PAD)] * 4) + ",3," + ",".join([str(PAD)] * 2),   # ends in a picture
+                f"GENI 3 img_keys=aa {f} " + ",".join(map(str, ids)),        # a key for one of two pictures
+                f"GENI 3 /nonexistent.sve 1,2",
+                f"BGENI 0 3 {f} " + ",".join(map(str, ids))):
+        e.send(bad)
+        line = e.line()
+        assert line.startswith("ERR "), (bad, line)
+    out = geni(ids, "img_keys=aa,bb")   # the engine goes on after the refusals
+    assert out[-1].startswith("DONE"), out
+    e.close()
+    e = Engine()   # without --vision
+    e.send(f"GENI 3 {f} " + ",".join(map(str, ids)))
+    assert e.line().startswith("ERR GENI: this engine was started without --vision")
+    e.close()
+
+
 @test
 def quit_and_end_of_input():
     e = Engine()

@@ -34,6 +34,7 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
                            const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err);
 bool p100_overlap_on();
 void p100_moe_rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st);
+int p100_rows_lanes_kq(int K);   // the lanes a K-quant row of K values takes in phases 0 and 1 (FNX_ROWS_G1, else FNX_ROW_G)
 void p100_jobs_split(Job* gu, Job* dn, const int* njobs, int layer, const int* list, void* st);
 void p100_cache_copy(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, const int* list, void* st);
 void p100_swiglu_after(const float* gu, int ffs, int P, uint16_t* h16, const int* list, void* st);
@@ -61,8 +62,10 @@ void* p100_cpu_start(int dev, int rank, int share, const char* const* host_gu, c
 void p100_cpu_stop(void* h);
 void p100_cpu_publish(void* h, Job* gu, Job* dn, const int* njobs, int layer, const int* list, const int* topi, int T, const uint16_t* xh, bool mark, void* st);
 void* p100_cpu_dev(void* h);   // for RouteTail::cpu_dev: the router's last block numbers the list and marks its jobs
+void* p100_cpu_box(void* h);   // for RouteTail::cpu_box (FNX_CPU_POST_RR)
 void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, const uint16_t* xh, void* st);
 void p100_cpu_take(void* h, float* part, int T, bool check, void* st);
+void p100_cpu_down_take(void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st);
 void p100_cpu_report(void* h, bool check);
 // FNX_CPU_EXACT=1: the CPU does the card's arithmetic (cpu_experts.hpp) and the card the SwiGLU between gate|up and down: on `st`, after
 // the list's post (or a fork after its publish), wait for the CPU's gate|up rows and send their SwiGLU back. Nothing without the switch
