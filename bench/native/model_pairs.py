@@ -7,6 +7,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 from pathlib import Path
 import select
 import shlex
@@ -246,7 +247,7 @@ def group_comparison(runs, cases):
 def workload_contract(plan, control, baseline_artifacts=None):
     """Fingerprint effective launch settings independently of the candidate executable path."""
     settings = {key: value for key, value in plan.items()
-                if key not in {"requests", "token_file", "candidate", "source_pins"}}
+                if key not in {"requests", "token_file", "candidate", "source_pins", "recipe"}}
     settings["authorization"] = plan.get("token_file") is not None
     devices = plan.get("devices")
     settings["effective_engine_environment"] = {
@@ -389,6 +390,55 @@ def launch_manifests(specs, control):
     return {"baseline": baseline, "candidate": candidate}
 
 
+RECIPE_NUMERIC_OVERRIDES = {
+    "context", "port", "num_passes", "engine_options.concurrent_requests",
+    "engine_options.inkling_cards", "env.q4e_slot_ctx", "env.fnx_draft_min_p",
+    "sampling.temperature", "sampling.top_p", "sampling.top_k", "sampling.min_p",
+    "sampling.repetition_penalty", "sampling.frequency_penalty", "sampling.presence_penalty",
+    "sampling.penalty_last_n", "sampling.seed",
+}
+
+
+def recipe_numeric_override(source, name):
+    key = name.lower()
+    if source == "environment":
+        if key.startswith(("sp100_", "scream_")):
+            key = key.split("_", 1)[1].replace("__", ".")
+        elif key in {"q4e_slot_ctx", "fnx_draft_min_p"}:
+            key = f"env.{key}"
+        else:
+            return False
+    return key in RECIPE_NUMERIC_OVERRIDES
+
+
+def recipe_metadata(plan):
+    recipe = plan.get("recipe")
+    if recipe is None:
+        return None
+    if (not isinstance(recipe, dict) or set(recipe) - {"profile", "sha256", "overrides"}
+            or "profile" not in recipe
+            or (recipe["profile"] is not None and
+                (not isinstance(recipe["profile"], str) or not recipe["profile"].strip()))):
+        raise ValueError("recipe must identify the profile and may include sha256 and override names")
+    digest = recipe.get("sha256")
+    if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("recipe sha256 must be a lowercase SHA-256 digest")
+    overrides = recipe.get("overrides", [])
+    if not isinstance(overrides, list) or any(
+            not isinstance(entry, dict) or not {"source", "name"} <= entry.keys()
+            or entry.keys() - {"source", "name", "value"}
+            or ("value" in entry and (type(entry["value"]) not in (int, float, bool)
+                                      or (type(entry["value"]) is float and not math.isfinite(entry["value"]))))
+            or entry["source"] not in ("command line", "environment")
+            or not isinstance(entry["name"], str) or not entry["name"].strip()
+            for entry in overrides):
+        raise ValueError("recipe overrides must list command-line or environment setting names")
+    if any("value" in entry and not recipe_numeric_override(entry["source"], entry["name"])
+           for entry in overrides):
+        raise ValueError("recipe override values are allowed only for non-sensitive numeric settings")
+    return recipe
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("plan", type=Path, help="JSON plan with original and unified standalone launch commands")
@@ -405,6 +455,10 @@ def main(argv=None):
     if args.rounds != 1 and args.single_pair_diagnostic:
         cli.error("--single-pair-diagnostic requires --rounds 1")
     plan = parity.read_json(args.plan)
+    try:
+        recipe = recipe_metadata(plan)
+    except ValueError as error:
+        cli.error(str(error))
     source_pins = plan.get("source_pins")
     if source_pins is None:
         source_pins = parity.read_json(HERE / "source-pins.json")
@@ -440,6 +494,8 @@ def main(argv=None):
         "artifacts_sha256": artifacts,
         "planned_rounds": args.rounds, "diagnostic_only": args.single_pair_diagnostic, "rounds": [],
     }
+    if recipe is not None:
+        report["recipe"] = recipe
     capture_opts = {
         "url": url, "model": model, "requests": requests, "token_file": token_file,
         "timeout": plan.get("request_timeout_s", 600), "concurrency": plan.get("concurrency", 1),

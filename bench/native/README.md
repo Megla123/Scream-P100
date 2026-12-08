@@ -242,3 +242,70 @@ the weights and projector checksums with the reports. Use a verified shard
 manifest with `--model-checksums`. Pass the exact source revisions as a JSON
 object with `--source-pins`. The plans also fingerprint the adapter,
 launcher, tokenizer, and configured projector.
+
+### Qualify a Unified recipe with discrete workers
+
+Use `recipe_launch.py` to resolve a Unified cookbook and recipe, save a discrete
+launch specification, and optionally generate a matched HTTP plan. Put Unified
+CLI arguments after `--`. The usual profile inheritance, environment
+precedence, legacy naming controls, and CLI overrides apply. The script creates
+a new private directory with `launch.json` and any required run files.
+
+```sh
+python3 bench/native/recipe_launch.py /tmp/q4e-recipe-check \
+  --unified-worker /data/unified/bin/q4e \
+  --plan-template /data/workloads/fresh-4-plan.json \
+  -- --cookbook /data/cookbook.json --recipe qwen4-test \
+  --set engine_options.concurrent_requests=4 --port 18080
+
+python3 bench/native/model_pairs.py \
+  /tmp/q4e-recipe-check/launch.json /tmp/q4e-recipe-results
+```
+
+For a serving pair, both arms use the same adapter, effective startup settings,
+and model workload. The generated plan enables `worker_only`. These timings
+measure a worker swap behind a shared adapter. Full-launcher qualification
+requires plans that run each product's own launcher. The template supplies
+`model`, `devices`, `requests`, and optional workload controls. Relative request
+and token file paths are resolved from the template directory. The script
+generates the URL from the recipe's loopback host and port. List pinned model
+and helper files in each template launch specification's `artifacts` to
+preserve their hashes in the generated plan. Relative artifact paths resolve
+against the template launch's working directory.
+
+Pass `--worker` for a discrete executable. A Strata recipe with an imported
+run file can use its existing `exe`. For Megla, select the single-card build
+using `--set engine_options.inkling_cards=1` and pass discrete and Unified
+`ink2_1c` executables. The default is `ink2_v1` with two cards. Set any
+`ink2_1c_*` tuning through the recipe's `env` map as usual.
+
+| Recipe backend | Serving | Native |
+| --- | --- | --- |
+| `q4e` | External Qwen 4 Strata adapter and run file | Q4E prompt-file JSON input or portable token-ID JSON |
+| `strata-split` | Strata adapter and one tensor-split worker, including Qwen 4 split and compatible SSD builds | Native worker argv or portable token-ID JSON |
+| `strata` | Strata adapter and one upstream layer worker | Native worker argv or portable token-ID JSON |
+| `strata-inkling` | Compatible Strata adapter and one Inkling worker | Native benchmark argv or portable token-ID JSON |
+| `ink2_v1` | Shared Megla socket adapter and one- or two-card Megla executable | Binary token file or portable token-ID JSON |
+
+Use a Unified worker alias that matches the recipe and the architecture of
+the discrete executable. A recipe's staged-adapter requirements for projector
+placement and residency still apply. Plan inputs cover startup settings and start with fresh runtime state.
+Use requests to test per-request fields. Configure a single worker when the
+saved profile includes `split_fallback`. The translator diagnoses
+Unified-only worker sampling flags, reduced Megla passes, shared Megla sampler,
+Strata runtime-settings blocks, and Unified-specific Strata tool streaming.
+
+For a discrete launch without an HTTP template, omit `--plan-template` and
+`--unified-worker`. Read `baseline.argv`, `baseline.cwd`, and `baseline.env` in
+`launch.json`. Execute the argument array from that working directory with the
+environment overlay. Use the same ambient model and service environment that
+was present at generation. The script records changed values and explicit
+process variable removals. Native examples can use the same recipe with
+`--mode native` and the corresponding token or prompt-file inputs.
+
+The report records the selected profile, the cookbook file hash when available,
+and supplied CLI and environment override names. It includes values for a
+small allowlist of numeric and boolean settings. Supply benchmark
+authentication using the template's `token_file` path or the adapter's
+inherited environment. Keep generated launch and run files private because
+they can contain local paths and tuning values.

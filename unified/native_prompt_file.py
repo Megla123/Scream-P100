@@ -116,7 +116,7 @@ def run_line_worker(command, env, prompts, budget):
             reader.join()
 
 
-def run_prompt_file(binary, backend, args, env, prompt_file, max_new_tokens, output_file):
+def run_prompt_file(binary, backend, args, env, prompt_file, max_new_tokens, output_file, *, standalone=False):
     prompts = read_prompts(scalar_option("prompt_file", prompt_file))
     budget = int(scalar_option("max_new_tokens", 32 if max_new_tokens is None else max_new_tokens))
     if budget <= 0:
@@ -124,7 +124,7 @@ def run_prompt_file(binary, backend, args, env, prompt_file, max_new_tokens, out
     output = Path(scalar_option("token_output_file", output_file)) if output_file is not None else None
     if output is not None and output.exists():
         raise ValueError(f"token output file already exists: {output}")
-    command = [binary, "--backend", backend, *args]
+    command = [binary, *args] if standalone else [binary, "--backend", backend, *args]
     if backend == "ink2_v1":
         results = run_megla(command, env, prompts, budget)
     else:

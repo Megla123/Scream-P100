@@ -229,7 +229,7 @@ def process(args, env, cwd=None, drain=False):
                 child.wait()
 
 
-def serve_megla(settings, binary, options, env):
+def megla_serving_commands(settings, options, env):
     data = Path(settings["data_dir"]).absolute() if settings["data_dir"] else None
     if "--serve" in options:
         raise ValueError("the launcher owns the Megla service socket")
@@ -275,9 +275,14 @@ def serve_megla(settings, binary, options, env):
     http_args = server_options(checked, {"--model", "--sock", "--ctx", "--vision-device", "--vision-residency"})
     require_file(server, "Megla HTTP server")
 
+    return (list(option_args(options)), [python, str(server), *http_args, "--model", model, "--ctx", str(context),
+                                        "--vision-device", device, "--vision-residency", settings["vision_residency"]], env)
+
+
+def run_megla_service(worker, adapter, env):
     with tempfile.TemporaryDirectory(prefix="scream-p100-") as runtime:
         sock = Path(runtime) / "engine.sock"
-        command = [binary, "--backend", "ink2_v1", *option_args(options), "--serve", str(sock)]
+        command = [*worker, "--serve", str(sock)]
         with process(command, env) as engine:
             deadline = time.monotonic() + 180
             while not sock.is_socket():
@@ -287,15 +292,17 @@ def serve_megla(settings, binary, options, env):
                     raise ValueError("Megla did not create its service socket within 180 seconds")
                 time.sleep(0.1)
             env = {**env, "INK2_ENGINE_PID": str(engine.pid)}
-            command = [python, str(server), *http_args, "--sock", str(sock),
-                       "--model", model, "--ctx", str(context), "--vision-device", device,
-                       "--vision-residency", settings["vision_residency"]]
-            with process(command, env) as http_server:
+            with process([*adapter, "--sock", str(sock)], env) as http_server:
                 while http_server.poll() is None and engine.poll() is None:
                     time.sleep(0.1)
                 if http_server.returncode is None:
                     raise ValueError(f"Megla exited while serving (status {engine.returncode})")
                 return http_server.returncode
+
+
+def serve_megla(settings, binary, options, env):
+    worker, adapter, env = megla_serving_commands(settings, options, env)
+    return run_megla_service([binary, "--backend", "ink2_v1", *worker], adapter, env)
 
 
 def strata_vision(cfg, device, backend):
@@ -354,22 +361,12 @@ def worker_alias(binary, backend):
     return require_file(alias, f"{backend} Unified worker alias", executable=True)
 
 
-def serve_strata(settings, binary, options, controls, cli, environ, run_config, document, env, runtime_plan):
+def strata_serving_config(settings, options, run_config, directory, staged, runtime_plan=None):
+    """Assemble the run file before selecting the executable and runtime state."""
     backend = settings["backend"]
-    worker = child_environment(settings, controls, environ, cli)
-    env.setdefault("STRATA_KEEP_LEFTOVERS", "1")
-    directory, staged = strata_directory(settings, binary)
-    default_python = directory / ".venv/bin/python"
-    python = require_file(settings["server_python"] or (default_python if default_python.is_file() else sys.executable), "Strata HTTP server Python", executable=True)
-    server = require_file(directory / "serve/server.py", "Strata HTTP server")
-    incremental = settings["tool_streaming"] == "incremental"
-    if incremental and not (directory / "serve/inkling_tool_stream.py").is_file():
-        raise ValueError("incremental tool streaming requires the Strata adapter staged by the unified build")
-    if not (directory / "serve/scream_runtime_settings.py").is_file():
-        env["SCREAM_INKLING_TOOL_STREAM"] = "1" if incremental else "0"
-    adapter = server_options(settings, {"--engine", "--config"})
     cfg = strata_run_config(run_config, settings["strata_settings"])
-    clear_deferred_fields(cfg, runtime_plan["state"]["next_start"])
+    if runtime_plan is not None:
+        clear_deferred_fields(cfg, runtime_plan["state"]["next_start"])
     if backend == "q4e" and cfg.get("family") != "qwen4":
         raise ValueError("q4e serving requires a Qwen4 run configuration")
     external_inkling = backend == "strata-inkling" and bool(cfg.get("vision"))
@@ -391,6 +388,24 @@ def serve_strata(settings, binary, options, controls, cli, environ, run_config, 
         raise ValueError("Strata serving requires tokenizer in strata_config or strata_settings")
     cfg["tokenizer"] = str(Path(cfg["cwd"]) / cfg["tokenizer"])
     strata_arguments(cfg, options, backend)
+    return cfg
+
+
+def serve_strata(settings, binary, options, controls, cli, environ, run_config, document, env, runtime_plan):
+    backend = settings["backend"]
+    worker = child_environment(settings, controls, environ, cli)
+    env.setdefault("STRATA_KEEP_LEFTOVERS", "1")
+    directory, staged = strata_directory(settings, binary)
+    default_python = directory / ".venv/bin/python"
+    python = require_file(settings["server_python"] or (default_python if default_python.is_file() else sys.executable), "Strata HTTP server Python", executable=True)
+    server = require_file(directory / "serve/server.py", "Strata HTTP server")
+    incremental = settings["tool_streaming"] == "incremental"
+    if incremental and not (directory / "serve/inkling_tool_stream.py").is_file():
+        raise ValueError("incremental tool streaming requires the Strata adapter staged by the unified build")
+    if not (directory / "serve/scream_runtime_settings.py").is_file():
+        env["SCREAM_INKLING_TOOL_STREAM"] = "1" if incremental else "0"
+    adapter = server_options(settings, {"--engine", "--config"})
+    cfg = strata_serving_config(settings, options, run_config, directory, staged, runtime_plan)
     cfg["scream_backend"] = backend
     protected = set(options)
     for group in strata_flag_groups(backend):
@@ -440,6 +455,47 @@ def serve_strata(settings, binary, options, controls, cli, environ, run_config, 
             return child.wait()
 
 
+def resolve_launch(doc, cli, environ, *, use_runtime_state=True):
+    """Resolve the configured worker and adapter inputs for a launch."""
+    sources = configuration_sources(doc, cli, environ)
+    controls, config_layers, named = sources
+    backend = scalar_setting("backend", config_layers, controls, cli, named)
+    mode = scalar_setting("mode", config_layers, controls, cli, named)
+    strata = backend in tuple(ALIASES)
+    strata_serving = mode == "serve" and strata
+    run_config = {}
+    config_defaults = {}
+    path = scalar_setting("strata_config", config_layers, controls, cli, named)
+    if strata and isinstance(path, str) and path.strip() and "\0" not in path:
+        run_config = read_strata_run(path, backend)
+        config_defaults = {key: run_config[key] for key in ("host", "port") if run_config.get(key) is not None}
+        config_defaults["env"] = mapping(run_config.get("env", {}), "Strata run configuration env")
+    adapter_environment = {} if strata_serving else None
+    runtime_plan = None
+    if strata_serving and use_runtime_state:
+        identity_layers = [config_defaults, *config_layers]
+        host, port, model = (scalar_setting(key, identity_layers, controls, cli, named)
+                             for key in ("host", "port", "model"))
+        identity = [cli.get("_config_path"), controls["profile"], backend, host, port, model, path, os.getcwd()]
+        state_file = state_path(environ, identity)
+        state = read_state(state_file)
+        runtime_plan = {"path": str(state_file), "state": state}
+        sources = controls, [*config_layers, startup_layer(state["next_start"])], named
+    settings, controls = resolve(doc, cli, environ, config_defaults=config_defaults, sources=sources,
+                                 run_config=run_config, adapter_environment=adapter_environment, unified_names=True)
+    if settings["backend"] is not None:
+        settings, ignored_environment = prepare_launch(settings, DEFAULTS, occurrences)
+        for key in ignored_environment:
+            environ.pop(key, None)
+            if adapter_environment is not None:
+                adapter_environment.pop(key, None)
+    if settings["vision_device"] is not None:
+        device = vision_device(settings["vision_device"])
+        if backend == "strata-inkling" and mode == "native" and device != "cpu":
+            raise ValueError("Strata Inkling GPU projector placement uses the HTTP launcher; native GENI accepts precomputed embeddings")
+    return settings, controls, run_config, adapter_environment, runtime_plan
+
+
 def main(argv=None):
     def interrupted(signum, _frame):
         # Cleanup finishes even if a service manager or terminal sends an additional signal.
@@ -455,47 +511,15 @@ def main(argv=None):
 
             exchange_profile(doc, cli, environ)
             return 0
-        sources = configuration_sources(doc, cli, environ)
-        controls, config_layers, named = sources
-        backend = scalar_setting("backend", config_layers, controls, cli, named)
-        mode = scalar_setting("mode", config_layers, controls, cli, named)
-        strata = backend in tuple(ALIASES)
-        strata_serving = mode == "serve" and strata
-        run_config = {}
-        config_defaults = {}
-        path = scalar_setting("strata_config", config_layers, controls, cli, named)
-        if strata and isinstance(path, str) and path.strip() and "\0" not in path:
-            run_config = read_strata_run(path, backend)
-            config_defaults = {key: run_config[key] for key in ("host", "port") if run_config.get(key) is not None}
-            config_defaults["env"] = mapping(run_config.get("env", {}), "Strata run configuration env")
-        adapter_environment = {} if strata_serving else None
-        runtime_plan = None
-        if strata_serving:
-            identity_layers = [config_defaults, *config_layers]
-            host, port, model = (scalar_setting(key, identity_layers, controls, cli, named)
-                                 for key in ("host", "port", "model"))
-            identity = [cli.get("_config_path"), controls["profile"], backend, host, port, model, path, os.getcwd()]
-            state_file = state_path(environ, identity)
-            state = read_state(state_file)
-            runtime_plan = {"path": str(state_file), "state": state}
-            sources = controls, [*config_layers, startup_layer(state["next_start"])], named
-        settings, controls = resolve(doc, cli, environ, config_defaults=config_defaults, sources=sources,
-                                     run_config=run_config, adapter_environment=adapter_environment, unified_names=True)
-        if settings["backend"] is not None:
-            settings, ignored_environment = prepare_launch(settings, DEFAULTS, occurrences)
-            for key in ignored_environment:
-                environ.pop(key, None)
-                if adapter_environment is not None:
-                    adapter_environment.pop(key, None)
-        if settings["vision_device"] is not None:
-            device = vision_device(settings["vision_device"])
-            if backend == "strata-inkling" and mode == "native" and device != "cpu":
-                raise ValueError("Strata Inkling GPU projector placement uses the HTTP launcher; native GENI accepts precomputed embeddings")
+        settings, controls, run_config, adapter_environment, runtime_plan = resolve_launch(doc, cli, environ)
         if print_settings:
             print(json.dumps({**controls, "settings": settings}, indent=2))
             return 0
         if settings["backend"] is None:
             ap.error("choose a supported model profile or set --backend")
+        backend = settings["backend"]
+        strata = backend in ALIASES
+        strata_serving = settings["mode"] == "serve" and strata
         binary = require_file(settings["binary"], "unified engine", executable=True)
         options = engine_options(settings)
         portable = options.get("--prompt-file")
