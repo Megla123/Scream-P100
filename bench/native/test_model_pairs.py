@@ -41,10 +41,15 @@ class ModelPairsTest(unittest.TestCase):
             argv = [sys.executable, str(Path(__file__).with_name("make_qwen4_plans.py")), str(root / "plans"),
                     "--config", str(profile), "--worker", str(candidate), "--data", str(root), "--strata", str(adapter),
                     "--model", "qwen4", "--devices", "GPU-first,GPU-second", "--image", str(root / "image.png"),
-                    "--source-pins", str(pins), "--model-checksums", str(root / "SHA256SUMS")]
+                    "--source-pins", str(pins), "--model-checksums", str(root / "SHA256SUMS"),
+                    "--require-active-batch-drafts"]
             subprocess.run(argv, check=True, capture_output=True, text=True, timeout=10)
             plan = json.loads((root / "plans/vision-1-plan.json").read_text())
             self.assertEqual(plan["source_pins"]["scream_main"], "main-revision")
+            self.assertNotIn("require_active_drafts", plan)
+            for concurrency in (2, 4):
+                batch = json.loads((root / f"plans/fresh-{concurrency}-plan.json").read_text())
+                self.assertIs(batch["require_active_drafts"], True)
             for name in ("vision", "long-read", "warm-prefix"):
                 cases = json.loads((root / f"plans/{name}.json").read_text())
                 for case in cases:

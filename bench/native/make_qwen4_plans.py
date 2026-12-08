@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--image", type=Path, help="optional image for a vision-enabled Qwen4 profile")
     parser.add_argument("--source-pins", type=Path, help="JSON mapping of source names to exact revisions")
     parser.add_argument("--model-checksums", type=Path, help="verified model shard SHA-256 manifest")
+    parser.add_argument("--require-active-batch-drafts", action="store_true",
+                        help="require valid draft counts and active drafting in concurrent workloads")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text())
@@ -119,6 +121,7 @@ def main():
         write(out, f"{workload}-{concurrency}-plan", {
             **specs, "url": url, "model": args.model, "devices": args.devices,
             "requests": workload + ".json", "concurrency": concurrency, "worker_only": True, "source_pins": source_pins,
+            **({"require_active_drafts": True} if args.require_active_batch_drafts and concurrency > 1 else {}),
         })
 
 
