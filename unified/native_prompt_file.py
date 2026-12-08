@@ -99,8 +99,14 @@ def run_line_worker(command, env, prompts, budget):
                             raise ValueError("native prompt worker returned an incomplete generation")
                         break
                 results.append(check_tokens(tokens, budget))
-            send("QUIT")
-            if worker.wait(timeout=30):
+            # The serving loops treat EOF as shutdown. Closing the pipe also
+            # releases a worker's stdin reader if it is blocked in getline.
+            worker.stdin.close()
+            try:
+                status = worker.wait(timeout=30)
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("native prompt worker did not exit after stdin closed") from error
+            if status:
                 raise ValueError(f"native prompt worker exited with status {worker.returncode}")
             return results
         finally:

@@ -30,7 +30,6 @@ class NativePromptFileTest(unittest.TestCase):
                 "    assert '--native' in sys.argv and '--serve' in sys.argv\n"
                 "    print('READY 1024', flush=True)\n"
                 "    for line in sys.stdin:\n"
-                "        if line.strip() == 'QUIT': break\n"
                 "        assert line.strip() == 'GEN 2 5,6'\n"
                 "        print('T 7\\nT 8\\nDONE 2 2 0.1 0.1 length 0 0 0', flush=True)\n")
             worker.chmod(0o755)
