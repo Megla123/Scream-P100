@@ -185,16 +185,9 @@ def comparison(runs, *, require_active_drafts=False):
             return tuple(row.get(key) for key in fields) == signature
 
         old_stable = all(matches(cases[name]) for cases in old_rows)
-        new_equal = all(matches(cases[name]) for cases in new_rows)
         missing = [key for key in count_fields if not all(parity.valid_count(row.get(key)) for row in samples)]
         invalid_drafts = require_active_drafts and not missing and any(
             row["drafts_accepted"] > row["drafts_offered"] for row in samples)
-        if missing:
-            status = "missing_work_counts"
-        elif inactive_arms or invalid_drafts:
-            status = "unverified_work"
-        else:
-            status = "variable_baseline" if not old_stable else "exact" if new_equal else "mismatch"
         output = reference.get("output_sha256")
         same_output = all(row.get("output_sha256") == output for row in samples)
         counts = {key: reference.get(key) for key in count_fields}
@@ -232,8 +225,9 @@ def comparison(runs, *, require_active_drafts=False):
                 "timings": {metric: [before.get(metric), after.get(metric)] for metric in metrics
                             if before.get(metric) is not None or after.get(metric) is not None},
             })
-        if status == "variable_baseline" and any(row["correctness"] == "mismatch" for row in round_results):
-            status = "mismatch"
+        round_statuses = {row["correctness"] for row in round_results}
+        status = next((value for value in ("mismatch", "missing_work_counts", "unverified_work")
+                       if value in round_statuses), "exact" if old_stable else "variable_baseline")
         results[name] = {"correctness": status, "matching_rounds": matching_rounds,
                          "baseline_stable": old_stable, "round_results": round_results,
                          "timings": timings if status == "exact" else {},

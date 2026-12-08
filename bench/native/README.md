@@ -186,6 +186,8 @@ each comparison. Match the actual output and work counts before comparing timing
 
 Each round saves the per-request report, per-group throughput if applicable, VRAM observations and the correctness comparison. The summary includes request and group timings with identical responses, token counts and cache counts. It keeps the startup time for each launch and summarizes startup when the responses match.
 
+Each request summary includes `round_results` with the paired status, differing fields and raw timing values. `baseline_stable` records whether the standalone response and work signature stayed the same across rounds. A verified paired mismatch remains a mismatch even if another round has incomplete telemetry or the standalone signature varies. `variable_baseline` describes fully matched pairs whose standalone signatures differ across rounds. These variable workloads do not qualify for a pooled timing comparison.
+
 ## ShortConv and gated delta rule
 
 Use `shortconv.py` to compare the Megla and Strata Inkling serial and row-parallel convolution paths with static and dynamic taps. The report covers time across the paired output and history update operations. Use `gated_delta.py`, with the pinned Strata checkout, for the split recurrent step and the Strata layer fused step with sigmoid and SiLU gates. The fixtures check the updated state bit for bit.

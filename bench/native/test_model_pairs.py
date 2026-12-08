@@ -283,6 +283,12 @@ class ModelPairsTest(unittest.TestCase):
         self.assertEqual(second["differences"]["cached_tokens"], [5, 0])
         self.assertIn("output_sha256", second["differences"])
         self.assertEqual(outcome["timings"], {})
+        incomplete = self.report(1, 100)
+        del incomplete["cases"][0]["output_sha256"]
+        mixed = comparison([(cold, incomplete), (warm, cold)])["case"]
+        self.assertEqual(mixed["correctness"], "mismatch")
+        self.assertEqual([row["correctness"] for row in mixed["round_results"]],
+                         ["unverified_work", "mismatch"])
 
     def test_unmatched_or_missing_work_withholds_timing(self):
         original = self.report(1, 100)
