@@ -287,12 +287,15 @@ def cache_layout(runs):
     return {"status": "matched", "slots": slots[0]}
 
 
-def capture(argv, env, prefix, timeout, *, mode="fixed", continuation_prefix=None):
+def capture(argv, env, prefix, timeout, *, mode="fixed", continuation_prefix=None, trace_dflash2=False):
     dflash = mode == "dflash2"
     started = time.perf_counter()
     log_path = prefix.with_suffix(".stderr")
     if continuation_prefix is not None:
         env = {**env, "STRATA_DUMP_FIRST_LOGITS": str(prefix) + "-logits"}
+    if trace_dflash2:
+        trace_path = prefix.with_suffix(".spec-trace").resolve()
+        env = {**env, "STRATA_SPEC_TRACE": str(trace_path)}
     with launch(argv, env, log_path, timeout) as worker:
         for fields in worker.messages():
             if fields[0] == "READY":
@@ -316,6 +319,10 @@ def capture(argv, env, prefix, timeout, *, mode="fixed", continuation_prefix=Non
                 for name, prompt, keep, budget in ADAPTIVE_WORKLOADS:
                     run["cases"][name] = generation(worker, prompt, keep, budget=budget)
             run["batch"] = batch(worker)
+    if trace_dflash2:
+        if not trace_path.is_file() or trace_path.stat().st_size == 0:
+            raise RuntimeError(f"The worker did not produce a DFlash 2 trace at {trace_path}")
+        run["speculative_trace"] = trace_path.name
     run["expert_cache_slots"] = expert_cache_slots(log_path)
     return run
 
@@ -421,6 +428,8 @@ def main():
     cli.add_argument("--mode", choices=("fixed", "adaptive", "blocking-adaptive", "dflash2"), required=True)
     cli.add_argument("--trace-fixed-prefill", action="store_true",
                      help="record checkpoint and split-verifier phase logs for both fixed-prefill arms")
+    cli.add_argument("--trace-dflash2", action="store_true",
+                     help="record each arm's draft proposals and committed tokens for diagnostic comparison")
     cli.add_argument("--dflash-pack", type=Path)
     cli.add_argument("--dflash-vocab", type=Path)
     continuation = cli.add_mutually_exclusive_group()
@@ -438,6 +447,8 @@ def main():
     if dflash and not (args.dflash_pack.is_file() and args.dflash_vocab.is_file()):
         cli.error("DFlash 2 weights and vocabulary must be existing files")
     continuation_prefix = args.diagnostic_continuation_prefix or args.diagnostic_continuation_token
+    if args.trace_dflash2 and (not dflash or continuation_prefix is not None):
+        cli.error("--trace-dflash2 requires an unmodified DFlash 2 continuation workload")
     if continuation_prefix is not None:
         if not dflash or any(not 0 <= token < 2**31 for token in continuation_prefix):
             cli.error("the continuation diagnostic requires DFlash 2 and nonnegative 32-bit token IDs")
@@ -472,6 +483,9 @@ def main():
     if args.trace_fixed_prefill:
         env.update(STRATA_TRACE="1", STRATA_SPLIT_TIMING="1")
         data["diagnostic_only"] = True
+    if args.trace_dflash2:
+        data["diagnostic_only"] = True
+        data["trace_dflash2"] = True
     data["engine_env"] = {name: value for name, value in env.items() if name.startswith(("STRATA_", "CUDA_"))}
     options = [
         "--serve", "--native", str(args.model.resolve()), "--pack", str(args.pack.resolve()),
@@ -513,7 +527,7 @@ def main():
         for role in order:
             print(f"Round {index + 1}: {role}", flush=True)
             round_results[role] = capture(argv[role], env, args.results / f"{index + 1}-{role}", args.timeout, mode=args.mode,
-                                          continuation_prefix=continuation_prefix)
+                                          continuation_prefix=continuation_prefix, trace_dflash2=args.trace_dflash2)
         if input_files(args.model, args.pack, args.expert_profile) != data["input_files"]:
             raise RuntimeError("Flash-Next model, pack, or expert profile changed during the comparison")
         if draft_sources and {name: file_snapshot(path) for name, path in draft_sources.items()} != data["draft_inputs"]:

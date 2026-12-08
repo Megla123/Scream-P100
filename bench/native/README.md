@@ -23,6 +23,8 @@ Set `flash_prefill.dflash_capped_expert_profile` to an existing reduced expert p
 
 For a continuation correctness investigation, add `--diagnostic-continuation-prefix TOKEN TOKEN` to a direct `flash_prefill.py --mode dflash2` command. For another prefix length, repeat `--diagnostic-continuation-token TOKEN` for each shared leading token in order. The fixture runs the ordinary cold and warm requests, appends those IDs to the continuation prompt, and requests one greedy token. The output includes per-arm request records and first-window FP32 logits in files named `ROUND-ROLE-logits.N`, numbered from zero within each worker. The continuation row is `N=2`. This supplied prefix exercises prompt replay, so a matching next-token decision leaves the original speculative commit path to be checked separately. The diagnostic omits the normal correctness and timing comparison because token budget and work differ.
 
+Use `--trace-dflash2` to preserve the original continuation workload and capture proposal IDs, accepted prefix lengths, and committed tokens in an independent `ROUND-ROLE.spec-trace` file for each arm. This diagnostic excludes timings from performance qualification. Run it separately from the supplied-prefix probe.
+
 The Flash-Next layer tests record a natural `stop` with its actual token count. Comparisons still require matching tokens, finish reasons and work counts. The batch case stays inconclusive when either slot ends before decoding in a batch window.
 
 Each results directory contains `run.json` for the commands, exit codes and log paths, raw reports in the test directories, and `summary.json` for per-case medians and paired ratios. Preserve the whole results directory to keep the original telemetry and correctness evidence.

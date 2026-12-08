@@ -272,6 +272,23 @@ class FlashPrefillHarnessTest(unittest.TestCase):
         self.assertEqual(compare(pair)["warm"]["output_correctness"], "mismatch")
         self.assertEqual(compare(pair, control=True)["warm"]["output_correctness"], "variable_baseline")
 
+    def test_dflash_trace_retains_the_original_continuation_workload(self):
+        original_worker = WORKER.replace("12.0 1.0 length 0 0 4", "12.0 1.0 stop 2 5 4")
+        worker = original_worker.replace("import sys", """import os, sys
+from pathlib import Path
+Path(os.environ["STRATA_SPEC_TRACE"]).write_text("# request prompt 516 df2 1 spec 6")
+""")
+        with tempfile.TemporaryDirectory() as folder:
+            prefix = Path(folder) / "1-candidate"
+            args = [sys.executable, "-c", worker]
+            run = capture(args, {}, prefix, 5, mode="dflash2", trace_dflash2=True)
+            untraced = capture([sys.executable, "-c", original_worker], {}, prefix.with_name("control"), 5,
+                               mode="dflash2")
+            self.assertEqual(run["cases"].keys(), untraced["cases"].keys())
+            self.assertEqual(run["cases"]["continuation"]["tokens"], untraced["cases"]["continuation"]["tokens"])
+            self.assertEqual(run["speculative_trace"], "1-candidate.spec-trace")
+            self.assertTrue(prefix.with_suffix(".spec-trace").read_text())
+
     def test_dflash_continuation_probe_preserves_warmup_and_limits_generation(self):
         for prefix in ((17, 29), (17, 29, 31, 37)):
             with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as folder:
