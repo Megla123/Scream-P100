@@ -256,6 +256,7 @@ class FlashPrefillHarnessTest(unittest.TestCase):
         self.assertTrue(comparison["output_matches"])
         inactive = compare([(run, {**run, "draft_active": False})])["continuation"]
         self.assertEqual(inactive["correctness"], "draft_inactive")
+        self.assertEqual(inactive["output_correctness"], "exact")
         self.assertIsNone(inactive["work_counts"])
         candidate = {**run, "cases": {**run["cases"], "warm": {
             **run["cases"]["warm"], "drafts_accepted": 0, "drafts_offered": 0,
@@ -264,6 +265,12 @@ class FlashPrefillHarnessTest(unittest.TestCase):
         self.assertEqual(cases["cold"]["correctness"], "exact")
         self.assertEqual(cases["warm"]["correctness"], "draft_inactive")
         self.assertIsNone(cases["warm"]["work_counts"])
+        changed = {**candidate, "cases": {**candidate["cases"], "warm": {
+            **candidate["cases"]["warm"], "tokens": [999],
+        }}}
+        pair = [(run, changed)]
+        self.assertEqual(compare(pair)["warm"]["output_correctness"], "mismatch")
+        self.assertEqual(compare(pair, control=True)["warm"]["output_correctness"], "variable_baseline")
 
     def test_dflash_continuation_probe_preserves_warmup_and_limits_generation(self):
         worker = WORKER.replace("import sys", "import os, sys")

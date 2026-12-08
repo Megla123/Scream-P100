@@ -372,6 +372,10 @@ def compare(runs, *, control=False):
         same_candidate_work = all(work_counts(run, case) == counts for run in candidate)
         same_baseline_output = all(value[case] == reference for value in b_res)
         same_candidate_output = all(value[case] == reference for value in c_res)
+        if not same_baseline_output:
+            output_correctness = "variable_baseline"
+        else:
+            output_correctness = "exact" if same_candidate_output else "mismatch"
         if not active:
             correctness = "draft_inactive"
         elif not prefill_observed:
@@ -395,6 +399,7 @@ def compare(runs, *, control=False):
             reports[field] = timing_samples(field, samples)
         output = hashlib.sha256(json.dumps(reference, sort_keys=True).encode("utf-8")).hexdigest()
         comparisons[case] = {"correctness": correctness, "timings": reports,
+                             "output_correctness": output_correctness,
                              "work_counts": counts if active and prefill_observed and batch_observed
                              and same_baseline_work and same_candidate_work else None,
                              "response_signature": output, "output_matches": same_baseline_output and same_candidate_output}
