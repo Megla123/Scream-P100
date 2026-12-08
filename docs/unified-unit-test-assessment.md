@@ -25,6 +25,12 @@ Python branch coverage was 722 / 910 (79.3%) for configuration and 369 / 660
 (55.9%) for benchmark tooling. Function entry means the suite reached a function
 body. It can leave edge cases, cleanup paths, and error branches untested.
 
+A follow-up measurement after the paired benchmark review fixes covered
+355 of 442 statements (80.3%) and 139 of 184 branches (75.5%) in
+`bench/native/model_pairs.py`. It used the 64 native benchmark tests and 12
+HTTP parity tests with subprocess collection. The inventory above records
+the broader assessment snapshot.
+
 Python measurements use coverage.py with subprocess collection and the configuration
 and benchmark suites. Native measurements use GCC coverage counters on a dispatcher
 and stub module smoke test and three passing host fixtures for lookup, loop traversal,
