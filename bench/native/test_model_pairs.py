@@ -390,6 +390,34 @@ class ModelPairsTest(unittest.TestCase):
             compare_captures.assert_not_called()
             self.assertFalse((results / "report.json").exists())
 
+    def test_matching_captures_of_changed_requests_reject_the_round(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan_path = root / "plan.json"
+            requests = root / "requests.json"
+            requests.write_text("[]")
+            spec = {"argv": [sys.executable]}
+            plan_path.write_text(json.dumps({
+                "url": "http://127.0.0.1:54891", "model": "test", "devices": "GPU-test",
+                "requests": requests.name, "baseline": spec, "candidate": spec,
+            }))
+
+            @contextmanager
+            def fake_listener(*_):
+                yield 1, 0.5
+
+            def capture(options):
+                options.out.write_text(json.dumps({
+                    "cases": [{"name": "case", "request_sha256": "changed-request"}],
+                }))
+
+            with (patch("model_pairs.listener", fake_listener), patch("model_pairs.output", return_value="GPU"),
+                  patch("model_pairs.parity.request_sequence", return_value=[("case", {"stream": True})]),
+                  patch("model_pairs.parity.capture", capture), patch("model_pairs.parity.compare") as compare_captures):
+                with self.assertRaisesRegex(RuntimeError, "requests differ from the benchmark plan"):
+                    main([str(plan_path), str(root / "results"), "--rounds", "2"])
+            compare_captures.assert_not_called()
+
     def test_group_throughput_requires_matching_outputs_and_counts(self):
         def group(elapsed, digest="known"):
             report = self.report(elapsed, 100, digest)
