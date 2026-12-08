@@ -22,7 +22,8 @@ class ModelPairsTest(unittest.TestCase):
             baseline = root / "main/q4e"
             candidate = root / "candidate/bin/q4e"
             paths = (baseline, candidate.parent.parent / "scream-p100", candidate.parent.parent / "native/q4e.so",
-                     adapter / ".venv/bin/python", adapter / "serve/server.py", root / "tokenizer/vocab.json",
+                     adapter / ".venv/bin/python", adapter / "serve/server.py",
+                     adapter / "tools/strata_tokenizer.py", root / "tokenizer/vocab.json",
                      root / "encoder", root / "mmproj.gguf", root / "image.png", root / "SHA256SUMS")
             for path in paths:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,7 +54,7 @@ class ModelPairsTest(unittest.TestCase):
             baseline_hashes = launch_artifacts(plan["baseline"])
             self.assertTrue({str(path) for path in paths[3:] if path.name != "image.png"} <= baseline_hashes.keys())
             self.assertIn("run.sh", {Path(path).name for path in baseline_hashes})
-            (adapter / "serve/server.py").write_text("changed")
+            (adapter / "tools/strata_tokenizer.py").write_text("changed")
             self.assertNotEqual(baseline_hashes, launch_artifacts(plan["baseline"]))
             profile.write_text(json.dumps({**cfg, "args": [], "args_written": ["--vision"]}))
             result = subprocess.run(argv, capture_output=True, text=True, timeout=10)

@@ -62,7 +62,8 @@ def main():
     worker_cwd = Path(config.get("cwd") or ".")
     tokenizer = worker_cwd / config["tokenizer"]
     artifacts = [repo / "run.sh", adapter / ".venv/bin/python", adapter / "serve/server.py", tokenizer / "vocab.json"]
-    for directory in (adapter / "serve", adapter / "strata_control"):
+    artifacts.extend(adapter.glob("*.py"))
+    for directory in (adapter / "serve", adapter / "strata_control", adapter / "tools"):
         artifacts.extend(directory.rglob("*.py"))
     artifacts.extend(path for path in tokenizer.iterdir() if path.is_file())
     if (adapter / "requirements.txt").is_file():
