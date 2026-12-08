@@ -15,7 +15,7 @@ from model_pairs import (assert_unbound, comparison, environment_fingerprint, gr
 
 
 class ModelPairsTest(unittest.TestCase):
-    def test_qwen4_vision_plan_pins_the_adapter_and_checks_effective_arguments(self):
+    def test_qwen4_plans_pin_the_adapter_and_effective_draft_vocabulary(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             adapter = root / "strata"
@@ -33,10 +33,16 @@ class ModelPairsTest(unittest.TestCase):
             (candidate.parent.parent / "scream-native.path").write_text("native\n")
             pins = root / "source-pins.json"
             pins.write_text(json.dumps({"scream_main": "main-revision", "unified": "candidate-revision"}))
+            draft_vocab = adapter / "runtime/draft.bin"
+            draft_vocab.parent.mkdir()
+            draft_vocab_target = root / "draft-vocabulary.bin"
+            draft_vocab_target.write_bytes(b"draft vocabulary")
+            draft_vocab.symlink_to(draft_vocab_target)
             profile = root / "profile.json"
             cfg = {"family": "qwen4", "exe": str(baseline), "tokenizer": str(root / "tokenizer"),
                    "vision": {"exe": str(root / "encoder"), "mmproj": str(root / "mmproj.gguf"), "model": "main.gguf"},
-                   "args": ["--vision"], "args_written": []}
+                   "cwd": "runtime", "args": ["--vision", "--draft-vocab", "unused.bin"],
+                   "user_args": ["--draft-vocab", draft_vocab.name], "args_written": []}
             profile.write_text(json.dumps(cfg))
             argv = [sys.executable, str(Path(__file__).with_name("make_qwen4_plans.py")), str(root / "plans"),
                     "--config", str(profile), "--worker", str(candidate), "--data", str(root), "--strata", str(adapter),
@@ -50,6 +56,19 @@ class ModelPairsTest(unittest.TestCase):
             for concurrency in (2, 4):
                 batch = json.loads((root / f"plans/fresh-{concurrency}-plan.json").read_text())
                 self.assertIs(batch["require_active_drafts"], True)
+            draft_hashes = {side: launch_artifacts(batch[side]) for side in ("baseline", "candidate")}
+            for hashes in draft_hashes.values():
+                self.assertIn(str(draft_vocab_target), hashes)
+            draft_vocab_target.write_bytes(b"different draft vocabulary")
+            for side, hashes in draft_hashes.items():
+                self.assertNotEqual(hashes[str(draft_vocab_target)],
+                                    launch_artifacts(batch[side])[str(draft_vocab_target)])
+            replacement_vocab = root / "replacement.bin"
+            replacement_vocab.write_bytes(b"different draft vocabulary")
+            draft_vocab.unlink()
+            draft_vocab.symlink_to(replacement_vocab)
+            for side in draft_hashes:
+                self.assertIn(str(replacement_vocab), launch_artifacts(batch[side]))
             for name in ("vision", "long-read", "warm-prefix"):
                 cases = json.loads((root / f"plans/{name}.json").read_text())
                 for case in cases:

@@ -44,16 +44,17 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("port must be in the range 1–65535")
     adapter = args.strata.resolve()
-    image_type = mimetypes.guess_type(args.image.name)[0] if args.image else None
-    if args.image:
-        vision = config.get("vision")
-        worker_args = config.get("args", [])
-        user_args_path = adapter / "strata_control/user_args.py"
+    worker_args = config.get("args", [])
+    user_args_path = adapter / "strata_control/user_args.py"
+    if args.image or expected == "q4e":
         if user_args_path.is_file():
             user_args = runpy.run_path(str(user_args_path))
             worker_args = user_args["merge"](worker_args, user_args["capture"](config))
         else:
             worker_args = [*worker_args, *config.get("user_args", [])]
+    image_type = mimetypes.guess_type(args.image.name)[0] if args.image else None
+    if args.image:
+        vision = config.get("vision")
         if (not isinstance(vision, dict)
                 or not all(isinstance(vision.get(key), str) and vision[key].strip()
                            for key in ("exe", "mmproj", "model"))
@@ -75,7 +76,15 @@ def main():
     if args.model_checksums:
         artifacts.append(args.model_checksums)
     try:
-        artifact_paths = sorted({str(path.resolve(strict=True)) for path in artifacts})
+        artifact_paths = {str(path.resolve(strict=True)) for path in artifacts}
+        if expected == "q4e" and "--draft-vocab" in worker_args:
+            draft_vocab_index = max(i for i, flag in enumerate(worker_args) if flag == "--draft-vocab") + 1
+            if draft_vocab_index == len(worker_args) or not worker_args[draft_vocab_index]:
+                parser.error("--draft-vocab in the run file requires a path")
+            draft_vocab = adapter / worker_cwd / worker_args[draft_vocab_index]
+            draft_vocab.resolve(strict=True)
+            # Preserve a symlink in the run file so every round resolves the same path as Q4E.
+            artifact_paths.add(str(draft_vocab))
     except OSError as error:
         parser.error(str(error))
     source_pins = json.loads(args.source_pins.read_text()) if args.source_pins else {}
@@ -113,7 +122,7 @@ def main():
             "--port", str(args.port), "--strata", str(args.strata.resolve()),
             "--config", str(out / (name + ".json")),
         ], "env": {"STRATA_KEEP_LEFTOVERS": "1", "XDG_STATE_HOME": str(out / "state")},
-            "artifacts": artifact_paths}
+            "artifacts": sorted(artifact_paths)}
     workloads = [("fresh", 1), ("fresh", 2), ("fresh", 4), ("long-read", 1), ("warm-prefix", 1)]
     if args.image:
         workloads.append(("vision", 1))
