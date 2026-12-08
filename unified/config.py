@@ -11,7 +11,7 @@ from config_names import (DEFAULT_ENVIRONMENT_PREFIX, ENV_NAME, FLAG, LEGACY_LAU
                           inherited_environment, launcher_environment, naming_controls, normalize_map, select_name,
                           setting_env, setting_flag)
 from runtime_settings import FLOAT32_MAX
-from worker_option_names import canonicalize_options
+from worker_option_names import canonicalize_options, option_names
 
 BACKENDS = ("ink2_v1", "strata-inkling", "strata", "strata-split", "q4e")
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
@@ -517,7 +517,7 @@ def apply_native_precedence(values, bindings, ranks, run_config, saved_rank, use
             env[key] = None
 
 
-def promote_user_options(layers, backend, sampler_flags):
+def promote_user_options(layers, backend, sampler_flags, unified_names):
     # Saved user_args is an array replacement. Only the highest source supplying that array wins.
     # Hoist conflicting options into that source so arg serialization cannot reorder their precedence.
     options = {flag for layer in layers for flag in layer.get("engine_options", {})}
@@ -526,6 +526,9 @@ def promote_user_options(layers, backend, sampler_flags):
             if options.intersection(equivalents):
                 options.update(equivalents)
     options = (options | set(sampler_flags)) - PROTECTED_WORKER_FLAGS
+    canonical = {name: names[0] for worker, names in option_names(backend).items()
+                 for name in (*names, worker)
+                 if unified_names and names[0] in options}
     for index in reversed(range(len(layers))):
         layer = layers[index]
         nested = layer.get("strata_settings", {})
@@ -534,13 +537,14 @@ def promote_user_options(layers, backend, sampler_flags):
         args = normalize_strata_args(nested["user_args"], "user_args")
         promoted = {}
         for i, flag in enumerate(args):
-            if flag not in options:
+            target = canonical.get(flag, flag)
+            if target not in options:
                 continue
             end = next((j for j in range(i + 1, len(args)) if FLAG.fullmatch(args[j])), len(args))
             value = args[i + 1:end] or True
-            promoted.setdefault(flag, []).append(value)
+            promoted.setdefault(target, []).append(value)
         if promoted:
-            promoted = {key: values[-1] if key in sampler_flags or any(key in group for group in INKLING_EQUIVALENTS)
+            promoted = {key: values[-1] if key in sampler_flags or key in canonical or any(key in group for group in INKLING_EQUIVALENTS)
                         else values[0] if len(values) == 1 else values for key, values in promoted.items()}
             layers[index] = merge({"engine_options": promoted}, layer)
         return
@@ -603,7 +607,7 @@ def resolve(document, cli, environ, *, config_defaults=None, sources=None, run_c
     native_inkling = values["backend"] == "strata-inkling" and values["mode"] == "native"
     if is_strata:
         sampler_flags = STRATA_SAMPLING_FLAGS if native_layer else {"--temp"} if native_inkling else ()
-        promote_user_options(layers, values["backend"], sampler_flags)
+        promote_user_options(layers, values["backend"], sampler_flags, unified_names)
     named_layer_sampling = [mapping(layer.get("sampling", {}), "sampling") for layer in layers] if native_layer else []
     normalize_layer_sampling = any(named_layer_sampling)
     named_temperature = any("temperature" in layer for layer in named_layer_sampling)

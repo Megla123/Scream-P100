@@ -5,6 +5,7 @@ from base64 import b64encode
 import mimetypes
 import json
 from pathlib import Path
+import runpy
 
 from make_model_workloads import request, write
 from model_pairs import unified_worker_artifacts
@@ -21,6 +22,8 @@ def main():
     parser.add_argument("--devices", required=True, help="the two GPU UUIDs in worker order")
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--image", type=Path, help="optional image for a vision-enabled Qwen4 profile")
+    parser.add_argument("--source-pins", type=Path, help="JSON mapping of source names to exact revisions")
+    parser.add_argument("--model-checksums", type=Path, help="verified model shard SHA-256 manifest")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text())
@@ -38,17 +41,41 @@ def main():
         parser.error(f"select a Unified bin/{expected} dispatcher alias with its native module installed")
     if not 1 <= args.port <= 65535:
         parser.error("port must be in the range 1–65535")
+    adapter = args.strata.resolve()
     image_type = mimetypes.guess_type(args.image.name)[0] if args.image else None
     if args.image:
         vision = config.get("vision")
-        worker_args = config.get("args_written", config.get("args", []))
+        worker_args = config.get("args", [])
+        user_args_path = adapter / "strata_control/user_args.py"
+        if user_args_path.is_file():
+            user_args = runpy.run_path(str(user_args_path))
+            worker_args = user_args["merge"](worker_args, user_args["capture"](config))
+        else:
+            worker_args = [*worker_args, *config.get("user_args", [])]
         if (not isinstance(vision, dict)
                 or not all(isinstance(vision.get(key), str) and vision[key].strip()
                            for key in ("exe", "mmproj", "model"))
-                or "--vision" not in worker_args and "--vision" not in config.get("user_args", [])
+                or "--vision" not in worker_args
                 or image_type not in {"image/jpeg", "image/png"}):
             parser.error("--image requires a Qwen4 profile with --vision, a projector, and a JPEG or PNG")
     repo = Path(__file__).resolve().parents[2]
+    worker_cwd = Path(config.get("cwd") or ".")
+    tokenizer = worker_cwd / config["tokenizer"]
+    artifacts = [repo / "run.sh", adapter / ".venv/bin/python", adapter / "serve/server.py", tokenizer / "vocab.json"]
+    for directory in (adapter / "serve", adapter / "strata_control"):
+        artifacts.extend(directory.rglob("*.py"))
+    artifacts.extend(path for path in tokenizer.iterdir() if path.is_file())
+    if (adapter / "requirements.txt").is_file():
+        artifacts.append(adapter / "requirements.txt")
+    if vision := config.get("vision"):
+        artifacts.extend(worker_cwd / vision[key] for key in ("exe", "mmproj"))
+    if args.model_checksums:
+        artifacts.append(args.model_checksums)
+    try:
+        artifact_paths = sorted({str(path.resolve(strict=True)) for path in artifacts})
+    except OSError as error:
+        parser.error(str(error))
+    source_pins = json.loads(args.source_pins.read_text()) if args.source_pins else {}
     out = args.directory.resolve()
     out.mkdir(parents=True)
     write(out, "original", config)
@@ -79,14 +106,15 @@ def main():
             "bash", str(repo / "run.sh"), str(args.data.resolve()),
             "--port", str(args.port), "--strata", str(args.strata.resolve()),
             "--config", str(out / (name + ".json")),
-        ], "env": {"STRATA_KEEP_LEFTOVERS": "1", "XDG_STATE_HOME": str(out / "state")}}
+        ], "env": {"STRATA_KEEP_LEFTOVERS": "1", "XDG_STATE_HOME": str(out / "state")},
+            "artifacts": artifact_paths}
     workloads = [("fresh", 1), ("fresh", 2), ("fresh", 4), ("long-read", 1), ("warm-prefix", 1)]
     if args.image:
         workloads.append(("vision", 1))
     for workload, concurrency in workloads:
         write(out, f"{workload}-{concurrency}-plan", {
             **specs, "url": url, "model": args.model, "devices": args.devices,
-            "requests": workload + ".json", "concurrency": concurrency, "worker_only": True,
+            "requests": workload + ".json", "concurrency": concurrency, "worker_only": True, "source_pins": source_pins,
         })
 
 

@@ -219,7 +219,8 @@ Qwen4 adapter, weights, worker arguments, and GPU order.
 python3 bench/native/make_qwen4_plans.py /tmp/qwen4-q4e-plans \
   --config /path/to/q4e/profile.json --worker /path/to/unified/bin/q4e \
   --data /path/to/q4e --strata /path/to/strata \
-  --model Qwen4-35B-A3B --devices GPU-first-uuid,GPU-second-uuid
+  --model Qwen4-35B-A3B --devices GPU-first-uuid,GPU-second-uuid \
+  --source-pins /path/to/build-revisions.json --model-checksums /path/to/SHA256SUMS
 
 python3 bench/native/model_pairs.py /tmp/qwen4-q4e-plans/fresh-4-plan.json \
   /tmp/qwen4-q4e-control --control --rounds 4
@@ -237,4 +238,7 @@ completion throughput. Treat work-count or output differences as diagnostic.
 The published Qwen4 profiles call for two 16 GB P100s and 64 GB of host RAM.
 Record any reduced context or slot settings as a separate test profile.
 Keep both arms and the standalone control on that same profile, and record
-the weights and projector checksums with the reports.
+the weights and projector checksums with the reports. Use a verified shard
+manifest with `--model-checksums`. Pass the exact source revisions as a JSON
+object with `--source-pins`. The plans also fingerprint the adapter,
+launcher, tokenizer, and configured projector.

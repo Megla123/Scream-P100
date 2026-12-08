@@ -15,6 +15,45 @@ from model_pairs import (assert_unbound, comparison, environment_fingerprint, gr
 
 
 class ModelPairsTest(unittest.TestCase):
+    def test_qwen4_vision_plan_pins_the_adapter_and_checks_effective_arguments(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            adapter = root / "strata"
+            baseline = root / "main/q4e"
+            candidate = root / "candidate/bin/q4e"
+            paths = (baseline, candidate.parent.parent / "scream-p100", candidate.parent.parent / "native/q4e.so",
+                     adapter / ".venv/bin/python", adapter / "serve/server.py", root / "tokenizer/vocab.json",
+                     root / "encoder", root / "mmproj.gguf", root / "image.png", root / "SHA256SUMS")
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(path.name)
+            candidate.parent.mkdir()
+            candidate.symlink_to("../scream-p100")
+            (candidate.parent.parent / "scream-native.path").write_text("native\n")
+            pins = root / "source-pins.json"
+            pins.write_text(json.dumps({"scream_main": "main-revision", "unified": "candidate-revision"}))
+            profile = root / "profile.json"
+            cfg = {"family": "qwen4", "exe": str(baseline), "tokenizer": str(root / "tokenizer"),
+                   "vision": {"exe": str(root / "encoder"), "mmproj": str(root / "mmproj.gguf"), "model": "main.gguf"},
+                   "args": ["--vision"], "args_written": []}
+            profile.write_text(json.dumps(cfg))
+            argv = [sys.executable, str(Path(__file__).with_name("make_qwen4_plans.py")), str(root / "plans"),
+                    "--config", str(profile), "--worker", str(candidate), "--data", str(root), "--strata", str(adapter),
+                    "--model", "qwen4", "--devices", "GPU-first,GPU-second", "--image", str(root / "image.png"),
+                    "--source-pins", str(pins), "--model-checksums", str(root / "SHA256SUMS")]
+            subprocess.run(argv, check=True, capture_output=True, text=True, timeout=10)
+            plan = json.loads((root / "plans/vision-1-plan.json").read_text())
+            self.assertEqual(plan["source_pins"]["scream_main"], "main-revision")
+            baseline_hashes = launch_artifacts(plan["baseline"])
+            self.assertTrue({str(path) for path in paths[3:] if path.name != "image.png"} <= baseline_hashes.keys())
+            self.assertIn("run.sh", {Path(path).name for path in baseline_hashes})
+            (adapter / "serve/server.py").write_text("changed")
+            self.assertNotEqual(baseline_hashes, launch_artifacts(plan["baseline"]))
+            profile.write_text(json.dumps({**cfg, "args": [], "args_written": ["--vision"]}))
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires a Qwen4 profile with --vision", result.stderr)
+
     def test_throughput_and_latency_use_opposite_win_directions(self):
         samples = [(10, 12), (10, 11), (10, 10)]
         throughput = paired_timing("decode_tokens_per_s", samples)

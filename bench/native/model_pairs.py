@@ -246,7 +246,7 @@ def group_comparison(runs, cases):
 def workload_contract(plan, control, baseline_artifacts=None):
     """Fingerprint effective launch settings independently of the candidate executable path."""
     settings = {key: value for key, value in plan.items()
-                if key not in {"requests", "token_file", "candidate"}}
+                if key not in {"requests", "token_file", "candidate", "source_pins"}}
     settings["authorization"] = plan.get("token_file") is not None
     devices = plan.get("devices")
     settings["effective_engine_environment"] = {
@@ -405,6 +405,11 @@ def main(argv=None):
     if args.rounds != 1 and args.single_pair_diagnostic:
         cli.error("--single-pair-diagnostic requires --rounds 1")
     plan = parity.read_json(args.plan)
+    source_pins = plan.get("source_pins")
+    if source_pins is None:
+        source_pins = parity.read_json(HERE / "source-pins.json")
+    elif not isinstance(source_pins, dict) or not all(isinstance(value, str) for value in source_pins.values()):
+        cli.error("source_pins must map source names to revision strings")
     plan_worker_only = plan.get("worker_only", False)
     if not isinstance(plan_worker_only, bool):
         cli.error("worker_only in the model plan must be a boolean")
@@ -429,7 +434,7 @@ def main(argv=None):
         "workload_contract_version": 2,
         "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
         "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
-        "requests_sha256": sha256(requests), "source_pins": parity.read_json(HERE / "source-pins.json"),
+        "requests_sha256": sha256(requests), "source_pins": source_pins,
         "control": args.control, "worker_only": worker_only, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
         "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
         "artifacts_sha256": artifacts,

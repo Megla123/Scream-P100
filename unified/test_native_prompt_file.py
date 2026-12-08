@@ -87,6 +87,13 @@ class NativePromptFileTest(unittest.TestCase):
         settings, _ = resolve(document, {"legacy_name_precedence": "legacy"}, {}, unified_names=True)
         self.assertEqual(settings["engine_options"], {"--concurrent-requests": 3})
 
+    def test_higher_priority_adapter_args_override_a_canonical_vision_pack(self):
+        document = {"settings": {"backend": "strata-inkling", "engine_options": {"vision_pack": "old.pack"}}}
+        settings, _ = resolve(document, {"strata_settings": {"user_args": ["--vision", "new.pack"]}}, {},
+                              unified_names=True)
+        self.assertEqual(translate_options(settings["engine_options"], "strata-inkling"),
+                         {"--vision": ["new.pack"]})
+
 
     def test_bare_greedy_flags_keep_the_worker_operand_shape(self):
         for backend, tail, expected in (
