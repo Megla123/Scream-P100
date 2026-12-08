@@ -812,6 +812,28 @@ External MTP runtime directory for layer or tensor split.
 - **Valid values** External MTP runtime directory for layer or tensor split. Q4E uses its model’s embedded draft layer.
 - **Legacy names and notes** --mtp-runtime-directory · Legacy: --mtp.
 
+### `engine_options.vision`
+
+Enable image input in the worker protocol.
+
+- **JSON paths** `settings.engine_options.vision, profiles.<profile>.settings.engine_options.vision`
+- **Command line** `--set 'engine_options.vision=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__VISION`
+- **Valid values** Boolean. Q4E HTTP serving and Strata layer or tensor split use a switch. For HTTP, supply the encoder through strata_settings.vision or the upstream profile.
+- **Legacy names and notes** --vision
+- **Related settings** `engine_options.vision_pack, strata_settings.vision`
+
+### `engine_options.vision_pack`
+
+Set the Strata Inkling worker’s vision pack.
+
+- **JSON paths** `settings.engine_options.vision_pack, profiles.<profile>.settings.engine_options.vision_pack`
+- **Command line** `--set 'engine_options.vision_pack=JSON'`
+- **Environment** `SP100_ENGINE_OPTIONS__VISION_PACK`
+- **Valid values** Path to the worker’s vision pack. Use strata_settings.vision for an external HTTP projector.
+- **Legacy names and notes** --vision-pack · Legacy: Strata Inkling --vision PATH.
+- **Related settings** `engine_options.vision, strata_settings.vision`
+
 ### `engine_options.q4e_prompt_file`
 
 JSON input to Q4E’s direct diagnostic runner.

@@ -49,3 +49,15 @@ class BackendSettingsTest(unittest.TestCase):
                 self.assertEqual(settings["env"], {})
                 self.assertEqual(ignored, {name.upper()})
                 self.assertIn(f"strata-split (serve) does not use env.{name}", log.getvalue())
+
+    def test_image_switch_and_inkling_vision_pack_use_different_values(self):
+        for backend in ("q4e", "strata", "strata-split"):
+            with self.subTest(backend=backend):
+                active, _ = self.prepare(backend=backend, engine_options={"vision": True})
+                self.assertTrue(active["engine_options"]["--vision"])
+                with self.assertRaisesRegex(ValueError, r"engine_options.vision must be true or false"):
+                    self.prepare(backend=backend, engine_options={"vision": "vision.pack"})
+        active, _ = self.prepare(backend="strata-inkling", engine_options={"vision_pack": "/data/vision.pack"})
+        self.assertEqual(active["engine_options"]["--vision-pack"], "/data/vision.pack")
+        with self.assertRaisesRegex(ValueError, r"engine_options.vision_pack must be nonempty text"):
+            self.prepare(backend="strata-inkling", engine_options={"vision_pack": True})

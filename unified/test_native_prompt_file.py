@@ -51,8 +51,8 @@ class NativePromptFileTest(unittest.TestCase):
         cases = [
             ("ink2_v1", {"--gen": 9, "--dump": "layers", "--mtp": "draft.gguf"},
              {"--gen": 9, "--dump": "layers", "--mtp": "draft.gguf"}),
-            ("strata-inkling", {"--slots": 4, "--kv-dtype": "fp8", "--gen": 8},
-             {"--parallel": 4, "--kv": "fp8", "--gen": 8}),
+            ("strata-inkling", {"--slots": 4, "--kv-dtype": "fp8", "--gen": 8, "--vision": "vision.pack"},
+             {"--parallel": 4, "--kv": "fp8", "--gen": 8, "--vision": "vision.pack"}),
             ("strata", {"--batch": 2, "--greedy": True, "--mtp-draft-vocab": "draft.bin"},
              {"--batch": 2, "--greedy": True, "--mtp-draft-vocab": "draft.bin"}),
             ("strata-split", {"--batch": 4, "--mtp": "mtp"},

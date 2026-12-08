@@ -525,6 +525,25 @@
         2147483647
       ]
     },
+    "engine_options.vision": {
+      "backends": [
+        "q4e",
+        "strata",
+        "strata-split"
+      ],
+      "boolean": true,
+      "rules": {
+        "q4e": {
+          "mode": "serve"
+        }
+      }
+    },
+    "engine_options.vision_pack": {
+      "backends": [
+        "strata-inkling"
+      ],
+      "string": true
+    },
     "engine_options.q4e_prompt_file": {
       "backends": [
         "q4e"

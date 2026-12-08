@@ -234,5 +234,7 @@ paired image workload.
 Use the model ID exposed by the adapter. The harness alternates launch order
 and reports exact output and work parity, streaming latency, and aggregate
 completion throughput. Treat work-count or output differences as diagnostic.
-Full-model runs require the Qwen4 weights, two supported GPUs, and enough
-host RAM for the upstream profile.
+The published Qwen4 profiles call for two 16 GB P100s and 64 GB of host RAM.
+Record any reduced context or slot settings as a separate test profile.
+Keep both arms and the standalone control on that same profile, and record
+the weights and projector checksums with the reports.

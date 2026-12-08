@@ -23,6 +23,8 @@ def unused(rule, backend, mode):
 
 
 def validate_value(name, value, rule, target):
+    if rule.get("string") and (not isinstance(value, str) or not value.strip() or "\0" in value):
+        raise ValueError(f"{target}: {name} must be nonempty text")
     if "integer" in rule:
         low, high = rule["integer"]
         if not ((type(value) is int or isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value))
@@ -67,7 +69,7 @@ def prepare_launch(settings, defaults, occurrences):
             if rule.get("boolean") and type(value) is not bool:
                 raise ValueError(f"{target}: {name} must be true or false")
             for operands in occurrences(value):
-                if {"integer", "choices", "fraction", "minimum", "rope_scale"} & rule.keys():
+                if {"integer", "choices", "fraction", "minimum", "rope_scale", "string"} & rule.keys():
                     validate_value(name, operands[0] if len(operands) == 1 else None, rule, target)
         else:
             validate_value(name, value, rule, target)

@@ -1370,6 +1370,19 @@
         "Legacy: --mtp."
       ]
     },
+    "engine_options.vision": {
+      "kind": "setting",
+      "summary": "Enable image input in the worker protocol.",
+      "values": "Boolean. Q4E HTTP serving and Strata layer or tensor split use a switch. For HTTP, supply the encoder through strata_settings.vision or the upstream profile.",
+      "related": ["engine_options.vision_pack", "strata_settings.vision"]
+    },
+    "engine_options.vision_pack": {
+      "kind": "setting",
+      "summary": "Set the Strata Inkling worker’s vision pack.",
+      "values": "Path to the worker’s vision pack. Use strata_settings.vision for an external HTTP projector.",
+      "aliases": ["Legacy: Strata Inkling --vision PATH."],
+      "related": ["engine_options.vision", "strata_settings.vision"]
+    },
     "engine_options.q4e_prompt_file": {
       "kind": "setting",
       "summary": "JSON input to Q4E’s direct diagnostic runner.",

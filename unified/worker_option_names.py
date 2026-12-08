@@ -18,6 +18,7 @@ WORKER_FLAGS = {
         "--draft-model-file": ("--draft-model-file", "--dspark"),
         "--benchmark-new-tokens": ("--benchmark-new-tokens", "--gen"),
         "--prompt-ids": ("--benchmark-prompt-ids", "--prompt-ids"),
+        "--vision": ("--vision-pack", "--vision"),
     },
     "strata": {
         "--batch": (*SLOTS, "--slots"),
