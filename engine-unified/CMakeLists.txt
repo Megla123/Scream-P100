@@ -184,6 +184,10 @@ function(scream_native_backend name library entry)
   set_target_properties(${_target} PROPERTIES PREFIX "" OUTPUT_NAME "${name}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/native" CUDA_RUNTIME_LIBRARY Shared)
   install(FILES "$<TARGET_FILE:${_target}>" DESTINATION "${_runtime}/native" COMPONENT scream-runtime)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(CODE "file(RPATH_REMOVE FILE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_runtime}/native/$<TARGET_FILE_NAME:${_target}>\")"
+      COMPONENT scream-runtime)
+  endif()
   add_dependencies(scream-p100 ${_target})
 endfunction()
 scream_native_backend(ink2_v1 scream_megla scream_ink2_v1_main)
