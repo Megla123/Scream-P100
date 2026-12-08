@@ -87,17 +87,20 @@ def main():
     text = ("The inventory contains six boxes, each holding four numbered envelopes. "
             "Record the labels and check the totals before moving the boxes.\n") * 180
     long_prompt = text + "Summarize the instructions."
-    write(out, "long-read", [request("long_read", long_prompt, 96, stream=True)])
+    # Leave room for an answer on short completion budgets. The fresh matrix
+    # retains the adapter default so it also exercises sustained reasoning.
+    short_answer = {"reasoning_budget_tokens": 32}
+    write(out, "long-read", [request("long_read", long_prompt, 96, stream=True, **short_answer)])
     write(out, "warm-prefix", [
-        request("prefix_seed", long_prompt, 96, stream=True),
-        request("prefix_extension", long_prompt + " Include a reminder about labels.", 96, stream=True),
+        request("prefix_seed", long_prompt, 96, stream=True, **short_answer),
+        request("prefix_extension", long_prompt + " Include a reminder about labels.", 96, stream=True, **short_answer),
     ])
     if args.image:
         image = b64encode(args.image.read_bytes()).decode("ascii")
         write(out, "vision", [request("vision", [
             {"type": "text", "text": "Describe what is shown in the image."},
             {"type": "image_url", "image_url": {"url": f"data:{image_type};base64,{image}"}},
-        ], 96, stream=True)])
+        ], 96, stream=True, **short_answer)])
 
     url = f"http://127.0.0.1:{args.port}"
     specs = {}

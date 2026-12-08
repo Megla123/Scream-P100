@@ -44,6 +44,12 @@ class ModelPairsTest(unittest.TestCase):
             subprocess.run(argv, check=True, capture_output=True, text=True, timeout=10)
             plan = json.loads((root / "plans/vision-1-plan.json").read_text())
             self.assertEqual(plan["source_pins"]["scream_main"], "main-revision")
+            for name in ("vision", "long-read", "warm-prefix"):
+                cases = json.loads((root / f"plans/{name}.json").read_text())
+                for case in cases:
+                    self.assertLess(case["request"]["reasoning_budget_tokens"], case["request"]["max_tokens"])
+            fresh = json.loads((root / "plans/fresh.json").read_text())
+            self.assertNotIn("reasoning_budget_tokens", fresh[0]["request"])
             baseline_hashes = launch_artifacts(plan["baseline"])
             self.assertTrue({str(path) for path in paths[3:] if path.name != "image.png"} <= baseline_hashes.keys())
             self.assertIn("run.sh", {Path(path).name for path in baseline_hashes})
