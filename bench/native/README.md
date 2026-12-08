@@ -333,3 +333,19 @@ small allowlist of numeric and boolean settings. Supply benchmark
 authentication using the template's `token_file` path or the adapter's
 inherited environment. Keep generated launch and run files private because
 they can contain local paths and tuning values.
+
+### Strata Inkling handoff telemetry
+
+For Inkling parity runs that promote a solo request into a batch slot, apply
+[strata-draft-handoff-telemetry.patch](strata-draft-handoff-telemetry.patch) to a
+separate copy of the benchmark adapter. The patch is for Strata `b28ca95` with
+`serve/server_parts/core.py` SHA-256
+`4062c1675ed3b9454238d61c44506b4d8f9203420ba6f1e8713da4f4b27bfb28`.
+
+```bash
+patch --batch --fuzz=0 -d /path/to/benchmark-strata -p1 \
+  < bench/native/strata-draft-handoff-telemetry.patch
+```
+
+Use the same patched adapter on both arms. Compare the native admission order,
+slot, cache reuse and promotion boundary before interpreting paired timing.
