@@ -235,6 +235,14 @@ patch --batch --fuzz=0 -d /path/to/benchmark-strata -p1 \
 
 Pass that adapter copy as `--strata` for the standalone controls and paired runs.
 
+Q4E's live batch planner updates its cost estimates from verifier timings.
+Use `Q4E_BATCH_PROF=1` in a separate diagnostic build to compare window
+plans and actual draft work. Apply the
+[planner trace patch](q4e-planner-trace.patch) to the diagnostic source copy
+to make `planned at` report the selected plan's cost, including any draft
+chain steps. Older traces report the cost of the realized row count after
+verification, when the timing model may already have changed.
+
 ```bash
 python3 bench/native/make_qwen4_plans.py /tmp/qwen4-q4e-plans \
   --config /path/to/q4e/profile.json --worker /path/to/unified/bin/q4e \
