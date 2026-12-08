@@ -234,6 +234,10 @@ Repeat for fresh loads of 1 and 2 concurrent requests, the long-read plan, and t
 Then generate plans for the split profile with `bin/strata-split-2`. For a
 vision-enabled Q4E or split profile, pass `--image /path/to/image.jpg` to add a
 paired image workload.
+Pillow is an optional recipe dependency for vision serving. Install it in the
+adapter's Python environment when a test needs EXIF orientation correction or
+image conversion for a format the projector cannot read directly. Use the same
+adapter environment for both arms. Text-only measurements do not need Pillow.
 Use the model ID exposed by the adapter. The harness alternates launch order
 and reports exact output and work parity, streaming latency, and aggregate
 completion throughput. Treat work-count or output differences as diagnostic.
