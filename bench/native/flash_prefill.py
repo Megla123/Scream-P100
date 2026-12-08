@@ -414,12 +414,16 @@ def main():
     cli.add_argument("--rounds", type=int, default=5)
     cli.add_argument("--timeout", type=int, default=480)
     cli.add_argument("--mode", choices=("fixed", "adaptive", "blocking-adaptive", "dflash2"), required=True)
+    cli.add_argument("--trace-fixed-prefill", action="store_true",
+                     help="record checkpoint and split-verifier phase logs for both fixed-prefill arms")
     cli.add_argument("--dflash-pack", type=Path)
     cli.add_argument("--dflash-vocab", type=Path)
     cli.add_argument("--diagnostic-continuation-prefix", nargs=2, type=int, metavar="TOKEN",
                      help="append two token IDs and record one greedy continuation token and first logits")
     cli.add_argument("results", type=Path, help="new directory for report and worker logs")
     args = cli.parse_args()
+    if args.trace_fixed_prefill and args.mode != "fixed":
+        cli.error("--trace-fixed-prefill requires --mode fixed")
     dflash = args.mode == "dflash2"
     if dflash and not (args.dflash_pack and args.dflash_vocab) or not dflash and (args.dflash_pack or args.dflash_vocab):
         cli.error("supply --dflash-pack and --dflash-vocab together in dflash2 mode only")
@@ -456,6 +460,9 @@ def main():
     if candidate_module is not None:
         data["candidate_module"] = candidate_module
     env = worker_environment(args.mode, args.device_order, os.environ)
+    if args.trace_fixed_prefill:
+        env.update(STRATA_TRACE="1", STRATA_SPLIT_TIMING="1")
+        data["diagnostic_only"] = True
     data["engine_env"] = {name: value for name, value in env.items() if name.startswith(("STRATA_", "CUDA_"))}
     options = [
         "--serve", "--native", str(args.model.resolve()), "--pack", str(args.pack.resolve()),
