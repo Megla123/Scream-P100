@@ -152,8 +152,10 @@ def paired_timing(name, samples):
     report["candidate_median"] = report.pop("candidate_median_us")
     report["paired_samples"] = report.pop("paired_samples_us")
     del report["correctness"]
-    if name.endswith("tokens_per_s") and report["status"] != "inconclusive":
-        report["status"] = "faster" if report["status"] == "slower" else "slower"
+    if name.endswith("tokens_per_s"):
+        report["candidate_wins"], report["candidate_losses"] = report["candidate_losses"], report["candidate_wins"]
+        if report["status"] != "inconclusive":
+            report["status"] = "faster" if report["status"] == "slower" else "slower"
     return report
 
 

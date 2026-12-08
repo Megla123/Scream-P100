@@ -11,10 +11,17 @@ import unittest
 from unittest.mock import patch
 
 from model_pairs import (assert_unbound, comparison, environment_fingerprint, group_comparison, launch_artifacts,
-                         main, origin, stop_listener, worker_only_settings, workload_contract)
+                         main, origin, paired_timing, stop_listener, worker_only_settings, workload_contract)
 
 
 class ModelPairsTest(unittest.TestCase):
+    def test_throughput_and_latency_use_opposite_win_directions(self):
+        samples = [(10, 12), (10, 11), (10, 10)]
+        throughput = paired_timing("decode_tokens_per_s", samples)
+        latency = paired_timing("elapsed_s", samples)
+        self.assertEqual((throughput["candidate_wins"], throughput["candidate_losses"]), (2, 0))
+        self.assertEqual((latency["candidate_wins"], latency["candidate_losses"]), (0, 2))
+
     def test_q4e_environment_changes_the_fingerprint(self):
         with patch.dict(os.environ, {"Q4E_ON": "scorep"}):
             first = environment_fingerprint({}, "GPU-test")
