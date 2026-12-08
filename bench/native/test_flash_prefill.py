@@ -45,6 +45,32 @@ for line in sys.stdin:
 
 
 class FlashPrefillHarnessTest(unittest.TestCase):
+    def test_dflash_rejects_same_size_draft_input_replacement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fixture = root / "input"
+            draft = root / "draft.pack"
+            fixture.write_text("fixture")
+            draft.write_text("first")
+            replacement = root / "replacement"
+            replacement.write_text("other")
+            result = root / "results"
+            argv = ["flash_prefill.py", "--baseline", str(fixture), "--control",
+                    "--model", str(fixture), "--pack", str(fixture), "--device-order", "GPU-a,GPU-b",
+                    "--rounds", "2", "--mode", "dflash2", "--dflash-pack", str(draft),
+                    "--dflash-vocab", str(fixture), str(result)]
+            def replace_draft(*args, **kwargs):
+                if captures.call_count == 2:
+                    replacement.replace(draft)
+                return {}
+
+            with patch.object(sys, "argv", argv), patch.object(flash_prefill, "output", return_value="GPU fixture"), \
+                 patch.object(flash_prefill, "capture", side_effect=replace_draft) as captures:
+                with self.assertRaisesRegex(RuntimeError, "DFlash 2 weights or vocabulary changed"):
+                    flash_prefill.main()
+            self.assertEqual(captures.call_count, 2)
+            self.assertFalse((result / "report.json").exists())
+
     def test_fixed_phase_trace_is_symmetric_and_excluded_from_release_measurements(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

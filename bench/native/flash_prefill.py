@@ -474,9 +474,11 @@ def main():
     ]
     if args.expert_profile:
         options.extend(("--expert-profile", str(args.expert_profile.resolve())))
+    draft_sources = {}
     if dflash:
-        data["draft_artifacts"] = {name: sha256(path) for name, path in
-                                   (("weights", args.dflash_pack), ("vocabulary", args.dflash_vocab))}
+        draft_sources = {"weights": args.dflash_pack, "vocabulary": args.dflash_vocab}
+        data["draft_inputs"] = {name: file_snapshot(path) for name, path in draft_sources.items()}
+        data["draft_artifacts"] = {name: sha256(path) for name, path in draft_sources.items()}
         options = [
             "--serve", "--native", str(args.model.resolve()), "--pack", str(args.pack.resolve()),
             "--max-context", "4096", "--prefill", "64", "--spec", "6", "--draft", "dflash2",
@@ -505,6 +507,8 @@ def main():
                                           continuation_prefix=continuation_prefix)
         if input_files(args.model, args.pack, args.expert_profile) != data["input_files"]:
             raise RuntimeError("Flash-Next model, pack, or expert profile changed during the comparison")
+        if draft_sources and {name: file_snapshot(path) for name, path in draft_sources.items()} != data["draft_inputs"]:
+            raise RuntimeError("DFlash 2 weights or vocabulary changed during the comparison")
         if strata_module(args.candidate) != candidate_module:
             raise RuntimeError("The candidate's native Strata module changed during the comparison")
         data["pairs"].append([round_results["baseline"], round_results["candidate"]])
