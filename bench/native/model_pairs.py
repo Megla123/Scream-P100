@@ -160,14 +160,24 @@ def paired_timing(name, samples):
     return report
 
 
-def comparison(runs):
+def comparison(runs, *, require_active_drafts=False):
     results = {}
     old_rows = [{case["name"]: case for case in original["cases"]} for original, _ in runs]
     new_rows = [{case["name"]: case for case in candidate["cases"]} for _, candidate in runs]
+    draft_fields = ("drafts_offered", "drafts_accepted")
+    inactive_arms = set()
+    if require_active_drafts:
+        for round_number, pair in enumerate(runs, 1):
+            for side, capture in zip(("baseline", "candidate"), pair, strict=True):
+                if not any(parity.valid_count(row.get("drafts_offered")) and row["drafts_offered"] > 0
+                           for row in capture["cases"]):
+                    inactive_arms.add((round_number, side))
     metrics = [key for key in (*parity.METRICS, *parity.TOOL_METRICS) if key.endswith(("_ms", "_s"))]
     for name, reference in old_rows[0].items():
         samples = [rows[name] for rows in (*old_rows, *new_rows)]
         count_fields = parity.count_fields(samples)
+        if require_active_drafts:
+            count_fields = tuple(dict.fromkeys((*count_fields, *draft_fields)))
         fields = ("output_sha256", "finish", *count_fields)
         signature = tuple(reference.get(key) for key in fields)
 
@@ -177,14 +187,19 @@ def comparison(runs):
         old_stable = all(matches(cases[name]) for cases in old_rows)
         new_equal = all(matches(cases[name]) for cases in new_rows)
         missing = [key for key in count_fields if not all(parity.valid_count(row.get(key)) for row in samples)]
+        invalid_drafts = require_active_drafts and not missing and any(
+            row["drafts_accepted"] > row["drafts_offered"] for row in samples)
         if missing:
             status = "missing_work_counts"
+        elif inactive_arms or invalid_drafts:
+            status = "unverified_work"
         else:
             status = "variable_baseline" if not old_stable else "exact" if new_equal else "mismatch"
         output = reference.get("output_sha256")
         same_output = all(row.get("output_sha256") == output for row in samples)
         counts = {key: reference.get(key) for key in count_fields}
-        same_work = not missing and all(all(row.get(key) == value for key, value in counts.items()) for row in samples)
+        same_work = not (missing or inactive_arms or invalid_drafts) and all(
+            all(row.get(key) == value for key, value in counts.items()) for row in samples)
         timings = {}
         if same_work:
             for key in metrics:
@@ -195,7 +210,8 @@ def comparison(runs):
         matching_rounds = []
         for number, (original, candidate) in enumerate(zip(old_rows, new_rows, strict=True), 1):
             before, after = original[name], candidate[name]
-            if (all(before.get(key) and before[key] == after.get(key) for key in ("output_sha256", "finish"))
+            if (not invalid_drafts and not any((number, side) in inactive_arms for side in ("baseline", "candidate"))
+                    and all(before.get(key) and before[key] == after.get(key) for key in ("output_sha256", "finish"))
                     and all(parity.valid_count(before.get(key)) and parity.valid_count(after.get(key))
                             and before[key] == after[key]
                             for key in count_fields)):
@@ -206,6 +222,10 @@ def comparison(runs):
                          "response_signature": output, "output_matches": same_output}
         if missing:
             results[name]["missing_work_counts"] = missing
+        if inactive_arms:
+            results[name]["inactive_draft_arms"] = sorted(inactive_arms)
+        if invalid_drafts:
+            results[name]["invalid_draft_counts"] = True
         if status != "exact" and timings:
             results[name]["diagnostic_timings"] = timings
         if status != "exact":
@@ -378,7 +398,8 @@ def launch_artifacts(spec):
     if index is not None:
         worker = cwd / argv[index]
         files.add(worker)
-        files.update(unified_worker_artifacts(worker))
+        worker_args = argv[index + 1:] if "worker_argv_index" in spec else ()
+        files.update(unified_worker_artifacts(worker, worker_args))
     files.update(unified_worker_artifacts(executable, argv[1:]))
     files = {path.resolve(strict=True) for path in files}
     return {str(path): sha256(path) for path in sorted(files)}
@@ -468,6 +489,9 @@ def main(argv=None):
     if not isinstance(plan_worker_only, bool):
         cli.error("worker_only in the model plan must be a boolean")
     worker_only = args.worker_only or plan_worker_only
+    require_active_drafts = plan.get("require_active_drafts", False)
+    if type(require_active_drafts) is not bool:
+        cli.error("require_active_drafts in the model plan must be a boolean")
     url, model, devices = (plan[name] for name in ("url", "model", "devices"))
     host, port = origin(url)
     specs = {"baseline": plan["baseline"], "candidate": plan["baseline"] if args.control else plan["candidate"]}
@@ -476,7 +500,10 @@ def main(argv=None):
             cli.error("--worker-only launch settings differ between baseline and candidate")
     artifacts = launch_manifests(specs, args.control)
     requests = args.plan.parent / plan["requests"]
-    list(parity.request_sequence(requests))
+    requests_digest = sha256(requests)
+    request_signatures = [(name, parity.digest(body)) for name, body in parity.request_sequence(requests)]
+    if sha256(requests) != requests_digest:
+        cli.error("the workload requests changed while preparing the benchmark")
     token_file = plan.get("token_file")
     if token_file is not None:
         token_file = args.plan.parent / token_file
@@ -488,7 +515,7 @@ def main(argv=None):
         "workload_contract_version": 2,
         "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
         "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
-        "requests_sha256": sha256(requests), "source_pins": source_pins,
+        "requests_sha256": requests_digest, "source_pins": source_pins,
         "control": args.control, "worker_only": worker_only, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
         "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
         "artifacts_sha256": artifacts,
@@ -522,12 +549,17 @@ def main(argv=None):
         if (workload_contract(plan, args.control, observed["baseline"]) != report["workload_contract_sha256"]
                 or sha256(requests) != report["requests_sha256"]):
             raise RuntimeError(f"The workload inputs changed during round {index}")
+        captures = {side: parity.read_json(files[side]) for side in ("baseline", "candidate")}
+        for side, capture in captures.items():
+            captured = [(row["name"], row["request_sha256"]) for row in capture["cases"]]
+            if captured != request_signatures:
+                raise RuntimeError(f"The {side} requests differ from the benchmark plan in round {index}")
         with (args.results / f"{index}-compare.txt").open("x") as log, redirect_stdout(log):
             parity.compare(files["baseline"], files["candidate"])
-        runs.append(tuple(parity.read_json(files[side]) for side in ("baseline", "candidate")))
+        runs.append((captures["baseline"], captures["candidate"]))
         report["rounds"].append({"launch_order": order, "startup_s": startup,
                                   "captures": {side: path.name for side, path in files.items()}})
-        report["cases"] = comparison(runs)
+        report["cases"] = comparison(runs, require_active_drafts=require_active_drafts)
         report["groups"] = group_comparison(runs, report["cases"])
         exact = all(case["correctness"] == "exact" for case in report["cases"].values())
         if exact or all(case["work_counts"] is not None for case in report["cases"].values()):

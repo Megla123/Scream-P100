@@ -198,6 +198,21 @@ class ModelPairsTest(unittest.TestCase):
         spec = {"argv": [sys.executable, "--engine", "strata"]}
         self.assertEqual(set(launch_artifacts(spec)), {str(Path(sys.executable).resolve())})
 
+    def test_positional_wrapper_fingerprints_selected_module(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            dispatcher = root / "scream-p100"
+            dispatcher.touch()
+            (root / "scream-native.path").write_text(".\n")
+            module = root / "q4e.so"
+            module.write_bytes(b"original")
+            spec = {"argv": [sys.executable, "wrapper.py", str(dispatcher), "--backend", "q4e"],
+                    "worker_argv_index": 2}
+            before = launch_artifacts(spec)
+            self.assertIn(str(module), before)
+            module.write_bytes(b"replacement")
+            self.assertNotEqual(before, launch_artifacts(spec))
+
     def test_explicit_worker_index_cannot_mask_another_named_worker_setting(self):
         spec = {"argv": [sys.executable, "--model", "/model", "--engine", "/worker"],
                 "worker_argv_index": 2}
@@ -271,6 +286,19 @@ class ModelPairsTest(unittest.TestCase):
         self.assertEqual(case["correctness"], "missing_work_counts")
         self.assertEqual(case["missing_work_counts"], ["cached_tokens"])
         self.assertIsNone(case["work_counts"])
+
+    def test_required_draft_activity_withholds_unverified_timings(self):
+        for counters, expected in (({}, "missing_work_counts"),
+                                   ({"drafts_offered": 0, "drafts_accepted": 0}, "unverified_work"),
+                                   ({"drafts_offered": 2, "drafts_accepted": 3}, "unverified_work"),
+                                   ({"drafts_offered": 3, "drafts_accepted": 2}, "exact")):
+            with self.subTest(counters=counters):
+                run = self.report(1, 100)
+                run["cases"][0].update(counters)
+                case = comparison([(run, run)], require_active_drafts=True)["case"]
+                self.assertEqual(case["correctness"], expected)
+                self.assertEqual(bool(case["timings"]), expected == "exact")
+                self.assertTrue(case["output_matches"])
 
     def test_workload_contract_tracks_settings_and_ignores_candidate_binary_location(self):
         first = {
