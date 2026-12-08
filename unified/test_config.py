@@ -12,7 +12,7 @@ import unittest
 
 from config import arguments, child_environment, json_value, resolve
 from scream import (MEGLA_DRAFT, MEGLA_MODEL, engine_options, option_args, replace_options, strata_arguments,
-                    strata_native_run, strata_run_config, strata_vision, strata_vision_residency)
+                    strata_native_run, strata_run_config, strata_vision, strata_vision_residency, worker_alias)
 
 LAUNCHER = Path(__file__).with_name("scream.py").absolute()
 BUILT_WORKER = LAUNCHER.parents[1] / "build-unified/scream-p100"
@@ -562,6 +562,8 @@ class LaunchTest(unittest.TestCase):
                            check=True, capture_output=True, text=True, timeout=30)
             first.rename(moved)
             worker = moved / "bin/scream-p100"
+            self.assertEqual(worker_alias(worker, "strata-inkling"), str(moved / "bin/strata-inkling"))
+            self.assertEqual(worker_alias(worker, "strata-split"), str(moved / "bin/strata-split-2"))
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("SCREAM_", "SP100_")) and key != "PYTHONPATH"}
             profiles = moved / "libexec/scream-p100/unified/builtin_profiles.json"

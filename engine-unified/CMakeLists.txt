@@ -23,7 +23,13 @@ if(SCREAM_STRATA_TERMINAL)
     message(FATAL_ERROR "SCREAM_STRATA_TERMINAL must contain the Strata server and user argument resolver")
   endif()
   set(_terminal "${CMAKE_BINARY_DIR}/unified/strata-terminal")
-  file(COPY "${SCREAM_STRATA_TERMINAL}/" DESTINATION "${_terminal}"
+  file(REAL_PATH "${SCREAM_STRATA_TERMINAL}" _adapter_source BASE_DIRECTORY "${CMAKE_SOURCE_DIR}")
+  cmake_path(IS_PREFIX _terminal "${_adapter_source}" NORMALIZE _adapter_is_staged)
+  if(_adapter_is_staged)
+    message(FATAL_ERROR "SCREAM_STRATA_TERMINAL must point outside the generated adapter directory")
+  endif()
+  file(REMOVE_RECURSE "${_terminal}")
+  file(COPY "${_adapter_source}/" DESTINATION "${_terminal}"
     PATTERN ".git" EXCLUDE PATTERN ".venv" EXCLUDE PATTERN "__pycache__" EXCLUDE)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/strata-terminal.path" CONTENT "${_terminal}\n")
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/install/strata-terminal.path"

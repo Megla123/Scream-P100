@@ -46,6 +46,13 @@ The directory must contain `serve/server.py` and `strata_control/user_args.py`.
 Install the adapter's Python dependencies separately. You can also select an
 external adapter with the Unified `server_directory` setting.
 
+Use a fresh prefix when changing which optional backends or adapter are included.
+For Megla HTTP serving from an installed prefix, use the tokenizer helpers built by
+the standalone Inkling setup. Set `server_options["--tokenizer"]` to the
+`llama-tokenize` executable and `server_options["--gguf-py"]` to the
+`gguf-py` directory. To enable vision, also set `--vis` and `--mmproj`
+in `server_options` to the projector helper and weights.
+
 ## Select a worker using the existing launchers
 
 ### Flash-Next

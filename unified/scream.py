@@ -347,8 +347,11 @@ def strata_vision_residency(cfg, policy):
 
 
 def worker_alias(binary, backend):
-    return require_file(Path(binary).parent / "bin" / ALIASES[backend],
-                        f"{backend} Unified worker alias", executable=True)
+    directory = Path(binary).parent
+    name = ALIASES[backend]
+    sibling = directory / name
+    alias = sibling if sibling.is_file() else directory / "bin" / name
+    return require_file(alias, f"{backend} Unified worker alias", executable=True)
 
 
 def serve_strata(settings, binary, options, controls, cli, environ, run_config, document, env, runtime_plan):
