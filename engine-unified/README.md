@@ -32,6 +32,20 @@ Use a separate build directory with `-DSCREAM_UNIFIED_32G=ON` for the
 SSD-backed tensor-split worker. Keep the entire build directory together
 if you move it, including `bin/`, `native/`, and `scream-native.path`.
 
+## Stage an isolated runtime
+
+```sh
+cmake --install build-unified --prefix /path/to/scream-runtime --component scream-runtime
+/path/to/scream-runtime/bin/scream-p100 --list-backends
+```
+
+The installed launchers, worker modules, and configuration files can move together.
+To include a copy of an existing Strata adapter, configure with
+`-DSCREAM_STRATA_TERMINAL=/path/to/terminal` before installing.
+The directory must contain `serve/server.py` and `strata_control/user_args.py`.
+Install the adapter's Python dependencies separately. You can also select an
+external adapter with the Unified `server_directory` setting.
+
 ## Select a worker using the existing launchers
 
 ### Flash-Next

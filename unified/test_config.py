@@ -804,7 +804,7 @@ with patch.object(server.drafting, 'apply', side_effect=AssertionError('layer dr
                                        "env": {"STRATA_TEST_WORKER": "imported"}}))
             result = subprocess.run([sys.executable, LAUNCHER, "--profile", "inkling-2-mini-strata", "--mode", "native",
                                      "--binary", worker, "--strata-config", run, "--context", "4096",
-                                     "--set", "engine_options.--parallel=1", "--set", "sampling.temperature=0.8"],
+                                     "--set", "engine_options.concurrent_requests=1", "--set", "sampling.temperature=0.8"],
                                     capture_output=True, text=True, check=True, timeout=10)
             native, cwd, env = json.loads(result.stdout)
             self.assertEqual((cwd, env), (directory, "imported"))

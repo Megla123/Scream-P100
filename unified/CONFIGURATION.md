@@ -70,7 +70,7 @@ build-unified/scream-p100 --cookbook cookbook.json --recipe inkling-short-run --
 
 Both resolve to `ink2_v1` with context `32768` and `INK2_CKPT_MB=4096`. The first resolves port `8080` and leaves the pass count to the backend. The second resolves port `8090` and two passes. For that reduced-pass Megla launch, the launcher omits its automatic DSpark path. Clear any inherited explicit `engine_options.draft_model_file` or `engine_options.layer_dump_directory` before starting a reduced-pass profile.
 
-To start the configured service, omit `--print-settings`. `bash run.sh --unified` accepts the same launcher arguments. An installed runtime uses `bin/scream-p100` from its installation prefix. See the [build and staging instructions](README.md#stage-an-isolated-runtime).
+To start the configured service, omit `--print-settings`. `bash run.sh --unified` accepts the same launcher arguments. An installed runtime uses `bin/scream-p100` from its installation prefix. See the [build and staging instructions](../engine-unified/README.md#stage-an-isolated-runtime).
 
 ## File structure
 
