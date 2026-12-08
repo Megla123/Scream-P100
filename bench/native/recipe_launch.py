@@ -56,7 +56,7 @@ def reject_credentials(value):
         for option in value:
             if isinstance(option, str) and option.startswith("--"):
                 flag = option.partition("=")[0].lower().replace("-", "_").strip("_")
-                if SENSITIVE_NAME.search(flag):
+                if option != "--no-api-key" and SENSITIVE_NAME.search(flag):
                     raise ValueError(f"cannot persist inline credential flag {option.partition('=')[0]!r}")
             reject_credentials(option.partition("=")[2] if isinstance(option, str) and option.startswith("--") else option)
     elif isinstance(value, str) and re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):

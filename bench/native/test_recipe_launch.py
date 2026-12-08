@@ -184,6 +184,9 @@ class RecipeLaunchTest(unittest.TestCase):
 
 
     def test_service_credentials_are_not_persisted(self):
+        reject_credentials({"argv": ["--no-api-key", "--port", "18088"]})
+        with self.assertRaisesRegex(ValueError, "inline credential flag"):
+            reject_credentials({"argv": ["--api-key=PRIVATE_INLINE"]})
         for key in ("STRATA_API_KEY", "STRATA_OWNER_ATTEST_KEY", "STRATA_TELEMETRY_KEY"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "cannot persist"):
                 reject_credentials({"env": {key: "PRIVATE_INLINE"}})
