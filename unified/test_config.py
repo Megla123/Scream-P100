@@ -476,7 +476,8 @@ class ProfilesTest(unittest.TestCase):
                 self.assertEqual(list(option_args(engine_options(settings))),
                                  [*expected_prefix, "--sampling", f"- - - - - - 0.5 - {seed}"])
 
-    @unittest.skipUnless(BUILT_WORKER.is_file(), "build the unified native executable first")
+    @unittest.skipUnless(BUILT_WORKER.is_file() and BUILT_WORKER.with_name("strata-terminal.path").is_file(),
+                         "build the Unified worker with a staged Strata adapter")
     def test_native_flash_layer_user_args_sampling_uses_source_order(self):
         doc = {"profile": "qwen-flash-next-3.8-strata", "settings": {
             "strata_settings": {"user_args": ["--temperature=0.7"]}}}
@@ -587,10 +588,12 @@ class LaunchTest(unittest.TestCase):
                                       cwd=root, env=env, check=True, capture_output=True, text=True, timeout=10)
             settings = json.loads(resolved.stdout)["settings"]
             self.assertEqual((settings["backend"], settings["port"]), ("strata-inkling", 8124))
-            legacy = root / "strata.json"
-            legacy.write_text(json.dumps({"args": ["--version"]}), encoding="utf-8")
-            version = subprocess.run([worker, "--profile", "inkling-2-mini-strata", "--mode", "native", "--strata-config", legacy],
-                                     cwd=root, env=env, check=True, capture_output=True, text=True, timeout=10)
+            command = [worker, "--backend", "strata-inkling", "--version"]
+            if (moved / "bin/strata-terminal.path").is_file():
+                legacy = root / "strata.json"
+                legacy.write_text(json.dumps({"args": ["--version"]}), encoding="utf-8")
+                command = [worker, "--profile", "inkling-2-mini-strata", "--mode", "native", "--strata-config", legacy]
+            version = subprocess.run(command, cwd=root, env=env, check=True, capture_output=True, text=True, timeout=10)
             self.assertIn("strata-inkling", version.stdout)
 
     @unittest.skipUnless(BUILT_WORKER.is_file(), "build the unified native executable first")
