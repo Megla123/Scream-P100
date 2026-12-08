@@ -269,6 +269,21 @@ class ModelPairsTest(unittest.TestCase):
         self.assertEqual(case["correctness"], "missing_work_counts")
         self.assertEqual(case["timings"], {})
 
+    def test_variable_baseline_does_not_hide_a_paired_mismatch(self):
+        cold = self.report(1, 100)
+        warm = self.report(1, 100, "warm")
+        warm["cases"][0]["cached_tokens"] = 5
+        outcome = comparison([(cold, cold), (warm, cold)])["case"]
+        self.assertFalse(outcome["baseline_stable"])
+        self.assertEqual(outcome["correctness"], "mismatch")
+        self.assertEqual(outcome["matching_rounds"], [1])
+        first, second = outcome["round_results"]
+        self.assertEqual(first["correctness"], "exact")
+        self.assertEqual(second["correctness"], "mismatch")
+        self.assertEqual(second["differences"]["cached_tokens"], [5, 0])
+        self.assertIn("output_sha256", second["differences"])
+        self.assertEqual(outcome["timings"], {})
+
     def test_unmatched_or_missing_work_withholds_timing(self):
         original = self.report(1, 100)
         original["cases"][0].update(drafts_offered=5, drafts_accepted=2)

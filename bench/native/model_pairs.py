@@ -207,16 +207,35 @@ def comparison(runs, *, require_active_drafts=False):
                 if not all(value is not None and math.isfinite(value) and value > 0 for pair in samples for value in pair):
                     continue
                 timings[key] = paired_timing(key, samples)
-        matching_rounds = []
+        matching_rounds, round_results = [], []
         for number, (original, candidate) in enumerate(zip(old_rows, new_rows, strict=True), 1):
             before, after = original[name], candidate[name]
-            if (not invalid_drafts and not any((number, side) in inactive_arms for side in ("baseline", "candidate"))
-                    and all(before.get(key) and before[key] == after.get(key) for key in ("output_sha256", "finish"))
-                    and all(parity.valid_count(before.get(key)) and parity.valid_count(after.get(key))
-                            and before[key] == after[key]
-                            for key in count_fields)):
+            differences = {key: [before.get(key), after.get(key)] for key in fields
+                           if before.get(key) != after.get(key)}
+            pair_missing = [key for key in count_fields if not all(
+                parity.valid_count(row.get(key)) for row in (before, after))]
+            pair_invalid = require_active_drafts and not pair_missing and any(
+                row["drafts_accepted"] > row["drafts_offered"] for row in (before, after))
+            if pair_missing:
+                pair_status = "missing_work_counts"
+            elif pair_invalid or any((number, side) in inactive_arms for side in ("baseline", "candidate")):
+                pair_status = "unverified_work"
+            elif not all(row.get(key) for row in (before, after) for key in ("output_sha256", "finish")):
+                pair_status = "unverified_work"
+            else:
+                pair_status = "mismatch" if differences else "exact"
+            if pair_status == "exact":
                 matching_rounds.append(number)
+            round_results.append({
+                "round": number, "correctness": pair_status,
+                "differences": differences, "missing_work_counts": pair_missing,
+                "timings": {metric: [before.get(metric), after.get(metric)] for metric in metrics
+                            if before.get(metric) is not None or after.get(metric) is not None},
+            })
+        if status == "variable_baseline" and any(row["correctness"] == "mismatch" for row in round_results):
+            status = "mismatch"
         results[name] = {"correctness": status, "matching_rounds": matching_rounds,
+                         "baseline_stable": old_stable, "round_results": round_results,
                          "timings": timings if status == "exact" else {},
                          "work_counts": counts if same_work else None,
                          "response_signature": output, "output_matches": same_output}
