@@ -423,8 +423,11 @@ def main():
                      help="record checkpoint and split-verifier phase logs for both fixed-prefill arms")
     cli.add_argument("--dflash-pack", type=Path)
     cli.add_argument("--dflash-vocab", type=Path)
-    cli.add_argument("--diagnostic-continuation-prefix", nargs=2, type=int, metavar="TOKEN",
-                     help="append two token IDs and record one greedy continuation token and first logits")
+    continuation = cli.add_mutually_exclusive_group()
+    continuation.add_argument("--diagnostic-continuation-prefix", nargs=2, type=int, metavar="TOKEN",
+                              help="append two token IDs and record one greedy continuation token and first logits")
+    continuation.add_argument("--diagnostic-continuation-token", action="append", type=int, metavar="TOKEN",
+                              help="append one token to the continuation prefix, repeat in prompt order")
     cli.add_argument("results", type=Path, help="new directory for report and worker logs")
     args = cli.parse_args()
     if args.trace_fixed_prefill and args.mode != "fixed":
@@ -434,10 +437,10 @@ def main():
         cli.error("supply --dflash-pack and --dflash-vocab together in dflash2 mode only")
     if dflash and not (args.dflash_pack.is_file() and args.dflash_vocab.is_file()):
         cli.error("DFlash 2 weights and vocabulary must be existing files")
-    continuation_prefix = args.diagnostic_continuation_prefix
+    continuation_prefix = args.diagnostic_continuation_prefix or args.diagnostic_continuation_token
     if continuation_prefix is not None:
         if not dflash or any(not 0 <= token < 2**31 for token in continuation_prefix):
-            cli.error("the continuation diagnostic requires DFlash 2 and two nonnegative 32-bit token IDs")
+            cli.error("the continuation diagnostic requires DFlash 2 and nonnegative 32-bit token IDs")
         continuation_prefix = tuple(continuation_prefix)
     devices = args.device_order.split(",")
     if len(devices) != 2 or len(set(devices)) != 2 or not all(device.startswith("GPU-") for device in devices):
@@ -461,6 +464,7 @@ def main():
     }
     if continuation_prefix is not None:
         data["diagnostic_continuation_prefix"] = continuation_prefix
+        data["diagnostic_only"] = True
     candidate_module = strata_module(args.candidate)
     if candidate_module is not None:
         data["candidate_module"] = candidate_module

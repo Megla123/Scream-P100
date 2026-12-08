@@ -273,22 +273,24 @@ class FlashPrefillHarnessTest(unittest.TestCase):
         self.assertEqual(compare(pair, control=True)["warm"]["output_correctness"], "variable_baseline")
 
     def test_dflash_continuation_probe_preserves_warmup_and_limits_generation(self):
-        worker = WORKER.replace("import sys", "import os, sys")
-        worker = worker.replace(
-            "        emitted = min(int(fields[1]), 32)",
-            """        limit = int(fields[1])
+        for prefix in ((17, 29), (17, 29, 31, 37)):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as folder:
+                expected = 516 + len(prefix)
+                suffix = "," + ",".join(map(str, prefix))
+                worker = WORKER.replace("import sys", "import os, sys").replace(
+                    "        emitted = min(int(fields[1]), 32)",
+                    f"""        limit = int(fields[1])
         assert os.environ["STRATA_DUMP_FIRST_LOGITS"].endswith("mock-logits")
-        if n == 518:
-            assert limit == 1 and fields[-1].endswith(",17,29")
+        if n == {expected}:
+            assert limit == 1 and fields[-1].endswith({suffix!r})
         else:
             assert n == 512 and limit == 64
         emitted = limit""",
-        )
-        with tempfile.TemporaryDirectory() as folder:
-            run = capture([sys.executable, "-c", worker], {}, Path(folder) / "mock", 5,
-                          mode="dflash2", continuation_prefix=(17, 29))
-        self.assertEqual([len(case["tokens"]) for case in run["cases"].values()], [64, 64, 1])
-        self.assertEqual(run["cases"]["continuation"]["prompt_tokens"], 518)
+                )
+                run = capture([sys.executable, "-c", worker], {}, Path(folder) / "mock", 5,
+                              mode="dflash2", continuation_prefix=prefix)
+                self.assertEqual([len(case["tokens"]) for case in run["cases"].values()], [64, 64, 1])
+                self.assertEqual(run["cases"]["continuation"]["prompt_tokens"], expected)
 
     def test_adaptive_runs_use_auto_prefill_and_require_reported_chunk_work(self):
         self.assertEqual(prefill_options("fixed"), ("--prefill", "32", "--adapt-every", "0", "--adapt-swaps", "0"))
