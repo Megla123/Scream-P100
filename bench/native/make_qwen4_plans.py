@@ -79,7 +79,7 @@ def main():
             "bash", str(repo / "run.sh"), str(args.data.resolve()),
             "--port", str(args.port), "--strata", str(args.strata.resolve()),
             "--config", str(out / (name + ".json")),
-        ]}
+        ], "env": {"STRATA_KEEP_LEFTOVERS": "1", "XDG_STATE_HOME": str(out / "state")}}
     workloads = [("fresh", 1), ("fresh", 2), ("fresh", 4), ("long-read", 1), ("warm-prefix", 1)]
     if args.image:
         workloads.append(("vision", 1))
