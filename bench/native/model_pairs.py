@@ -267,7 +267,8 @@ def group_comparison(runs, cases):
 def workload_contract(plan, control, baseline_artifacts=None):
     """Fingerprint effective launch settings independently of the candidate executable path."""
     settings = {key: value for key, value in plan.items()
-                if key not in {"requests", "token_file", "candidate", "source_pins", "recipe"}}
+                if key not in {"requests", "token_file", "candidate", "source_pins", "recipe",
+                               "require_active_drafts"}}
     settings["authorization"] = plan.get("token_file") is not None
     devices = plan.get("devices")
     settings["effective_engine_environment"] = {
@@ -513,6 +514,7 @@ def main(argv=None):
     report = {
         "command": shlex.join([sys.executable, *sys.argv]), "plan_sha256": sha256(args.plan),
         "workload_contract_version": 2,
+        "require_active_drafts": require_active_drafts,
         "workload_contract_sha256": workload_contract(plan, args.control, artifacts["baseline"]),
         "baseline_workload_contract_sha256": workload_contract(plan, True, artifacts["baseline"]),
         "requests_sha256": requests_digest, "source_pins": source_pins,

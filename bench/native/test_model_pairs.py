@@ -317,6 +317,14 @@ class ModelPairsTest(unittest.TestCase):
         self.assertNotEqual(workload_contract(first, False), workload_contract(changed, False))
         self.assertEqual(workload_contract(first, True), workload_contract(changed, True))
 
+    def test_draft_validation_does_not_change_the_workload_contract(self):
+        arm = {"argv": ["/engine", "--spec", "2"]}
+        plan = {"baseline": arm, "candidate": arm}
+        strict = {**plan, "require_active_drafts": True}
+        for control in (False, True):
+            with self.subTest(control=control):
+                self.assertEqual(workload_contract(plan, control), workload_contract(strict, control))
+
     def test_workload_contract_tracks_effective_ambient_engine_settings(self):
         arm = {"argv": ["/engine"], "env": {"STRATA_TRACE": "0"}}
         plan = {"baseline": arm, "candidate": arm, "devices": "GPU-test"}
