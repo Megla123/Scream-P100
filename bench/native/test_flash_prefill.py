@@ -1,9 +1,13 @@
+import json
 import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import flash_prefill
 from flash_prefill import WORKLOADS, cache_layout, capture, compare, input_files, prefill_options, strata_module, worker_environment
+from performance_reports import measurements
 
 
 WORKER = r"""
@@ -41,6 +45,32 @@ for line in sys.stdin:
 
 
 class FlashPrefillHarnessTest(unittest.TestCase):
+    def test_fixed_phase_trace_is_symmetric_and_excluded_from_release_measurements(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fixture = root / "input"
+            fixture.write_text("fixture")
+            environments = []
+
+            def capture_fixture(argv, env, prefix, timeout, **kwargs):
+                environments.append(env)
+                return capture([sys.executable, "-c", WORKER], env, prefix, timeout, **kwargs)
+
+            result = root / "trace"
+            argv = ["flash_prefill.py", "--baseline", str(fixture), "--control",
+                    "--model", str(fixture), "--pack", str(fixture), "--device-order", "GPU-a,GPU-b",
+                    "--rounds", "2", "--mode", "fixed", "--trace-fixed-prefill", str(result)]
+            with patch.object(sys, "argv", argv), patch.object(flash_prefill, "output", return_value="GPU fixture"), \
+                 patch.object(flash_prefill, "capture", side_effect=capture_fixture):
+                flash_prefill.main()
+            self.assertEqual(len(environments), 4)
+            self.assertTrue(all(env.get("STRATA_TRACE") == env.get("STRATA_SPLIT_TIMING") == "1"
+                                for env in environments))
+            report_path = result / "report.json"
+            report = json.loads(report_path.read_text())
+            self.assertTrue(report["diagnostic_only"])
+            self.assertEqual(list(measurements("fixed-trace", report_path, report)), [])
+
     def test_candidate_module_is_fingerprinted_relative_to_the_binary(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

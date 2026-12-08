@@ -88,6 +88,8 @@ The fixtures run exact upstream and candidate CUDA functions against shared inpu
 
 ## Flash-Next layer-split prefill
 
+Add `--trace-fixed-prefill` to a direct `flash_prefill.py --mode fixed` run to capture checkpoint and split-verifier timing in each worker's stderr. The runner records the same trace settings on both arms and excludes the resulting timings from release comparisons.
+
 Build the pinned, unpatched Strata checkout for Pascal. The following commands assume CUDA 12.8 and a host compiler supported by it. Match the unified build's toolkit and architecture.
 
 ```sh
