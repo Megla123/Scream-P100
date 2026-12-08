@@ -219,6 +219,20 @@ Point the input profile's `exe` at the upstream binary. The generator
 creates a second profile that changes only `exe`. Both arms run the same
 Qwen4 adapter, weights, worker arguments, and GPU order.
 
+For Q4E batch workloads expected to draft, use an adapter that reports the
+worker's positional `BDONE` draft counts and add
+`--require-active-batch-drafts` when generating the plans. The adapter used
+for qualification needed [this telemetry patch](q4e-bdone-telemetry.patch).
+Apply it only to a separate benchmark adapter copy whose `serve/server.py`
+has SHA-256 `c9cc972213e5b844e568966dfae8ae96b210b90585c802b1005f5ab0e91116aa`:
+
+```bash
+patch --batch --fuzz=0 -d /path/to/benchmark-strata -p1 \
+  < bench/native/q4e-bdone-telemetry.patch
+```
+
+Pass that adapter copy as `--strata` for the standalone controls and paired runs.
+
 ```bash
 python3 bench/native/make_qwen4_plans.py /tmp/qwen4-q4e-plans \
   --config /path/to/q4e/profile.json --worker /path/to/unified/bin/q4e \
