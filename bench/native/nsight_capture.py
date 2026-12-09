@@ -30,6 +30,7 @@ def collect(executable, prefix):
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for kind, table in (("kernels", "CUPTI_ACTIVITY_KIND_KERNEL"),
+                            ("graphs", "CUPTI_ACTIVITY_KIND_GRAPH_TRACE"),
                             ("copies", "CUPTI_ACTIVITY_KIND_MEMCPY"),
                             ("cuda_runtime", "CUPTI_ACTIVITY_KIND_RUNTIME"),
                             ("os_runtime", "OSRT_API")):
@@ -38,6 +39,6 @@ def collect(executable, prefix):
                     f'SELECT COUNT(*), COALESCE(SUM(end - start), 0) FROM "{table}"'
                 ).fetchone()
                 activities[kind] = {"count": count, "summed_duration_ns": duration}
-    if not activities.get("kernels", {}).get("count"):
-        raise RuntimeError(f"Nsight Systems captured no CUDA kernels in {report}")
+    if not any(activities.get(kind, {}).get("count") for kind in ("kernels", "graphs")):
+        raise RuntimeError(f"Nsight Systems captured no CUDA kernel or graph execution in {report}")
     return {"timeline": report.name, "sqlite": database.name, "activities": activities}
