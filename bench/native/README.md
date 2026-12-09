@@ -19,6 +19,18 @@ The list groups test names under CUDA kernels, host CPU, and real models. Entrie
 
 Pass `--nsys /path/to/nsys` to the performance runner to add a diagnostic model replay using the same binaries and requests. It captures Discrete and Unified in both launch orders after the ordinary timing comparisons. For the Pascal P100 qualification host, use Nsight Systems 2025.1.3. Its CUDA kernel and copy capture passed on both cards. The 2025.3.2 build loaded CUPTI 13.1 and failed to capture this workload. The per-test `nsight/report.json` and top-level `summary.json` record the profiler version, timeline and SQLite filenames, CUDA kernel or graph counts and copy counts, and summed activity durations for each arm. Durations can overlap across threads and devices and are not elapsed times. The ordinary unprofiled comparisons remain the source of performance verdicts. Keep the `.nsys-rep` and SQLite files for timeline inspection.
 
+### Z97 console isolation
+
+The Z97 benchmark unit uses [z97_console_notice.py](z97_console_notice.py) to pause the display and its collectors during the workload. Install the helper as a root-owned file at `/opt/pamjr-ai/z97-console-notice.py`. Add these hooks to the benchmark unit's drop-in and run `systemctl daemon-reload`.
+
+```ini
+[Service]
+ExecStartPre=+/usr/bin/python3 -B /opt/pamjr-ai/z97-console-notice.py suspend
+ExecStopPost=+/usr/bin/python3 -B /opt/pamjr-ai/z97-console-notice.py restore
+```
+
+The start hook paints a static notice on tty1; the stop hook thaws only a monitor the benchmark froze. Both hooks log monotonic time, Linux memory pressure, and compaction counters to the unit journal. The HTTP harness reports per-request host monotonic start and finish times so host-monitor samples can be aligned with timed work.
+
 Set `flash_prefill.dflash_pack` and `flash_prefill.dflash_vocab` to add `flash-prefill-dflash2`. This test runs the standalone and unified Flash-Next layer workers with the same drafter files and fixed expert-cache budget. It records cold, repeated and extended prompts, finish reasons, checkpoint reuse and draft counts. The reports retain short replies and variable baseline output for diagnosis.
 
 Set `flash_prefill.dflash_capped_expert_profile` to an existing reduced expert profile to also register `flash-prefill-dflash2-capped`. Both arms use this profile with the same model and drafter as the ordinary DFlash 2 case. The expert profile controls the cap. The runner checks that the report records the actual expert-cache capacity on each card before comparing timing. With these fields set, both DFlash 2 cases are available under `--suite models`, `--all`, or as individual `--test` selections.

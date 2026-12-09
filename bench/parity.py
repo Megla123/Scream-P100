@@ -343,6 +343,9 @@ def capture(options):
                 starts, finishes = zip(*(window for _, window in results))
                 groups.append({"request_count": len(group), "elapsed_s": max(finishes) - min(starts)})
     report = {"version": 1, "label": options.label, "model": options.model, "cases": rows}
+    if getattr(options, "include_timing_anchors", False):
+        for row, (started, finished) in zip(rows, windows, strict=True):
+            row["host_monotonic_s"] = {"started": started, "finished": finished}
     if groups:
         report.update(concurrency=options.concurrency, groups=groups)
         if controlled:

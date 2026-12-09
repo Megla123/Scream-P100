@@ -561,7 +561,7 @@ def main(argv=None):
         "url": url, "model": model, "requests": requests, "token_file": token_file,
         "timeout": plan.get("request_timeout_s", 600), "concurrency": plan.get("concurrency", 1),
         "lookup": plan.get("lookup"), "vram_interval": plan.get("vram_interval_s", 1.0),
-        "include_output": True, "admission": plan.get("admission", "simultaneous"),
+        "include_output": True, "include_timing_anchors": True, "admission": plan.get("admission", "simultaneous"),
     }
     runs = []
     profile_options = {"nsys": args.nsys} if args.nsys else {}
