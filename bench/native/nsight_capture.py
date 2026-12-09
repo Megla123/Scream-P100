@@ -1,5 +1,6 @@
 """Collect per-arm CUDA timelines for diagnostic model replays."""
 
+from contextlib import closing
 import re
 import sqlite3
 import subprocess
@@ -26,7 +27,7 @@ def collect(executable, prefix):
     subprocess.run([executable, "export", "--type", "sqlite", "--output", str(database.resolve()),
                     str(report.resolve())], check=True)
     activities = {}
-    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for kind, table in (("kernels", "CUPTI_ACTIVITY_KIND_KERNEL"),
                             ("copies", "CUPTI_ACTIVITY_KIND_MEMCPY"),
