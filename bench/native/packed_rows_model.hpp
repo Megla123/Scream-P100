@@ -20,6 +20,6 @@ inline int env_int(const char*, int fallback) { return fallback; }
 
 struct Engine {
     const Model& m_;
-    void embed_rows(int p0, int count, const std::function<int(int)>& token, float* embedding, float* ple) const;
+    PACKED_ROWS_EMBED_DECL
     void embed_token(int, int, float*) const {}
 };

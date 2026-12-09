@@ -4898,7 +4898,7 @@ index 3fa14b8f62c706280ccabf03232979c87a6f9aa6..521a45fbd1a054495e223fa19fe3339c
      bool batched_draft_ = false;
  };
 diff --git a/engine/src/engine.cu b/engine/src/engine.cu
-index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba888363b32 100644
+index 912cd6754cf192ff66f48acbe23fcf78302649a5..a9cb4d307aef857871c4f32d0929830fb044d059 100644
 --- a/engine/src/engine.cu
 +++ b/engine/src/engine.cu
 @@ -6,6 +6,9 @@
@@ -5306,24 +5306,31 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
          b.lanes.push_back(L);
      }
      return (int) lanes_.size() - 1;
-@@ -1594,7 +1601,7 @@ int Engine::add_lane() {
- 
- // the token rows into each of the HC streams, and the PLE rows
+@@ -1596,7 +1603,9 @@
  void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char*) {
 -    if (!h_.ple) h_.ple = halloc<float>((size_t) MAXT * N);
 +    if (!h_.ple) h_.ple = halloc<float>(resources_, (size_t) MAXT * N);
-     std::vector<float> emb((size_t) k * N);
-     embed_rows(p0, k, tok_at, emb.data(), h_.ple + (size_t) r * N);
-     for (int j = 0; j < k; ++j)
-@@ -1608,7 +1615,6 @@ void Engine::rows_upload(CardBuf& b, int T) {
+-    std::vector<float> emb((size_t) k * N);
+-    embed_rows(p0, k, tok_at, emb.data(), h_.ple + (size_t) r * N);
+-    for (int j = 0; j < k; ++j)
+-        for (int c = 0; c < HC; ++c) std::memcpy(h_.R0 + (size_t) (r + j) * D + c * N, emb.data() + (size_t) j * N, N * sizeof(float));
++    float* const rows = h_.R0 + (size_t) r * D;
++    embed_rows(p0, k, tok_at, rows, h_.ple + (size_t) r * N, D);
++    for (int j = 0; j < k; ++j) {
++        float* const row = rows + (size_t) j * D;
++        for (int c = 1; c < HC; ++c) std::memcpy(row + c * N, row, N * sizeof(float));
++    }
+ }
+@@ -1608,7 +1617,6 @@ void Engine::rows_upload(CardBuf& b, int T) {
  
- void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
+-void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
++void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple, int emb_stride) const {
      std::memset(ple, 0, (size_t) T * N * sizeof(float));
 -    static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
      const Tensor& pt = *m_.ple_table;
      const size_t prb = pt.row_bytes();
      // the PLE n-grams read an image cell as the model's image token
-@@ -1616,6 +1622,13 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1616,6 +1624,13 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
          const int t = tok_at_cell(q);
          return t >= IMAGE_TOK ? m_.ple_image : t;
      };
@@ -5337,7 +5344,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
      // FNX_PLE_RAM=0: the table is the file's mapping (model_loaded), so a row not in the page cache is a disk read; asked for all
      // at once the reads overlap (MADV_WILLNEED starts them and returns), where the loop below alone would wait for one at a time.
      // The same rows as the loop's, each page asked for once
-@@ -1623,28 +1636,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1623,28 +1638,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
      if (ple_file) {
          constexpr uintptr_t PG = 4096;
          std::vector<uintptr_t> pages;
@@ -5372,10 +5379,11 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
          std::sort(pages.begin(), pages.end());
          for (size_t i = 0; i < pages.size();) {   // runs of whole pages, one call each
              size_t j = i + 1;
-@@ -1656,42 +1653,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+@@ -1656,42 +1655,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
      for (int t = 0; t < T; ++t) {
          const int p = p0 + t;
-         embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
+-        embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
++        embed_token(tok_at_cell(p), p, emb + (size_t) t * emb_stride);
 -        // PLE rows: n-grams of this token and the PLE_ORDERS - 1 before it (EOS / sequence start cut the window)
 -        int64_t ctx[PLE_ORDERS];
 -        ctx[0] = tok_at(p);
@@ -5421,7 +5429,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
      }
  }
  
-@@ -2073,7 +2040,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2073,7 +2042,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          const bool split2 = dma && noc_mode().split == 2;   // perexp_patch.py: phase 2's blocks wait for their own expert's part
          const bool pf_wait = prefetch_ && dma && T >= prefetch_min_t_;   // FNX_PREFETCH: this layer's guessed experts, copied since the layer before
          if (pf_wait) (split ? p100_dma_wait2_gu : p100_dma_wait2)(b.dma, b.st);
@@ -5430,7 +5438,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
          prof_mark(b, PK_DOWN);
          if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
          else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
-@@ -2081,8 +2048,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2081,8 +2050,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          // FNX_CPU_TAKE1=3: the CPU's rows in the down rows' launch (no launch of its own for the take; with FNX_CPU_POST_RR)
          static const bool take_down = env_int("FNX_CPU_TAKE1", 0) == 3;
          const bool tk = take_down && cpu && !cpu_sp && cpu_rr && !lat;
@@ -5441,7 +5449,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
          prof_mark(b, PK_CACHE);
          if (tk) {
          } else if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
-@@ -2094,9 +2061,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2094,9 +2063,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
          else ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
          prof_mark(b, PK_GU);
          if (split2)
@@ -5453,7 +5461,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
          prof_mark(b, PK_DOWN);
          if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, b.cache_list, b.st);
          else p100_swiglu_after(b.gu, ffs, P, b.h16, b.cache_list, b.st);
-@@ -2106,9 +2073,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2106,9 +2075,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
              prof_mark(b, PK_DOWN);
          }
          if (split2)
@@ -5465,7 +5473,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
          if (cpu_sp) {   // FNX_CPU_SHARE: the copied experts are done; now the CPU's rows
              prof_mark(b, PK_CACHE);
              ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
-@@ -2122,14 +2089,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+@@ -2122,14 +2091,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
      else if (b.xh16) {
          if (lat) lat_in();
          else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
@@ -5482,7 +5490,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
      } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
      if (lat) {   // edge0_patch.py: the routed rows by group into z, then U (this card's ff part: the ring sums the cards)
          lat_z(b.part, b.topi, b.topw, L.lat_lab, L.lat_esc, T, b.lz, b.st);
-@@ -2354,8 +2321,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
+@@ -2354,8 +2323,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
  // each lane's own work over its rows as a window of its own does it (the rows chained through its recurrent state, the
  // state and histories after each row kept for commit_rows), and every row's selection and attention partials at once,
  // each at its own position (row_pos) on its lane's pages
@@ -5492,7 +5500,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
      const int T = sg.T, nl = (int) lanes.size();
      const float eps = m_.eps;
      int call = 0;
-@@ -2452,61 +2418,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
+@@ -2452,61 +2420,61 @@ void Engine::mtp_attach(const Mtp& mtp) {
          const CardW& w = m_.cards[c];
          const MtpCard& mc = mtp.cards[c];
          ck(cudaSetDevice(b.dev), "set");
@@ -5598,7 +5606,7 @@ index 912cd6754cf192ff66f48acbe23fcf78302649a5..0c2695f234392ec8ce6505c6bf76bba8
  }
  
 diff --git a/engine/src/engine.hpp b/engine/src/engine.hpp
-index a0430ab2c82dd5eaa40b7b88d30b3e576057cd96..37952592fb7b5991b7b5b78eb5df49ef61569eb6 100644
+index a0430ab2c82dd5eaa40b7b88d30b3e576057cd96..f75edf2f4d12f780a343f02ab363580b00c6af77 100644
 --- a/engine/src/engine.hpp
 +++ b/engine/src/engine.hpp
 @@ -11,12 +11,15 @@
@@ -5643,6 +5651,15 @@ index a0430ab2c82dd5eaa40b7b88d30b3e576057cd96..37952592fb7b5991b7b5b78eb5df49ef
      Model& m_;
      // FNX_CVEC (load_cvec): a control vector after the FFN writes of layers first..last. dir NL x N (project: the unit v_l,
      // add: d_l; zero rows elsewhere), s NL (project: |d_l|, add: 1; 0: the layer has no direction); every card has dir in
+@@ -386,6 +392,6 @@ private:
+     void rows_upload(CardBuf& b, int T);
+     // rows at positions p0 .. p0 + T - 1 (tok_at: the token at a position, for the row's and the PLE n-grams'): the
+-    // token embedding (one stream, rows of N) and the PLE rows (rows of N)
+-    void embed_rows(int p0, int T, const std::function<int(int)>& tok_at, float* emb, float* ple) const;
++    // token embedding (N floats per row, emb_stride apart) and the packed PLE rows (N floats per row)
++    void embed_rows(int p0, int T, const std::function<int(int)>& tok_at, float* emb, float* ple, int emb_stride = N) const;
+     void embed_token(int tok, int cell, float* out) const;   // one token's embedding (N); an image cell's row
+     std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
 @@ -410,7 +416,7 @@ private:
      int last_kind_ = 0;
      void enqueue(int T, bool dumps);

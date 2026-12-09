@@ -20,13 +20,13 @@ def extract(text, anchor):
 
 
 def source(repo, revision):
-    kernel, geometry, conversion = candidate_sources(repo, revision, (
-        "engine/src/engine.cu", "engine/src/model.hpp", "engine/src/tensor_convert.hpp"
+    kernel, geometry, conversion, engine_header = candidate_sources(repo, revision, (
+        "engine/src/engine.cu", "engine/src/model.hpp", "engine/src/tensor_convert.hpp", "engine/src/engine.hpp"
     ))
     turns = constants(flash_model_geometry(geometry), ("N", "PLE_DIM", "PLE_ORDERS", "PLE_HEADS"))
-    return turns + '#include "packed_rows_model.hpp"\n' + extract(conversion, "inline float h2f(") + extract(
-        kernel, "void Engine::embed_rows("
-    )
+    embed_rows, = (line.strip() for line in engine_header.splitlines() if line.strip().startswith("void embed_rows("))
+    fixture = f'#define PACKED_ROWS_EMBED_DECL {embed_rows}\n#include "packed_rows_model.hpp"\n#undef PACKED_ROWS_EMBED_DECL\n'
+    return turns + fixture + extract(conversion, "inline float h2f(") + extract(kernel, "void Engine::embed_rows(")
 
 
 def main():
