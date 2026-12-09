@@ -20,6 +20,7 @@ import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+import nsight_capture
 from paired_cuda import HERE, output, sha256, summarize
 
 sys.path.insert(0, str(HERE.parent))
@@ -57,7 +58,7 @@ def ready(host, port, model, authorization):
         connection.close()
 
 
-def stop_listener(process, timeout):
+def stop_listener(process, timeout, *, profiler=False):
     # Keep handles for workers that launched their own sessions. PID handles
     # continue to identify those workers after they are reparented.
     handles = {}
@@ -71,6 +72,17 @@ def stop_listener(process, timeout):
                 pass
         current = process_table()
         verified = {pid for pid in handles if pid in current and current[pid][1] == snapshot[pid][1]}
+        if profiler:
+            # Stop the target first so the profiler can drain and export the capture.
+            for pid in verified:
+                try:
+                    signal.pidfd_send_signal(handles[pid], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -124,12 +136,15 @@ def environment_fingerprint(spec, devices):
 
 
 @contextmanager
-def listener(spec, devices, host, port, model, authorization, log, timeout, stop_timeout):
+def listener(spec, devices, host, port, model, authorization, log, timeout, stop_timeout, *, nsys=None):
     assert_unbound(host, port)
     env = worker_environment(spec, devices)
+    argv = spec["argv"]
+    if nsys:
+        argv = nsight_capture.command(nsys, log.with_suffix(""), argv)
     with log.open("xb") as stream:
         started = time.perf_counter()
-        process = subprocess.Popen(spec["argv"], cwd=spec.get("cwd"), env=env, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(argv, cwd=spec.get("cwd"), env=env, stdin=subprocess.DEVNULL,
                                    stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             while True:
@@ -142,7 +157,7 @@ def listener(spec, devices, host, port, model, authorization, log, timeout, stop
                     raise TimeoutError(f"benchmark listener did not become ready, see {log}")
                 time.sleep(0.25)
         finally:
-            stop_listener(process, stop_timeout)
+            stop_listener(process, stop_timeout, profiler=bool(nsys))
             assert_unbound(host, port)
 
 
@@ -482,7 +497,9 @@ def main(argv=None):
     cli.add_argument("--control", action="store_true", help="run the original listener on both sides")
     cli.add_argument("--worker-only", action="store_true", help="require matching adapter settings except worker and log paths")
     cli.add_argument("--single-pair-diagnostic", action="store_true", help="capture one correctness pair without performance qualification")
+    cli.add_argument("--nsys", help="Pascal-compatible Nsight Systems CLI for a diagnostic replay")
     args = cli.parse_args(argv)
+    profiler_version = nsight_capture.version(args.nsys) if args.nsys else None
     if args.rounds < 1:
         cli.error("use at least one round")
     if args.rounds == 1 and not args.single_pair_diagnostic:
@@ -534,8 +551,10 @@ def main(argv=None):
         "control": args.control, "worker_only": worker_only, "model": model, "device_order": devices, "gpus": gpu_info.strip(),
         "commands": {side: shlex.join(spec["argv"]) for side, spec in specs.items()},
         "artifacts_sha256": artifacts,
-        "planned_rounds": args.rounds, "diagnostic_only": args.single_pair_diagnostic, "rounds": [],
+        "planned_rounds": args.rounds, "diagnostic_only": args.single_pair_diagnostic or bool(args.nsys), "rounds": [],
     }
+    if args.nsys:
+        report["nsight_systems"] = {"version": profiler_version, "rounds": []}
     if recipe is not None:
         report["recipe"] = recipe
     capture_opts = {
@@ -545,18 +564,23 @@ def main(argv=None):
         "include_output": True, "admission": plan.get("admission", "simultaneous"),
     }
     runs = []
+    profile_options = {"nsys": args.nsys} if args.nsys else {}
     for index in range(1, args.rounds + 1):
         order = ("baseline", "candidate") if index % 2 else ("candidate", "baseline")
-        files, startup = {}, {}
+        files, startup, profiles = {}, {}, {}
         for side in order:
             print(f"Round {index} {side}", flush=True)
             label = f"{index}-{side}"
             prefix = args.results / label
             with listener(specs[side], devices, host, port, model, authorization, prefix.with_suffix(".log"),
-                          plan.get("ready_timeout_s", 480), plan.get("shutdown_timeout_s", 360)) as (pid, elapsed):
+                          plan.get("ready_timeout_s", 480), plan.get("shutdown_timeout_s", 360), **profile_options) as (pid, elapsed):
                 files[side] = prefix.with_suffix(".json")
                 startup[side] = elapsed
                 parity.capture(SimpleNamespace(**capture_opts, label=label, out=files[side], worker_pid=[pid]))
+            if args.nsys:
+                profiles[side] = nsight_capture.collect(args.nsys, prefix)
+        if args.nsys:
+            report["nsight_systems"]["rounds"].append({"round": index, "arms": profiles})
         observed = launch_manifests(specs, args.control)
         for side in specs:
             if observed[side] != artifacts[side]:

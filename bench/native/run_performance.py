@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 
+import nsight_capture
 from paired_cuda import HERE, gpu_uuid, sha256
 from performance_reports import (DEFAULT_SLIGHT_DEGRADATION_PERCENT, OUTPUT_COMPARISONS, SHOW_OPTIONS, compare_summaries,
                                  comparison_lines, read_json, summary)
@@ -190,7 +191,7 @@ def host_jobs(plan, root, destination, rounds):
     ]
 
 
-def model_jobs(name, plan, root, destination, rounds):
+def model_jobs(name, plan, root, destination, rounds, *, nsys=None):
     dflash = name in (FLASH_DFLASH_TEST, FLASH_DFLASH_CAPPED_TEST)
     if name in FLASH_MODES or dflash:
         scenario = plan.get("flash_prefill")
@@ -199,7 +200,8 @@ def model_jobs(name, plan, root, destination, rounds):
         mode = "dflash2" if dflash else FLASH_MODES[name]
         flags = ["--baseline", required_path(root, scenario, "baseline"), "--model", required_path(root, scenario, "model"),
                  "--pack", required_path(root, scenario, "pack"), "--device-order", scenario["device_order"],
-                 "--mode", mode, "--rounds", round_count(scenario.get("rounds", rounds))]
+                 "--mode", mode]
+        rounds = round_count(scenario.get("rounds", rounds))
         if name == FLASH_DFLASH_CAPPED_TEST:
             flags.extend(("--expert-profile", required_path(root, scenario, "dflash_capped_expert_profile")))
         elif "expert_profile" in scenario:
@@ -207,17 +209,22 @@ def model_jobs(name, plan, root, destination, rounds):
         if dflash:
             flags.extend(("--dflash-pack", required_path(root, scenario, "dflash_pack"),
                           "--dflash-vocab", required_path(root, scenario, "dflash_vocab")))
-        return [
-            job("control", "flash_prefill.py", *flags, "--control", destination / "control"),
-            job("candidate", "flash_prefill.py", *flags, "--candidate", required_path(root, scenario, "candidate"),
-                destination / "candidate"),
-        ]
-    scenario = name.removeprefix("serve-")
-    model_plan = required_path(root, plan["model_serving"], scenario)
-    return [
-        job("control", "model_pairs.py", model_plan, destination / "control", "--control", "--rounds", rounds),
-        job("candidate", "model_pairs.py", model_plan, destination / "candidate", "--rounds", rounds),
+        runner = "flash_prefill.py"
+        control = [*flags, "--control"]
+        candidate = [*flags, "--candidate", required_path(root, scenario, "candidate")]
+    else:
+        scenario = name.removeprefix("serve-")
+        model_plan = required_path(root, plan["model_serving"], scenario)
+        runner = "model_pairs.py"
+        control = [model_plan, "--control"]
+        candidate = [model_plan]
+    jobs = [
+        job("control", runner, *control, destination / "control", "--rounds", rounds),
+        job("candidate", runner, *candidate, destination / "candidate", "--rounds", rounds),
     ]
+    if nsys:
+        jobs.append(job("nsight", runner, *candidate, destination / "nsight", "--rounds", 2, "--nsys", nsys))
+    return jobs
 
 
 def run_tests(output, scheduled, plan_path):
@@ -288,6 +295,7 @@ def main(argv=None):
                      help="maximum normalized slowdown shown in yellow (default %(default)s%%)")
     cli.add_argument("--comparison-output", type=Path, help="path for the comparison JSON file")
     cli.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="terminal comparison color")
+    cli.add_argument("--nsys", help="run an additional Nsight Systems replay for selected model tests")
     args = cli.parse_args(argv)
     try:
         if args.compare:
@@ -313,6 +321,10 @@ def main(argv=None):
             cli.error("running tests requires --plan and --results")
         rounds = round_count(plan.get("rounds", 3))
         selected = select_tests(tests, all_tests=args.all, suites=args.suite or (), names=args.test or ())
+        if args.nsys:
+            nsight_capture.version(args.nsys)
+            if not any(tests[name] == "models" for name in selected):
+                cli.error("--nsys requires at least one model test")
         output = args.results.resolve()
         schedule = {}
         for name in selected:
@@ -322,9 +334,9 @@ def main(argv=None):
             elif tests[name] == "host":
                 schedule[name] = host_jobs(plan, root, destination, rounds)
             else:
-                schedule[name] = model_jobs(name, plan, root, destination, rounds)
+                schedule[name] = model_jobs(name, plan, root, destination, rounds, nsys=args.nsys)
         return run_tests(output, schedule, args.plan)
-    except (OSError, ValueError, TypeError, KeyError, argparse.ArgumentTypeError) as error:
+    except (OSError, ValueError, TypeError, KeyError, argparse.ArgumentTypeError, subprocess.CalledProcessError) as error:
         cli.exit(2, f"performance: {error}\n")
 
 

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 
+import nsight_capture
 from paired_cuda import HERE, output, sha256, summarize
 
 
@@ -438,7 +439,9 @@ def main():
     continuation.add_argument("--diagnostic-continuation-token", action="append", type=int, metavar="TOKEN",
                               help="append one token to the continuation prefix, repeat in prompt order")
     cli.add_argument("results", type=Path, help="new directory for report and worker logs")
+    cli.add_argument("--nsys", help="Pascal-compatible Nsight Systems CLI for a diagnostic replay")
     args = cli.parse_args()
+    profiler_version = nsight_capture.version(args.nsys) if args.nsys else None
     if args.trace_fixed_prefill and args.mode != "fixed":
         cli.error("--trace-fixed-prefill requires --mode fixed")
     dflash = args.mode == "dflash2"
@@ -473,6 +476,9 @@ def main():
         "device": output(["nvidia-smi", "-i", args.device_order,
                           "--query-gpu=name,uuid,pci.bus_id,driver_version,memory.total", "--format=csv"]).strip(),
     }
+    if args.nsys:
+        data["diagnostic_only"] = True
+        data["nsight_systems"] = {"version": profiler_version, "rounds": []}
     if continuation_prefix is not None:
         data["diagnostic_continuation_prefix"] = continuation_prefix
         data["diagnostic_only"] = True
@@ -523,11 +529,17 @@ def main():
     temporary = result.with_suffix(".tmp")
     for index in range(args.rounds):
         order = ("baseline", "candidate") if index % 2 == 0 else ("candidate", "baseline")
-        round_results = {}
+        round_results, profiles = {}, {}
         for role in order:
             print(f"Round {index + 1}: {role}", flush=True)
-            round_results[role] = capture(argv[role], env, args.results / f"{index + 1}-{role}", args.timeout, mode=args.mode,
+            prefix = args.results / f"{index + 1}-{role}"
+            command = nsight_capture.command(args.nsys, prefix, argv[role]) if args.nsys else argv[role]
+            round_results[role] = capture(command, env, prefix, args.timeout, mode=args.mode,
                                           continuation_prefix=continuation_prefix, trace_dflash2=args.trace_dflash2)
+            if args.nsys:
+                profiles[role] = nsight_capture.collect(args.nsys, prefix)
+        if args.nsys:
+            data["nsight_systems"]["rounds"].append({"round": index + 1, "arms": profiles})
         if input_files(args.model, args.pack, args.expert_profile) != data["input_files"]:
             raise RuntimeError("Flash-Next model, pack, or expert profile changed during the comparison")
         if draft_sources and {name: file_snapshot(path) for name, path in draft_sources.items()} != data["draft_inputs"]:

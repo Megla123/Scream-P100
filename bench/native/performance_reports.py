@@ -132,6 +132,7 @@ def summary(directory, tests):
     groups = defaultdict(list)
     outputs = defaultdict(list)
     reports = {}
+    profiles = {}
     for test in tests:
         folder = directory / test
         paths = sorted((*folder.glob("*.json"), *folder.glob("*/report.json")))
@@ -139,6 +140,9 @@ def summary(directory, tests):
         for path in paths:
             data = read_json(path)
             report = str(path.relative_to(directory))
+            if "nsight_systems" in data:
+                profiles[test] = {"report": report, **data["nsight_systems"]}
+                continue
             for key, contract, correctness, original, candidate, ratio in measurements(test, path, data):
                 groups[key].append({
                     "report": report, "contract": contract, "correctness": correctness,
@@ -160,7 +164,7 @@ def summary(directory, tests):
             "runs": samples,
         })
     fields = ("test", "comparison", "hardware", "variant", "case")
-    return {"version": VERSION, "reports": reports, "measurements": normalized,
+    return {"version": VERSION, "reports": reports, "measurements": normalized, "nsight_systems": profiles,
             "model_outputs": [dict(zip(fields, key), runs=runs) for key, runs in outputs.items()]}
 
 
