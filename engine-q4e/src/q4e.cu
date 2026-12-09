@@ -934,6 +934,58 @@ void prof_print() {
 // ------------------------------------------------------------------ one token through the model
 namespace pf {
 struct Reader;   // q4e_pf_read.cuh: a prompt but its last token in chunks
+
+// Some boards report peer access yet deliver nothing: with the IOMMU translating DMA (Ubuntu's default DMA-FQ, no
+// iommu=pt), peer copies and peer stores land as zeros with no CUDA error; a board that drops peer traffic would too. p2p_probe turns peer access on, sends a
+// pattern each way by copy and by a kernel's stores into the other card's memory, and checks every word; on a mismatch
+// it turns peer access off again so cudaMemcpyPeer falls back to host memory (the same bits).
+__global__ void k_p2p_store(unsigned* dst, const unsigned* src, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+static bool p2p_probe(int d0, int d1) {
+    if (const char* e = std::getenv("Q4E_P2P_PROBE"); e && std::string(e) == "0") return true;
+    const int n = 1 << 18;   // 1 MiB
+    std::vector<unsigned> h(n), back(n);
+    for (int i = 0; i < n; ++i) h[i] = (unsigned) i * 2654435761u ^ 0x5bd1e995u;
+    const int dev[2] = {d0, d1};
+    unsigned *src[2], *dst[2];
+    for (int c = 0; c < 2; ++c) {
+        CK(cudaSetDevice(dev[c]));
+        const cudaError_t pe = cudaDeviceEnablePeerAccess(dev[1 - c], 0);
+        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); return false; }
+        CK(cudaMalloc(&src[c], (size_t) n * 4));
+        CK(cudaMalloc(&dst[c], (size_t) n * 4));
+        CK(cudaMemcpy(src[c], h.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+    }
+    bool ok = true;
+    for (int c = 0; c < 2 && ok; ++c) {
+        const int o = 1 - c;
+        CK(cudaSetDevice(dev[o]));
+        CK(cudaMemset(dst[o], 0, (size_t) n * 4));
+        CK(cudaMemcpyPeer(dst[o], dev[o], src[c], dev[c], (size_t) n * 4));   // a copy c -> o
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(back.data(), dst[o], (size_t) n * 4, cudaMemcpyDeviceToHost));
+        ok = back == h;
+        if (!ok) break;
+        CK(cudaMemset(dst[o], 0, (size_t) n * 4));
+        CK(cudaDeviceSynchronize());
+        CK(cudaSetDevice(dev[c]));
+        k_p2p_store<<<64, 256>>>(dst[o], src[c], n);   // card c's stores into card o's memory
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+        CK(cudaSetDevice(dev[o]));
+        CK(cudaMemcpy(back.data(), dst[o], (size_t) n * 4, cudaMemcpyDeviceToHost));
+        ok = back == h;
+    }
+    for (int c = 0; c < 2; ++c) {
+        CK(cudaSetDevice(dev[c]));
+        CK(cudaFree(src[c]));
+        CK(cudaFree(dst[c]));
+        if (!ok) cudaDeviceDisablePeerAccess(dev[1 - c]);
+    }
+    cudaGetLastError();
+    return ok;
+}
 }
 struct Engine {
     GgufMin g;
@@ -1182,6 +1234,10 @@ struct Engine {
             if (!a || !b) {
                 p2p = false;
                 std::fprintf(stderr, "q4e: the cards cannot reach each other's memory (no P2P): exchanges through host memory\n");
+            } else if (!pf::p2p_probe(k[0].dev, k[1].dev)) {
+                p2p = false;
+                std::fprintf(stderr, "q4e: the cards report P2P but a test copy between them came back as zeros: exchanges through host "
+                                     "memory (with an Intel IOMMU translating DMA, iommu=pt on the kernel command line usually fixes P2P)\n");
             }
         }
         if (!p2p) {
@@ -1219,7 +1275,11 @@ struct Engine {
         unsigned long long* r8[2];
         for (int c = 0; c < 2; ++c) {
             CK(cudaSetDevice(k[c].dev));
-            CK(cudaDeviceEnablePeerAccess(k[1 - c].dev, 0));
+            {   // p2p_probe may have turned it on already
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(k[1 - c].dev, 0);
+                if (pe != cudaErrorPeerAccessAlreadyEnabled) CK(pe);
+                cudaGetLastError();
+            }
             CK(cudaMalloc(&rs[c], sb));
             CK(cudaMalloc(&rf[c], 128));
             CK(cudaMemset(rf[c], 0, 128));

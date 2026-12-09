@@ -562,11 +562,15 @@ struct Reader {
                 }
                 b[c][0].stg = b[c][1].stg = &sg;
             }
-            // without peer access (cards that cannot reach each other) cudaMemcpyPeerAsync goes through host memory: slower, the same bits
-            const cudaError_t pe = cudaDeviceEnablePeerAccess(en.k[1 - c].dev, 0);
-            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled && pe != cudaErrorPeerAccessUnsupported)
-                throw std::runtime_error("q4e-pf: peer access");
-            cudaGetLastError();
+            // without peer access (cards that cannot reach each other) cudaMemcpyPeerAsync goes through host memory: slower, the same bits.
+            // Only where the engine's exchange runs card to card: Q4E_XCHG=host, or a failed p2p_probe (cards that report peer
+            // access but deliver zeros), leaves it off so these copies take the host path too.
+            if (en.p2p) {
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(en.k[1 - c].dev, 0);
+                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled && pe != cudaErrorPeerAccessUnsupported)
+                    throw std::runtime_error("q4e-pf: peer access");
+                cudaGetLastError();
+            }
         }
         for (int il = 0; il < NL; ++il)
             if (en.k[0].L[il].ple) ple_last = il;
