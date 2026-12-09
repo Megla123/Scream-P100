@@ -160,6 +160,11 @@ if(SCREAM_UNIFIED_UPSTREAM_STRATA)
   set(STRATA_PORTABLE ON)
   set(STRATA_EXPERIMENTAL_SM60 ON)
   add_subdirectory("${_stage}" strata-upstream EXCLUDE_FROM_ALL)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # The expert pool's internal calls can use the same inlining as the standalone worker.
+    set_property(SOURCE "${_stage}/src/kernels/cpu/pool.cpp" DIRECTORY "${_stage}"
+      APPEND PROPERTY COMPILE_OPTIONS -fno-semantic-interposition)
+  endif()
 else()
   add_subdirectory("${_stage}/${_ink_rel}" strata-inkling EXCLUDE_FROM_ALL)
 endif()
