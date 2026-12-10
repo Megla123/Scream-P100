@@ -76,6 +76,9 @@ public:
     }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
+    // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
+    // have had their say; 0: none). The INFO line prints it, so what the banner says is what the engine holds
+    virtual long conversation_cache_mib() const { return 0; }
 
     // ---- images (GENI, --vision): the image-pad token a prompt's picture runs are made of (-1: no images), and the
     // pictures of the conversation the next read goes on with (all of them, in cell order; none: text only). Their rows
@@ -155,7 +158,9 @@ struct ServeArgs {
     int spec = 0;      // --spec: MTP drafts a window (0: none)
     int lookup = 0;    // --lookup: prompt-lookup drafts a window (0: none)
     int batch = 1;
-    long cache_mib = 0;
+    long cache_mib = -1;   // --conversation-cache-mib (-1 or 0: not given — the q4e templates pass 0, and a 0 there must not
+                           // turn parking off). A value above 0 sets the park pool's budget unless Q4E_PARK_MIB is set too
+                           // (then the environment wins, said once)
     bool vision = false;   // --vision: GENI requests (pictures as strata-vision's embeddings)
 };
 ServeArgs parse_serve_args(int argc, char** argv);

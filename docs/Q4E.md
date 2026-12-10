@@ -214,6 +214,7 @@ Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,88
 | Variable | Default (profile) | What |
 |---|---|---|
 | `--batch N` | 4 | conversations at once (1: one at a time) |
+| `--conversation-cache-mib M` | unset (4000 a card) | q4e's conversation cache is the park pool: M above 0 sets its budget a card (the templates pass 0, "leave it alone"; `Q4E_PARK_MIB=0` is how parking is turned off). `Q4E_PARK_MIB` wins when both are set, said once; the INFO line prints the budget in force |
 | `Q4E_SLOT_CTX` | 16384 (32768,8192) | positions of each extra slot: one size for all, or a list from slot 1 on (the last for the rest), each a multiple of 256 |
 | `Q4E_SLOT_SPARE` | 2048 | positions a conversation moving out of slot 0 (or a prompt read in an extra slot) should find free beyond its own; the smallest such slot is taken |
 | `Q4E_SLOT_FULL` | hold | `end`: a conversation that fills its extra slot ends its reply (`length`), as before 10 Dec, instead of going on in slot 0 |
@@ -285,6 +286,30 @@ one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install i
 
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
+
+## Parked conversations
+
+A conversation the engine is not reading now goes to host memory instead of being read again. Before a prompt read writes
+over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
+(`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
+a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
+shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768) are parked as
+read, at their checkpoint, so the same prompt sent again reads only its last token. The pool is first fit, and when it is
+full the oldest conversation goes to make room — oldest first, whatever its size. What a conversation costs parked is
+about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved conversations' worth.
+
+Two things we measured that the knobs do not say:
+
+- **Page-locked, so the budget has a wall below free RAM.** The pool is allocated once and never given back, so raising
+  `Q4E_PARK_MIB` trades against every other pinned allocation, not against the page cache. At 24000-30000 a card
+  (~48-60 GB pinned on a 125 GB host, with the K/V tier and the token tables beside it) fresh reads over ~90k positions
+  then failed outright: `out of memory at cudaMalloc` for the checkpoint a read's last chunk allocates on the cards. Two
+  interleaved conversations of ~140k positions each fit in 8000-12000 a card; one conversation's worth fits in the
+  default 4000.
+- **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
+  entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
+  tens of GB free. The pool's size is the whole lever today: a conversation that must not be thrown out has to stay
+  within reach of one of the cards' slots.
 
 ## Pictures
 
