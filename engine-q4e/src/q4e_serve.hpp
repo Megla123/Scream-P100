@@ -110,6 +110,12 @@ public:
         (void) s;
         return 0;
     }
+    // slot s's conversation filled the room it has: 1 it has room again (moved to a larger place), 0 not yet (the serving loop
+    // holds it and asks again when another reply ends), -1 never (its reply ends: length)
+    virtual int batch_grow(int s) {
+        (void) s;
+        return -1;
+    }
     // slot s's request ended
     virtual void batch_end(int s) { (void) s; }
     // ---- drafts in the batch slots' windows (optional; false: batch_step's one token a slot). batch_mtp: each of slots[0 .. n)
@@ -127,6 +133,13 @@ public:
         (void) slots, (void) rows, (void) n, (void) toks, (void) next, (void) mtp;
     }
     virtual void batch_commit(const int* slots, int n, const int* keep) { (void) slots, (void) n, (void) keep; }
+    // after batch_verify, before batch_commit: slot s's row r (r = 0: batch_logits), so a sampled conversation picks a row at a
+    // time over its drafts; nullptr: rows past the first are not kept (no drafts for a sampled conversation)
+    virtual const float* batch_logits_row(int s, int r) { return r == 0 ? batch_logits(s) : nullptr; }
+    virtual bool batch_drafts_sampled() const { return false; }   // batch_logits_row has every row: sampled slots draft too
+    // after batch_commit: slot s goes on with another token than the greedy one of its last kept row (a sampled pick), so the
+    // draft the draft layer made from that row's pair is not for it
+    virtual void batch_drop_draft(int s) { (void) s; }
     // a batched window's ms for T rows over n slots, with or without the draft layer after it (the serving loop's plan: drafts where
     // they are expected to pay); 0: unknown
     virtual double batch_ms(int T, int n, bool mtp) const {

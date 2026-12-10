@@ -16,7 +16,9 @@ config without it runs as before, so one Strata checkout serves Flash-Next and Q
     slots; q4e applies it in the slot. Other engines are refused as before.
   - a batch read q4e refuses for room ("... has nowhere to go": the prompt and the decoding conversation are both longer than
     an extra slot) waits for that conversation to end: Strata gave up after 6 refusals (~5 s) with a 503, so a second chat
-    with a long prompt failed while the first one still wrote. Such refusals count 1/400 (~25 minutes of tries).
+    with a long prompt failed while the first one still wrote. Such refusals count 1/400, and after each the request gives
+    the control lines back and waits up to a second (a reply that ends wakes it): ~40 minutes of tries (10 Dec; the first
+    version of 8 Dec tried again at once and gave up after ~2 minutes; it is upgraded in place).
 Idempotent: a file that has the change already is left alone. Run by setup.sh --model qwen4_35b.
 """
 import re
@@ -71,10 +73,62 @@ sub(Path(sys.argv[1]) / "tools" / "vision" / "gguf_meta.h",
 sub(D / "logit_bias.py", """        if getattr(engine, "batch", 0):""",
     """        # q4e applies a request's list in its batch slot too (BGEN takes the same keys as GEN, each slot its own picker)
         if getattr(engine, "batch", 0) and getattr(engine, "info", {}).get("engine") != "q4e":""")
-sub(D / "server.py", """                        refused += 1
-                        print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot \"""",
-    """                        # q4e's "... has nowhere to go": no slot holds this prompt while another conversation decodes;
+# a batch read q4e refuses for room: Strata's block, or this change's first version (8 Dec: 1/400 a refusal, but the next try
+# took another free slot at once, so the 2,400 tries were over in ~2 minutes and a waiting agent's request ended empty)
+_REFUSED_TAIL = """                        print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot "
+                              f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
+                        if refused > self.BGEN_REFUSALS_MAX:
+                            raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
+                                      retry_after=5) from e
+                        self.slot_live[slot] = None
+                        self.slot_held[slot] = []
+                        phase = "none"
+                        self._ctl_erred = False
+                        self._park_slot(slot)
+                        slot = None
+                        continue
+"""
+_REFUSED_V0 = """                        refused += 1
+""" + _REFUSED_TAIL
+_REFUSED_V1 = """                        # q4e's "... has nowhere to go": no slot holds this prompt while another conversation decodes;
                         # it waits for that one to end (a long reply takes minutes) instead of a 503 after 6 tries
                         refused += 1 / 400 if "has nowhere to go" in str(e) else 1
-                        print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot \"""")
+""" + _REFUSED_TAIL
+_REFUSED_V2 = """                        # q4e's "... has nowhere to go": no slot holds this prompt while another conversation decodes;
+                        # it waits for that one to end (a long reply takes minutes) instead of a 503 after 6 tries: a try a
+                        # second at most (a reply that ends wakes it sooner), the control lines given back meanwhile, 2,400
+                        # tries (~40 minutes; 10 Dec: without the wait the next try took another free slot at once and the
+                        # tries were over in ~2 minutes, an agent's request ending without a token)
+                        nowhere = "has nowhere to go" in str(e)
+                        refused += 1 / 400 if nowhere else 1
+                        if not nowhere or round(refused * 400) % 60 == 1:
+                            print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot "
+                                  f"({refused:.3g}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
+                        if refused > self.BGEN_REFUSALS_MAX:
+                            raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
+                                      retry_after=5) from e
+                        self.slot_live[slot] = None
+                        self.slot_held[slot] = []
+                        phase = "none"
+                        self._ctl_erred = False
+                        self._park_slot(slot)
+                        slot = None
+                        if nowhere:   # (the control lines taken again after the wait, as the wait for a free slot does)
+                            if holding:
+                                self.ctl.release()
+                                holding = False
+                            with self.slot_cv:
+                                self.slot_cv.wait(timeout=1.0)
+                            if cancel.is_set():
+                                return
+                            ok = yield from self._take_control(cancel, len(prompt))
+                            if not ok:
+                                return
+                            holding, born = True, self.gen
+                        continue
+"""
+s = (D / "server.py").read_text(encoding="utf-8")
+if _REFUSED_V2 not in s:
+    old = _REFUSED_V1 if s.count(_REFUSED_V1) == 1 else _REFUSED_V0
+    sub(D / "server.py", old, _REFUSED_V2)
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")

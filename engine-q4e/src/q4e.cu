@@ -59,9 +59,34 @@ constexpr float EPS = 1e-6f, ROPE_BASE = 1e7f;
 // already), the raw keys in mapped host memory; QSA from 2051 on
 inline int MAXPOS = Q4E_MAXPOS;
 inline int ctx_round(long n) { return (int) std::max(4096L, (n + 255) / 256 * 256); }
-// conversation slots the K/V's allocation leaves room for (serve --batch, set before an Engine is made): KV_SLOTS - 1 extra slots of
-// KV_SLOT_CTX positions each (their K/V, pooled keys and recurrent states on the cards)
-inline int KV_SLOTS = 1, KV_SLOT_CTX = 16384;
+// conversation slots the K/V's allocation leaves room for (serve --batch, set before an Engine is made): KV_SLOTS - 1 extra slots,
+// extra slot s of slot_ctx_of(KV_SLOT_CTXS, s) positions (their K/V, pooled keys and recurrent states on the cards)
+inline int KV_SLOTS = 1;
+inline std::vector<int> KV_SLOT_CTXS{16384};
+// extra slot s's positions (s >= 1) from a list of sizes, one a slot from slot 1 on (the last for every slot past the list)
+inline int slot_ctx_of(const std::vector<int>& v, int s) {
+    if (v.empty()) return 16384;
+    return v[(size_t) std::min(std::max(s, 1), (int) v.size()) - 1];
+}
+// Q4E_SLOT_CTX (10 Dec): one size for every extra slot ("8192"), or a size a slot from slot 1 on ("40960,8192"; the last one
+// for the slots past the list), so one extra slot can hold a long conversation (an agent's) beside short ones. Each a multiple
+// of 256, at least 4096
+inline std::vector<int> slot_ctx_env(int def) {
+    std::vector<int> v;
+    if (const char* e = std::getenv("Q4E_SLOT_CTX")) {
+        const char* p = e;
+        while (*p) {
+            char* end = nullptr;
+            const long n = std::strtol(p, &end, 10);
+            if (end == p) throw std::runtime_error(std::string("q4e: Q4E_SLOT_CTX: sizes separated by commas, not ") + e);
+            v.push_back((int) std::max(4096L, n / 256 * 256));
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+    }
+    if (v.empty()) v.push_back(def);
+    return v;
+}
 // pictures (serve --vision, set before an Engine is made): slot 0's rotary table on each card, MAXPOS x 3 ints (9.4 MB at 768k)
 inline bool VISION = false;
 // the dense attention kernels without QSA (k_attn_dec2 without graphs, k_w_attn with Q4E_OFF=attn3) keep scores for this many positions
@@ -354,7 +379,7 @@ struct Card {
     int nsl = 1;                      // slots
     SPtr* d_sp = nullptr;             // [(NL + 1) x nsl]: each layer's slots' states, the MTP layer's last
     std::vector<SPtr> h_sp;           // d_sp's host copy
-    std::vector<int*> srt;            // slot s >= 1's rotary table (--vision: slot_ctx x 3 ints; slot 0's is rtab)
+    std::vector<int*> srt;            // slot s >= 1's rotary table (--vision: its positions x 3 ints; slot 0's is rtab)
     MTab *d_mt = nullptr, *d_mtm = nullptr, *h_mt = nullptr, *h_mtm = nullptr;
     cudaGraphExec_t mtex[TS + 1] = {}, mtmex[TS + 1] = {};
     struct Slot {
@@ -1053,24 +1078,26 @@ struct Engine {
         const size_t per = (size_t) 2 * HD * 2 * na;
         // the extra slots' room (Engine::slot_bytes, with 48 MB for the recurrent states); fewer slots when the cache would be smaller
         // than Q4E_KV_MIN_CACHE positions (65536) with them
-        const size_t slot = (size_t) KV_SLOT_CTX * per + (size_t) (KV_SLOT_CTX / 4) * IDX_D * 2 * ni + (48u << 20);
+        auto slot_b = [&](int c) { return (size_t) c * per + (size_t) (c / 4) * IDX_D * 2 * ni + (48u << 20); };
         const long minc = std::getenv("Q4E_KV_MIN_CACHE") ? std::atol(std::getenv("Q4E_KV_MIN_CACHE")) : 65536;
         const size_t keep = (size_t) (std::getenv("Q4E_KV_KEEP_MIB") ? std::atoi(std::getenv("Q4E_KV_KEEP_MIB")) : 1500) << 20;
         // two tiers: room for the reader of 4096 too (Q4E_KV_KEEP_TIER_MIB, 2000; 5 Dec: at 529k the read's copies from host memory
         // were ~0.38 ms a token with halves of 1024)
         const size_t kt = (size_t) (std::getenv("Q4E_KV_KEEP_TIER_MIB") ? std::atoi(std::getenv("Q4E_KV_KEEP_TIER_MIB")) : 2000) << 20;
         long cap = 0;
-        size_t pool = pool0;
-        for (;;) {
-            pool = pool0 + (size_t) (KV_SLOTS - 1) * slot;
+        size_t pool = pool0, slots = 0;
+        for (;;) {   // (the last extra slot goes first)
+            slots = 0;
+            for (int s = 1; s < KV_SLOTS; ++s) slots += slot_b(std::min(slot_ctx_of(KV_SLOT_CTXS, s), MAXPOS));
+            pool = pool0 + slots;
             cap = fr > keep + pool ? (long) ((fr - keep - pool) / per) : 0;
             if (cap < MAXPOS) cap = fr > kt + pool ? (long) ((fr - kt - pool) / per) : 0;
             if (cap >= std::min<long>(minc, MAXPOS) || KV_SLOTS <= 1) break;
             --KV_SLOTS;
         }
         if (KV_SLOTS > 1 || cap < MAXPOS)
-            std::fprintf(stderr, "q4e: K/V: %.2f GB free on the cards, %.2f GB pooled keys, %d slots (%.2f GB each beside slot 0), %.2f GB kept\n",
-                         fr / 1e9, pool0 / 1e9, KV_SLOTS, slot / 1e9, (cap < MAXPOS ? kt : keep) / 1e9);
+            std::fprintf(stderr, "q4e: K/V: %.2f GB free on the cards, %.2f GB pooled keys, %d slots (%.2f GB the extra ones beside slot 0), %.2f GB kept\n",
+                         fr / 1e9, pool0 / 1e9, KV_SLOTS, slots / 1e9, (cap < MAXPOS ? kt : keep) / 1e9);
         if (const char* e = std::getenv("Q4E_KV_CACHE")) cap = std::min(cap, std::atol(e));
         cap = cap / 4 * 4;
         kv_tier = cap < MAXPOS;
@@ -2452,7 +2479,9 @@ struct Engine {
         }
     }
     // ---- conversation slots (the windows of several conversations; one conversation runs the graphs above, unchanged)
-    int nslot = 1, slot_ctx = MAXPOS;
+    int nslot = 1;
+    std::vector<int> sctx{MAXPOS};         // slot s's positions (slot 0: MAXPOS; the extra slots' can differ, Q4E_SLOT_CTX)
+    int scap(int s) const { return s == 0 ? MAXPOS : sctx[(size_t) s]; }
     std::vector<std::vector<int>> shist;   // slot s >= 1's tokens (slot 0's: hist)
     std::vector<int>& slot_hist(int s) { return s == 0 ? hist : shist[s]; }
     const std::vector<int>& slot_hist(int s) const { return s == 0 ? hist : shist[s]; }
@@ -2469,10 +2498,12 @@ struct Engine {
         if (k[0].mtp.Kc) b += (size_t) ctx * HD + (size_t) (ctx / 4) * IDX_D / 2;   // the MTP layer's
         return 4 * b;
     }
-    // n slots, the extra ones with K/V for ctx positions (slot 0: the Layer fields, the two tiers' when K/V has them; the others on
-    // the cards)
-    void setup_slots(int n, int ctx) {
-        nslot = std::max(1, std::min(n, TMAX)), slot_ctx = std::min(ctx, MAXPOS) / 256 * 256;
+    // n slots, extra slot s with K/V for slot_ctx_of(ctxs, s) positions (slot 0: the Layer fields, the two tiers' when K/V has them;
+    // the others on the cards)
+    void setup_slots(int n, const std::vector<int>& ctxs) {
+        nslot = std::max(1, std::min(n, TMAX));
+        sctx.assign((size_t) nslot, MAXPOS);
+        for (int s = 1; s < nslot; ++s) sctx[(size_t) s] = std::min(slot_ctx_of(ctxs, s), MAXPOS) / 256 * 256;
         shist.assign(nslot, {});
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
@@ -2480,7 +2511,8 @@ struct Engine {
             for (int s = 0; s < nslot; ++s) {
                 Card::Slot& S = kc.slots[s];
                 const bool own = s == 0;
-                S.ctx = own ? MAXPOS : slot_ctx;
+                const int slot_ctx = scap(s);
+                S.ctx = slot_ctx;
                 for (auto& L : kc.L) {
                     S.Kc.push_back(L.Kc ? (own ? L.Kc : halloc((size_t) slot_ctx * HD)) : nullptr);
                     S.Vc.push_back(L.Vc ? (own ? L.Vc : halloc((size_t) slot_ctx * HD)) : nullptr);
@@ -2522,7 +2554,7 @@ struct Engine {
             kc.h_sp = tab;   // (set_slot_images points a slot's rtab at its table)
             sgeo.resize((size_t) nslot);
             kc.srt.assign((size_t) nslot, nullptr);
-            for (int s = 1; s < nslot && VISION; ++s) CK(cudaMalloc(&kc.srt[(size_t) s], (size_t) slot_ctx * 3 * 4));
+            for (int s = 1; s < nslot && VISION; ++s) CK(cudaMalloc(&kc.srt[(size_t) s], (size_t) scap(s) * 3 * 4));
             CK(cudaMalloc(&kc.d_mt, sizeof(MTab)));
             CK(cudaMalloc(&kc.d_mtm, sizeof(MTab)));
             CK(cudaMemset(kc.d_mt, 0, sizeof(MTab)));
@@ -2538,7 +2570,9 @@ struct Engine {
         if (nslot > 1) {
             size_t fr, tot;
             CK(cudaMemGetInfo(&fr, &tot));
-            std::fprintf(stderr, "q4e: %d conversation slots (the extra ones %d positions), %.2f GB left on card 1\n", nslot, slot_ctx, fr / 1e9);
+            std::string sizes;
+            for (int s = 1; s < nslot; ++s) sizes += (s > 1 ? "," : "") + std::to_string(scap(s));
+            std::fprintf(stderr, "q4e: %d conversation slots (the extra ones %s positions), %.2f GB left on card 1\n", nslot, sizes.c_str(), fr / 1e9);
         }
     }
     // slot `from`'s state (its first npos positions) into slot `to` (npos within both), and its tokens
@@ -2595,6 +2629,7 @@ struct Engine {
         uint8_t* h[2] = {};
         size_t off = 0, bytes = 0;   // its place in the pools, its size (a card's)
         long used = 0;               // the last park or bring back (the oldest goes first)
+        bool pin = false;            // never thrown out to make room (a decoding conversation parked for a moment)
     };
     std::vector<Parked> park;
     uint8_t* park_pool[2] = {};
@@ -2666,12 +2701,13 @@ struct Engine {
                 park_pool[kc.c] = (uint8_t*) host_alloc(park_cap(), cudaHostAllocPortable);
             }
         size_t off;
-        while ((off = park_fit(bytes)) == SIZE_MAX && !park.empty()) {   // the oldest out until a gap fits
-            size_t o = 0;
-            for (size_t i = 1; i < park.size(); ++i)
-                if (park[i].used < park[o].used) o = i;
-            park_used -= park[o].bytes;
-            park.erase(park.begin() + (long) o);
+        while ((off = park_fit(bytes)) == SIZE_MAX && !park.empty()) {   // the oldest out until a gap fits (a pinned one stays)
+            long o = -1;
+            for (size_t i = 0; i < park.size(); ++i)
+                if (!park[i].pin && (o < 0 || park[i].used < park[(size_t) o].used)) o = (long) i;
+            if (o < 0) break;
+            park_used -= park[(size_t) o].bytes;
+            park.erase(park.begin() + o);
         }
         if (off == SIZE_MAX) return;
         Parked p;
@@ -2710,11 +2746,24 @@ struct Engine {
     // parked conversation i counts as used now: a park_slot before its unpark throws the others out first. park_slot moves the
     // indices (it erases the oldest), so the conversation is looked up again after it
     void park_touch(int i) { park[(size_t) i].used = ++park_clock; }
+    // the parked conversation that is exactly toks (-1: none); pinned, or not, so no park_slot throws it out meanwhile
+    int park_exact(const std::vector<int>& toks) const {
+        int len = 0;
+        const int i = park_find(toks.data(), (int) toks.size(), len);
+        return i >= 0 && len == (int) toks.size() ? i : -1;
+    }
+    void park_pin(int i, bool on) { park[(size_t) i].pin = on; }
+    // a card's bytes slot s's first npos positions take parked
+    size_t park_bytes(int s, int npos) {
+        size_t b = 0;
+        each_slot_buf(k[0], s, npos, [&](void*, size_t n, bool, bool) { b += n; });
+        return b;
+    }
     // parked conversation i into slot s (slot 0 in two tiers: its host rows, and an empty cache)
     void unpark(int i, int s) {
         Parked& p = park[(size_t) i];
         const int npos = (int) p.toks.size();
-        if (npos > (s == 0 ? MAXPOS : slot_ctx)) throw std::runtime_error("q4e: a parked conversation longer than the slot");
+        if (npos > scap(s)) throw std::runtime_error("q4e: a parked conversation longer than the slot");
         sync();
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
@@ -2791,7 +2840,7 @@ struct Engine {
         std::vector<int> pos((size_t) n, 0), mpos((size_t) n, 0);
         for (int s = 0, row = 0; s < n; ++s) {
             auto& h = slot_hist(s);
-            if ((int) h.size() + lay[s] > (s == 0 ? MAXPOS : slot_ctx)) throw std::runtime_error("q4e: a slot is full");
+            if ((int) h.size() + lay[s] > scap(s)) throw std::runtime_error("q4e: a slot is full");
             pos[(size_t) s] = (int) h.size(), mpos[(size_t) s] = (int) h.size() + 1;
             for (int j = 0; j < lay[s]; ++j, ++row) {
                 emb_row(toks[row], (int) h.size(), k[0].h_wemb + row * N, s);
@@ -3240,7 +3289,7 @@ struct Engine {
     // slot s's pictures (in order, cells of its conversation as the request numbers them): the rows for the reads, and the rotary
     // table of the slot's whole context on both cards (as Strata's set_images); none: a cell's position is the cell again
     void set_slot_images(int s, const std::vector<Image>& images) {
-        const int cap = s == 0 ? MAXPOS : slot_ctx;
+        const int cap = scap(s);
         int end = 0;
         for (const Image& im : images) {
             if (im.nx < 1 || im.ny < 1 || im.n != im.nx * im.ny) throw std::runtime_error("q4e: an image's cells are not its grid");
@@ -3534,7 +3583,20 @@ class Served : public ServeEngine {
     std::vector<int> es, owner;
     int last_n = 0;   // the last batch_step's slots (1: the one-conversation window)
     int batch_slots() const override { return en.nslot > 1 ? en.nslot : 0; }
-    int cap(int k) const { return k == 0 ? MAXPOS : en.slot_ctx; }
+    int cap(int k) const { return en.scap(k); }
+    // the free extra slot that takes npos positions, the smallest such (the large ones stay free for long conversations); -1: none
+    int free_fit(int npos) const {
+        int best = -1;
+        for (int k = 1; k < en.nslot; ++k)
+            if (owner[k] < 0 && npos <= cap(k) && (best < 0 || cap(k) < cap(best))) best = k;
+        return best;
+    }
+    // room a decoding conversation that moves out of slot 0 should find in its new slot beyond what it holds (Q4E_SLOT_SPARE, 2048
+    // positions; 10 Dec: a move with 8 to spare filled the slot a few hundred tokens later)
+    static int slot_spare() {
+        static const int v = [] { const char* e = std::getenv("Q4E_SLOT_SPARE"); return e ? std::max(8, std::atoi(e)) : 2048; }();
+        return v;
+    }
     void move_engine(int from, int to) {
         en.copy_slot(from, to, (int) en.slot_hist(from).size());
         if (!sd0.empty()) sd0[to] = sd0[from], sp0[to] = sp0[from], smrow[to] = smrow[from], sd0[from] = -1, smrow[from] = -1;
@@ -3547,15 +3609,55 @@ class Served : public ServeEngine {
     void batch_hold() override {
         if (owner.empty() || owner[0] < 0) return;
         const int n = (int) en.hist.size();
-        for (int k = 1; k < en.nslot; ++k)
-            if (owner[k] < 0 && n + 8 <= cap(k)) {
-                en.park_slot(k);   // the free slot's conversation, before the move writes over it
-                move_engine(0, k);
-                pend.on = false;
-                d0 = -1;
-                return;
-            }
+        int k = free_fit(n + slot_spare());   // a slot it can grow in, else the smallest that takes it
+        if (k < 0) k = free_fit(n + 8);
+        if (k >= 0) {
+            en.park_slot(k);   // the free slot's conversation, before the move writes over it
+            move_engine(0, k);
+            pend.on = false;
+            d0 = -1;
+            return;
+        }
         throw std::runtime_error("refused: the decoding slot in engine slot 0 (" + std::to_string(n) + " positions) has nowhere to go");
+    }
+    // ---- a decoding conversation that fills its extra slot (10 Dec; before, its reply ended there: "length", an agent's step cut
+    // short): it goes on in engine slot 0 when that is free (slot 0's last conversation parked, its next turn finds it there), or
+    // in place of slot 0's decoding conversation when that one fits this slot with room to spare (it moves here; this one is
+    // parked and brought back into slot 0, whose K/V has every position). 1: room now; 0: neither yet (the serving loop holds the
+    // conversation until slot 0 is free); -1: never (slot 0 itself is full: the context's end)
+    int batch_grow(int p) override {
+        if (es.empty() || es[p] < 0) return -1;
+        const int k = es[p], h = (int) en.slot_hist(k).size();
+        if (h + 2 <= cap(k)) return 1;
+        if (k == 0) return -1;
+        if (owner[0] < 0) {
+            if (!en.hist.empty()) en.park_slot(0);   // slot 0's last conversation (a finished request's)
+            move_engine(k, 0);   // (its next draft goes with it: the MTP layer's K/V moved too)
+            en.adopted();
+            pend.on = false;
+            d0 = -1;
+            std::fprintf(stderr, "q4e serve: slot %d's conversation filled engine slot %d (%d positions): on in engine slot 0\n", p, k, h);
+            return 1;
+        }
+        const int h0 = (int) en.hist.size();
+        if (h0 + slot_spare() > cap(k)) return 0;
+        // swap: this one parked, slot 0's moved over it, this one back into slot 0
+        const std::vector<int> mine = en.slot_hist(k);
+        en.park_slot(k);
+        int plen = 0;
+        const int pi = en.park_find(mine.data(), h, plen);
+        if (pi < 0 || plen != h) return 0;   // (not parked: the host pool has no room for it)
+        const int q = owner[0];
+        move_engine(0, k);   // owner[k] = q
+        en.unpark(pi, 0);    // (adopted)
+        owner[0] = p, es[p] = 0;
+        pend.on = false;
+        d0 = -1;
+        if (!sd0.empty()) sd0[0] = -1, smrow[0] = -1;
+        mout_gone();
+        std::fprintf(stderr, "q4e serve: slot %d's conversation filled engine slot %d (%d positions): on in engine slot 0, slot %d's "
+                             "(%d positions) in engine slot %d\n", p, k, h, q, h0, k);
+        return 1;
     }
     // before a prompt is read in engine slot 0 (GEN, BGEN): a free engine slot or a parked conversation that is the start of ids (a
     // request that went on in a slot and comes back to the one-conversation path, a conversation's next turn) comes into slot 0 first,
@@ -3628,7 +3730,7 @@ class Served : public ServeEngine {
             if (pi >= 0) en.park_touch(pi);
             en.park_slot(k);   // its conversation, before the read writes over it
             pi = en.park_find(ids, n - 1, plen);   // the parking moves the parked conversations' indices
-            if (pi >= 0 && plen <= en.slot_ctx) en.unpark(pi, k);
+            if (pi >= 0 && plen <= cap(k)) en.unpark(pi, k);
             else en.reset_slot(k);
         }
         en.set_slot_images(k, pimg);
@@ -3664,18 +3766,99 @@ class Served : public ServeEngine {
                      (int) en.hist.size());
         return first;
     }
+    // ---- a prompt for free extra slot k read in engine slot 0's chunks while slot 0's conversation decodes and is too long for a
+    // free slot (10 Dec): that conversation parked for the moment (pinned), the prompt read as a request alone (what a free slot
+    // or the parked ones hold of it is kept), moved to slot k, slot 0's conversation back. The windows' read of the same prompt
+    // in slot k (read_in_slot) takes ~3.5 ms a token while every conversation waits (an agent's 10k prompt: ~35 s); this,
+    // ~0.6 ms a token and the two copies of slot 0's (~7 ms a 1,000 positions each). The prompt's MTP pair at its end has the
+    // greedy next token, as read_in_slot's. -2: not taken (no room to park; the caller reads in the windows)
+    int read_through_slot0(int p, int k, const int* ids, int n, int& kept, const std::function<bool(int)>& chunk_done) {
+        const int q = owner[0];
+        const std::vector<int> mine = en.hist;
+        if (en.park_bytes(0, (int) mine.size()) > Engine::park_cap() / 2) return -2;   // (the prompt's own parking needs room too)
+        en.park_slot(0);
+        int pa = en.park_exact(mine);
+        if (pa < 0) return -2;
+        en.park_pin(pa, true);
+        const auto t0 = std::chrono::steady_clock::now();
+        auto back = [&] {   // slot 0's conversation back where it was
+            const int i = en.park_exact(mine);
+            if (i < 0) throw std::runtime_error("q4e serve: slot 0's decoding conversation, parked for a read, is gone from the parked ones");
+            en.park_pin(i, false);
+            en.unpark(i, 0);   // (adopted)
+            owner[0] = q, es[q] = 0;
+            pend.on = false;
+            d0 = -1;
+            if (!sd0.empty()) sd0[0] = -1, smrow[0] = -1;
+        };
+        owner[0] = -1, es[q] = -1;
+        pend.on = false;
+        d0 = -1;
+        mout_gone();
+        batch_adopt(ids, n);   // what a free slot or the parked ones hold of the prompt into slot 0 (slot 0's own: parked above)
+        int same = 0;
+        while (same < (int) en.hist.size() && same < n && en.hist[same] == ids[same]) ++same;
+        same = std::min(same, n - 1);
+        kept = rewind(same);
+        const int first = prefill(ids + kept, n - kept, chunk_done);
+        if (first < 0) {
+            back();
+            return -1;
+        }
+        catch_up(first);   // the prompt's last MTP pair, with the greedy next token (a guess for a sampled reply)
+        pend.on = false;
+        d0 = -1;
+        en.park_slot(k);   // the free slot's conversation, before the move writes over it
+        move_engine(0, k);
+        owner[k] = p, es[p] = k;
+        if (!sd0.empty()) sd0[k] = -1, smrow[k] = -1;
+        back();
+        mout_gone();
+        last_n = 0;   // batch_logits: the read's last row (no window since)
+        std::fprintf(stderr, "q4e serve: prompt of %d tokens (%d kept) read in engine slot 0 for engine slot %d (slot 0's %zu positions parked "
+                             "meanwhile), %.0f ms\n", n, kept, k, mine.size(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        return first;
+    }
+    // the free extra slot that holds the start of ids (only the rest is read there), the longest such; -1: none
+    int free_holding(const int* ids, int n, int& len) const {
+        int best = -1;
+        len = 0;
+        for (int k = 1; k < en.nslot; ++k) {
+            if (owner[k] >= 0 || n + 64 > cap(k)) continue;
+            const std::vector<int>& h = en.slot_hist(k);
+            if (h.empty() || (int) h.size() >= n || (int) h.size() <= len || !std::equal(h.begin(), h.end(), ids)) continue;
+            best = k, len = (int) h.size();
+        }
+        return best;
+    }
     int batch_read(int p, const int* ids, int n, int& kept, const std::function<bool(int)>& chunk_done) override {
         if (es.empty()) es.assign(en.nslot, -1), owner.assign(en.nslot, -1);
         if (n <= 0) throw std::runtime_error("q4e serve: an empty prompt read");
         if (owner[0] >= 0) {   // slot 0 decodes: its conversation moves to a free slot, or the prompt is read in one
+            // (10 Dec: the smallest free slot that takes it with room to grow, Q4E_SLOT_SPARE; else as before, the smallest that
+            // takes it; a move first: the prompt is then read in slot 0's chunks)
             const int h = (int) en.hist.size();
-            int mv = -1, rd = -1;
-            for (int k = 1; k < en.nslot; ++k)
-                if (owner[k] < 0) {
-                    if (mv < 0 && h + 8 <= cap(k)) mv = k;
-                    if (rd < 0 && n + 64 <= cap(k)) rd = k;
+            const int mv = free_fit(h + slot_spare());
+            if (mv < 0) {
+                // the slot that holds the prompt's start (a conversation's next turn), else the smallest with room to grow
+                int have = 0, rd = free_holding(ids, n, have);
+                if (rd < 0) rd = free_fit(n + slot_spare());
+                if (rd < 0) rd = free_fit(n + 64);
+                if (rd >= 0) {
+                    int plen = 0;
+                    en.park_find(ids, n - 1, plen);
+                    have = std::max(have, plen);
+                    // through slot 0's chunks when that is cheaper than the windows (Q4E_READ_PARK=0: never): ~3.5 ms a token in
+                    // the windows against ~0.6 and slot 0's conversation parked and back (~16 us a position)
+                    static const bool rp = [] { const char* v = std::getenv("Q4E_READ_PARK"); return !(v && std::string(v) == "0"); }();
+                    if (rp && Engine::park_cap() && 3.5 * (n - have) > 0.6 * (n - have) + 0.016 * h + 20) {
+                        const int r = read_through_slot0(p, rd, ids, n, kept, chunk_done);
+                        if (r != -2) return r;
+                    }
+                    return read_in_slot(p, rd, ids, n, kept, chunk_done);
                 }
-            if (mv < 0 && rd >= 0) return read_in_slot(p, rd, ids, n, kept, chunk_done);
+            }
         }
         batch_hold();
         batch_adopt(ids, n);
@@ -3704,6 +3887,26 @@ class Served : public ServeEngine {
             CK(cudaMemcpy(lg.data() + kc.c * (VOCAB / 2), kc.w_logits + (size_t) row * (VOCAB / 2), (VOCAB / 2) * 4, cudaMemcpyDeviceToHost));
         }
         return lg.data();
+    }
+    // slot p's row r of the last batch_verify (r = 0: batch_logits): a sampled conversation picks a row at a time over its drafts
+    bool batch_drafts_sampled() const override { return true; }
+    const float* batch_logits_row(int p, int r) override {
+        if (last_n >= 0 || r == 0) return batch_logits(p);
+        const int e = es[p];
+        if (e < 0 || r < 0 || r >= (vlay.size() > (size_t) e ? vlay[(size_t) e] : 0))
+            throw std::runtime_error("q4e: batch_logits_row(" + std::to_string(p) + ", " + std::to_string(r) + ") outside the slot's rows");
+        const int row = lrow0[e] + r;
+        for (auto& kc : en.k) {
+            CK(cudaSetDevice(kc.dev));
+            CK(cudaMemcpy(lg.data() + kc.c * (VOCAB / 2), kc.w_logits + (size_t) row * (VOCAB / 2), (VOCAB / 2) * 4, cudaMemcpyDeviceToHost));
+        }
+        return lg.data();
+    }
+    // slot p's next draft from the window's fold is not for the token it goes on with (a sampled pick other than the row's greedy
+    // token, whose pair the fold read): none from the draft layer next window (its chain would go on from the wrong token too)
+    void batch_drop_draft(int p) override {
+        if (es.empty() || es[p] < 0 || sd0.empty()) return;
+        sd0[es[p]] = -1, smrow[es[p]] = -1;
     }
     // ---- drafts in the batch slots' windows: the slots stay in their engine slots (a layout's row count each, 0: not in the
     // window); per engine slot the draft layer's next draft (from the last window's fold or chain step), its probability and the
@@ -3981,8 +4184,8 @@ int serve_main(int argc, char** argv) {
     const ServeArgs a = parse_serve_args(argc, argv);
     const auto t0 = std::chrono::steady_clock::now();
     MAXPOS = ctx_round(std::getenv("Q4E_CTX") ? std::atol(std::getenv("Q4E_CTX")) : (long) a.max_ctx);   // the K/V for --max-context
-    const int slot_ctx = std::getenv("Q4E_SLOT_CTX") ? std::atoi(std::getenv("Q4E_SLOT_CTX")) : 16384;
-    if (a.batch > 1) KV_SLOTS = std::min(a.batch, TMAX), KV_SLOT_CTX = slot_ctx;
+    const std::vector<int> slot_ctxs = slot_ctx_env(16384);
+    if (a.batch > 1) KV_SLOTS = std::min(a.batch, TMAX), KV_SLOT_CTXS = slot_ctxs;
     VISION = a.vision;
     Engine en(a.model);
     const bool mtp = a.spec > 0;
@@ -3992,8 +4195,8 @@ int serve_main(int argc, char** argv) {
     en.capture_win();
     if (mtp) en.capture_mtp();
     en.pf = pf::make_reader(en, mtp, a.batch > 1);
-    if (a.batch > 1) {   // as many slots as the cards hold (Q4E_SLOT_CTX positions each, default 16384; Q4E_SLOT_KEEP_MIB kept free, 150)
-        const int ctx = slot_ctx;
+    if (a.batch > 1) {   // as many slots as the cards hold (Q4E_SLOT_CTX positions, default 16384 each; Q4E_SLOT_KEEP_MIB kept free, 150),
+                         // at most the ones the K/V's allocation left room for (the last ones go first)
         size_t fr = SIZE_MAX;
         for (auto& kc : en.k) {
             CK(cudaSetDevice(kc.dev));
@@ -4001,16 +4204,23 @@ int serve_main(int argc, char** argv) {
             CK(cudaMemGetInfo(&f, &t));
             fr = std::min(fr, f);
         }
-        const size_t keep = (size_t) (std::getenv("Q4E_SLOT_KEEP_MIB") ? std::atoi(std::getenv("Q4E_SLOT_KEEP_MIB")) : 150) << 20, per = en.slot_bytes(ctx);
-        const int fit = fr > keep ? 1 + (int) ((fr - keep) / per) : 1;
-        const int n = std::min({a.batch, fit, TMAX});
-        if (n < a.batch) std::fprintf(stderr, "q4e serve: --batch %d: %d slots fit (%.2f GB a slot of %d positions, %.2f GB free)\n", a.batch, n, per / 1e9, ctx, fr / 1e9);
+        const size_t keep = (size_t) (std::getenv("Q4E_SLOT_KEEP_MIB") ? std::atoi(std::getenv("Q4E_SLOT_KEEP_MIB")) : 150) << 20;
+        const int most = std::min({a.batch, KV_SLOTS, TMAX});
+        int n = 1;
+        size_t used = 0;
+        while (n < most) {
+            const size_t b = en.slot_bytes(std::min(slot_ctx_of(slot_ctxs, n), MAXPOS));
+            if (fr < keep + used + b) break;
+            used += b, ++n;
+        }
+        if (n < a.batch)
+            std::fprintf(stderr, "q4e serve: --batch %d: %d slots fit (%.2f GB the extra ones, %.2f GB free)\n", a.batch, n, used / 1e9, fr / 1e9);
         if (n > 1) {
-            en.setup_slots(n, ctx);
+            en.setup_slots(n, slot_ctxs);
             en.capture_multi();
         }
     }
-    if (en.k[0].slots.empty()) en.setup_slots(1, slot_ctx);   // slot 0 alone (its conversations parked and brought back)
+    if (en.k[0].slots.empty()) en.setup_slots(1, slot_ctxs);   // slot 0 alone (its conversations parked and brought back)
     if (Engine::park_cap())   // the parked conversations' pools now (page-locking them takes a while)
         for (auto& kc : en.k) {
             CK(cudaSetDevice(kc.dev));
@@ -4079,7 +4289,7 @@ int main(int argc, char** argv) {
             // layer's chain; its first draft from the fold) in one window; each answer must be the one of that prompt alone
             const int n = std::atoi(mv);
             if (n < 2 || n > (int) P.size() || en.pf || !en.use_graph) throw std::runtime_error("q4e: Q4E_MULTI needs n prompts, Q4E_PF=0 and graphs");
-            en.setup_slots(n, std::getenv("Q4E_SLOT_CTX") ? std::atoi(std::getenv("Q4E_SLOT_CTX")) : 16384);
+            en.setup_slots(n, slot_ctx_env(16384));
             en.capture_multi();
             const char* lv = std::getenv("Q4E_LOOKUP");
             const int K = lv ? std::min(std::atoi(lv), TMAX - 1) : 0;

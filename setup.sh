@@ -313,10 +313,11 @@ if strata_ok; then
 fi
 # Qwen4-35B-A3B's chat template and reasoning-effort words in Strata's server (engine-q35/serve_qwen4.py: behind the config's
 # "family": "qwen4", so the same checkout still serves Flash-Next as before), its pre-tokenizer in the picture encoder,
-# logit_bias in q4e's batch slots, and a batch read refused for room waits instead of a 503
+# logit_bias in q4e's batch slots, and a batch read refused for room waits instead of a 503 (since 10 Dec a second at a try, the
+# control lines given back: "a try a" marks it; a checkout taught on 8 Dec is upgraded)
 if [ "$MODEL" = qwen4_35b ]; then
   if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h" &&
-     grep -qs 'get("engine") != "q4e"' "$STRATA/serve/logit_bias.py" && grep -qs "has nowhere to go" "$STRATA/serve/server.py"; then
+     grep -qs 'get("engine") != "q4e"' "$STRATA/serve/logit_bias.py" && grep -qs "instead of a 503 after 6 tries: a try a" "$STRATA/serve/server.py"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
     todo "teach Strata's server Qwen4's template (engine-q35/serve_qwen4.py)"

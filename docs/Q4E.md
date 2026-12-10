@@ -70,6 +70,31 @@ With Strata's own batching the fresh answers part from the ones they get alone a
 give each row the same sums in every window size. q4e's do. At 185 W a card (7 Dec) q4e did 185.8 / 221.9 fresh and 280.7 /
 307.2 edits; Strata 168.3 / 199.2 and 248.9 / 229.6.
 
+### Two agents at once (10 Dec 2026)
+
+An agent harness ([Hermes Agent](https://github.com/NousResearch/hermes-agent)) running two subagents on q4e: each step a
+prompt of 10k-40k tokens, sampled (temperature 0.7). Before 10 Dec the second agent's prompt fit no extra slot of 8,192
+positions, so it waited until the first one's reply ended; Strata's server gave up after ~2 minutes and the agent got an
+empty stream. A sampled conversation in a slot also took no drafts. Through Strata's server, 125 W a card, two prompts of
+14,768 and 13,298 tokens, the second sent 15 s after the first, 2,500 tokens each (`e2e` plan `hermes2`):
+
+| | before (8,192 a slot) | after (32,768, 8,192, 8,192) |
+|---|---:|---:|
+| the second prompt's first token | 28.1 s after it was sent | **8.0 s** |
+| both replies done | 71.5 s | **53.6 s** |
+| a sampled conversation writing alone in a slot | 88 tok/s (no drafts) | **118-141 tok/s** |
+| the two writing together | one at a time | **~160 tok/s** in all |
+| greedy answers | | the same, token for token |
+
+- An 8,862-token prompt for an extra slot, read while a 15,492-position conversation wrote in slot 0: **5.5 s** through slot
+  0's chunks (that conversation parked meanwhile); the windows take ~3.5 ms a token (~31 s).
+- A conversation that filled its slot of 12,288 positions after 3,425 tokens was held 14.7 s, went on in slot 0 when the
+  other reply ended, and wrote all 5,000 tokens; another one that filled it changed places with a 4,507-position
+  conversation in slot 0 at once.
+- Strata's server cuts a reply at its thinking budget and sends it again with the wrap-up text. A conversation that drafts
+  can have committed a few tokens more than the server keeps; q4e then goes back to its last checkpoint and reads the
+  thinking again (~1-2 s at a cut), as one conversation alone with drafts already did.
+
 ## The MTP update of 7 Dec
 
 On 7 Dec 2026 Qwen updated Qwen4-35B-A3B's MTP (draft) layer and Unsloth uploaded the GGUFs again (revision `400b9113`). In
@@ -105,10 +130,20 @@ either layer; only how many drafts stand changes.
     costs the window (measured as it runs), up to the full window. It is made twice, with the MTP layer and its run after the
     window, and with prompt lookup only and no MTP run (with four conversations the MTP layer does not pay); the one with
     more tokens a millisecond is taken.
+  - A sampled conversation (temperature above 0, what chat apps and agents send) drafts too (since 10 Dec 2026): its own pick
+    a row, each draft standing while the pick is that draft, as one conversation alone does. The same picks in the same order
+    as one token a window, so a seeded reply is the same with drafts or without. Before, only greedy conversations drafted in
+    the slots.
 - **Slots.** Slot 0 holds up to 786,432 positions (its K/V in two tiers: every position in host memory, a cache of blocks on
-  the cards). On 16 GB cards the other three hold 8,192 positions each, on the cards. A prompt is read in slot 0 by the
-  chunked read; the conversation there moves to a free slot first. When slot 0's conversation is too long to move, the new
-  prompt is read in a free slot by the windows instead (slower, but the others keep writing).
+  the cards). The extra slots hold their K/V on the cards, each its own size (`Q4E_SLOT_CTX`, a list since 10 Dec 2026: on
+  16 GB cards the four-chat config has one of 32,768 positions and two of 8,192). A prompt is read in slot 0 by the chunked
+  read; the conversation there moves to a free slot first: the smallest that holds it with 2,048 positions to spare
+  (`Q4E_SLOT_SPARE`), so the large one stays free for a long conversation. When slot 0's conversation is too long to move,
+  the new prompt is read in a free slot by the windows instead (slower, but the others keep writing).
+- **A slot that fills** (since 10 Dec 2026; before, its reply ended there with `length`, an agent's step cut short): its
+  conversation goes on in slot 0 when slot 0 is free; or, when slot 0's conversation fits the full slot with room to spare,
+  the two change places (the full one is parked and brought back into slot 0, slot 0's moves over); else it is held, writing
+  nothing, until slot 0 is free (`Q4E_SLOT_FULL=end`: its reply ends, as before).
 - **Parked conversations.** A conversation is copied to page-locked host memory (4 GB a card) before anything writes over its
   slot, and so is every prompt as read up to its last token: a prompt sent again, or a conversation's next turn, reads only
   what is new (a 1,443-token prompt sent again: 33 ms).
@@ -154,10 +189,10 @@ bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # or one
 
 - `--models /data/qwen4-35b/models` shares the model files with a `strata-split-2` setup.
 - `setup.sh` writes `profile.json` from `profile/qwen4-35b-q4e-768k.template.json` (and `profile-one.json`,
-  below): 786,432 positions, `--batch 4` with extra slots of 8,192 positions, the MTP drafter (`--mtp nextn`, its layer is
-  in the GGUF), prompt lookup up to 15 tokens.
-- For larger extra slots, give up some of slot 0's cache on the cards: `Q4E_SLOT_CTX` (the engine says at load how many slots
-  of that size fit, and lowers the count if they do not).
+  below): 786,432 positions, `--batch 4` with extra slots of 32,768, 8,192 and 8,192 positions (since 10 Dec 2026; 8,192
+  each before), the MTP drafter (`--mtp nextn`, its layer is in the GGUF), prompt lookup up to 15 tokens.
+- For larger extra slots, give up some of slot 0's cache on the cards: `Q4E_SLOT_CTX` (one size, or a list from slot 1 on;
+  the engine says at load how many slots fit, and drops the last ones if they do not).
 
 ### One chat or four
 
@@ -179,8 +214,12 @@ Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,88
 | Variable | Default (profile) | What |
 |---|---|---|
 | `--batch N` | 4 | conversations at once (1: one at a time) |
-| `Q4E_SLOT_CTX` | 16384 (8192) | positions of each extra slot |
-| `Q4E_KV_KEEP_TIER_MIB` | 2000 (1500) | card memory left beside K/V with two tiers (the chunked read's) |
+| `Q4E_SLOT_CTX` | 16384 (32768,8192) | positions of each extra slot: one size for all, or a list from slot 1 on (the last for the rest), each a multiple of 256 |
+| `Q4E_SLOT_SPARE` | 2048 | positions a conversation moving out of slot 0 (or a prompt read in an extra slot) should find free beyond its own; the smallest such slot is taken |
+| `Q4E_SLOT_FULL` | hold | `end`: a conversation that fills its extra slot ends its reply (`length`), as before 10 Dec, instead of going on in slot 0 |
+| `Q4E_READ_PARK` | 1 | 0: a prompt for an extra slot (slot 0's conversation too long to move) is always read by the windows, as before 10 Dec, never through slot 0's chunks |
+| `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
+| `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
 | `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none) |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
@@ -264,10 +303,11 @@ sent at the same time as others (moved into a slot while writing, read beside an
 
 ## Limits
 
-- With the four-chat config on 16 GB cards, the extra slots hold 8,192 positions each. A short prompt that comes while a long
-  conversation is writing in slot 0 is read in a free extra slot (a 12,200-token conversation writing, two short questions
-  read in 160 ms each and answered alongside it). A fifth conversation, or a second one longer than an extra slot while slot
-  0's is writing, waits: Strata's server retries for about 12 s, then answers 503 "try again".
+- With the four-chat config on 16 GB cards, the extra slots hold 32,768, 8,192 and 8,192 positions. A short prompt that comes
+  while a long conversation is writing in slot 0 is read in a free extra slot (a 12,200-token conversation writing, two short
+  questions read in 160 ms each and answered alongside it). Two conversations longer than the large extra slot take turns:
+  the second one's prompt, or its reply once its slot is full, waits for the first one's reply to end (Strata's server, taught
+  by `setup.sh`, retries for up to ~40 minutes, a try a second). A fifth conversation waits for a free slot.
 - One conversation writes a little slower than on `strata-split-2` right after a long read (129 against 133 tok/s) and at
   137k of context (116 against 124); everywhere else it is as fast or faster.
 - Two cards only.
