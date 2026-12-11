@@ -232,6 +232,17 @@ Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,88
 (+6 %); fresh writing 155.7 / 155.7 against 155.7 / 155.7, edits 300.0 / 312.2 and 299.5 / 312.0 against 300.2 / 312.5 and
 299.2 / 312.6, writing after the 36k read 129.3 / 129.0 against 129.4 / 129.2: the same.
 
+### ggml-org's GGUF
+
+Besides Unsloth's UD-Q4_K_XL, the engine loads ggml-org's `Qwen4-35B-A3B-Q4_K_M.gguf`, whose types differ: dense matrices
+in Q4_K, Q6_K or BF16 become Q8_0 at load (each part of a fused matrix from its own type, K-quants with the same `k_to_q8`
+as the MTP layer's), the PLE table in Q5_0 and the token table in Q4_K are read as they are, and adjacent column ranges are
+taken in one piece (its `ssm_out` is Q4_K, in 128-column heads). The MTP layer is a separate file there:
+`Q4E_EXTRA_GGUF=/path/to/mtp-Qwen4-35B-A3B-Q4_K_M.gguf` adds the tensors the model lacks and never replaces one. The fold
+stays off with a token table other than IQ4_NL. Unsloth's file takes none of these paths (its dense matrices are Q8_0, and
+the MTP layer's K-quants go through `k_to_q8` as before), so it loads to the same bytes. Checked on two Titan Xp only, not on
+P100 cards.
+
 ## Settings
 
 | Variable | Default (profile) | What |
@@ -248,6 +259,7 @@ Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,88
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
+| `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
 | `Q4E_BATCH_CHAIN_MS` | 1.5 | the plan's price of an MTP chain step |
 | `Q4E_BATCH_PROF` | 0 | 1: each window of several conversations, its plan and ms, on stderr |
 | `Q4E_CTX` | `--max-context` | positions of K/V (a multiple of 256) |
