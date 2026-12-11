@@ -495,6 +495,12 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
 
 ## 📰 News
 
+- **11 Dec 2026:** 🔁 **q4e no longer reads a whole prompt again after a thinking cut.** Strata's server ends the thinking at
+  its budget and sends the prompt again with the thinking and a wrap-up; q4e goes back to the checkpoint at the prompt's end
+  and reads only the rest. A prompt that came back from the parked ones (the same prompt sent again) had no such checkpoint,
+  and a conversation in slot 0 that shared the prompt without one was taken over the parked prompt: both read the whole
+  prompt again. A 14.8k prompt, 1,500 tokens greedy: 19.2 s (79 tok/s after the first token) → **10.8 s (142 tok/s)**, the
+  same answers; the same prompt sampled after another one: 20.4 → 12.0 s. [Details](docs/Q4E.md#a-prompt-read-again-11-dec-2026).
 - **10 Dec 2026:** 🤝 **Two agents at once on q4e.** An agent harness's two subagents (prompts of 10k-40k tokens, sampled) ran
   one after the other: the second one's prompt fit no extra slot of 8,192 positions, Strata's server gave up after ~2
   minutes and the agent got an empty stream, and a sampled conversation in a slot took no drafts. Now the extra slots can

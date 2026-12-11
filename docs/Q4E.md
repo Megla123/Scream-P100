@@ -95,6 +95,29 @@ empty stream. A sampled conversation in a slot also took no drafts. Through Stra
   can have committed a few tokens more than the server keeps; q4e then goes back to its last checkpoint and reads the
   thinking again (~1-2 s at a cut), as one conversation alone with drafts already did.
 
+### A prompt read again (11 Dec 2026)
+
+Strata's server ends a reply's thinking at its budget (with `max_tokens` set, a share of it) and sends the prompt again
+with the thinking so far and a wrap-up. q4e keeps what the new prompt shares with the conversation: all of it when the
+cut fell where q4e stood, else it goes back to the checkpoint it took just before the prompt's last token (a hybrid model
+cannot go back without one) and reads the thinking again (~1,000 tokens, 0.7 s). Before 11 Dec two cases read the whole
+prompt again instead:
+
+- A prompt that came back from the parked ones (the same prompt sent again after another conversation) is read from its
+  last token on, and q4e took a checkpoint only when it read more than that one token.
+- A conversation in slot 0 that shared the prompt but held no checkpoint there (the last cut's resubmission) was taken
+  over the parked prompt, though slot 0 could keep nothing of it.
+
+Now the last token read alone checkpoints when there is none before it, and slot 0's conversation counts only what it
+can keep. Through Strata's server, 125 W, a 14,768-token prompt, 1,500 tokens (cut at ~990), the four-chat config:
+
+| | before | after |
+|---|---:|---:|
+| greedy, the prompt back from the parked ones | 19.2 s (79 tok/s after the first token): 15,774 read again in 9.1 s | **10.8 s (142 tok/s)**: 1,007 in 0.8 s |
+| the same, a second time | 19.0 s (80 tok/s) | **10.0 s (152 tok/s)** |
+| sampled (0.7), slot 0 holding the last cut's resubmission | 20.4 s, first token after 8.7 s | **12.0 s**, first token after 0.3 s |
+| answers (greedy and seeded) | | the same, character for character |
+
 ## The MTP update of 7 Dec
 
 On 7 Dec 2026 Qwen updated Qwen4-35B-A3B's MTP (draft) layer and Unsloth uploaded the GGUFs again (revision `400b9113`). In

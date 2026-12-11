@@ -1331,6 +1331,13 @@ struct Engine {
             hck.pop_back();
         }
     }
+    // the latest checkpoint at or before p, as load_best_ckpt would go back to it (0: none), without going there
+    int best_ckpt(int p) const {
+        int best = ck_pos >= 0 && ck_pos <= p ? ck_pos : 0;
+        for (const auto& c : hck)
+            if (c.pos <= p && c.pos > best) best = c.pos;
+        return best;
+    }
     // back to the latest checkpoint at or before p (the device's before the last prompt token, or a host one); its position, -1: none
     int load_best_ckpt(int p) {
         int best = ck_pos >= 0 && ck_pos <= p ? ck_pos : -1;
@@ -3502,9 +3509,13 @@ class Served : public ServeEngine {
             }
             start = n - 1;
         }
-        // windows of TMAX up to the last token, a checkpoint, then the last token alone (the same bits as any split)
+        // windows of TMAX up to the last token, a checkpoint, then the last token alone (the same bits as any split). The last token
+        // read alone (the rest kept: a parked prompt back, the same prompt again) checkpoints too when there is none just before it:
+        // Strata's server cuts a reply at its thinking budget and sends the prompt again with the thinking, which goes back there
+        // (11 Dec: without it a parked prompt that came back read all 15,845 tokens again, 9 s, instead of the thinking's 1,007)
+        bool ck_new = false;
         for (int i = start; i < n;) {
-            if (i == n - 1 && n > 1) en.save_ckpt();
+            if (i == n - 1 && (n > 1 || en.ck_pos != pos0)) en.save_ckpt(), ck_new = true;
             const int T = i < n - 1 ? std::min(TMAX, n - 1 - i) : 1;
             en.window(ids + i, T, pos0 + i, nx.data(), nullptr);
             nxt = nx[T - 1];
@@ -3527,7 +3538,7 @@ class Served : public ServeEngine {
         // longer one that goes on from it (prompts of up to Q4E_PARK_PROMPT_MAX positions, 32768; longer ones keep the checkpoints
         // a chunked read leaves)
         static const int ppmax = std::getenv("Q4E_PARK_PROMPT_MAX") ? std::atoi(std::getenv("Q4E_PARK_PROMPT_MAX")) : 32768;
-        if (n > 1 && en.ck_pos > 0 && en.ck_pos <= ppmax && !en.k[0].slots.empty()) en.park_slot(0, true);
+        if (ck_new && en.ck_pos > 0 && en.ck_pos <= ppmax && !en.k[0].slots.empty()) en.park_slot(0, true);
         return nxt;
     }
     void verify(const int* win, int n, int* next) override {
@@ -3672,16 +3683,22 @@ class Served : public ServeEngine {
             return s;
         };
         const int own = common(en.hist);
-        int best = -1, bl = own;
+        // what slot 0 keeps of its own conversation: all of it when the prompt goes on past it, else what goes back to a checkpoint
+        // (11 Dec: one that shares the prompt but has no checkpoint there keeps nothing; it beat the parked prompt, which then
+        // was read again whole). The prompt's last token is always read, so a slot or a parked conversation is of use only up to
+        // n - 1 tokens
+        const int upto = std::min(own, n - 1);
+        const int keep = upto >= (int) en.hist.size() ? (int) en.hist.size() : en.best_ckpt(upto);
+        int best = -1, bl = keep;
         for (int k = 1; k < en.nslot; ++k) {
             if (owner[k] >= 0) continue;
             const std::vector<int>& h = en.slot_hist(k);
             const int c = common(h);
-            if (c == (int) h.size() && c > bl + 64) best = k, bl = c;
+            if (c == (int) h.size() && c <= n - 1 && c > bl + 64) best = k, bl = c;
         }
         int plen = 0;
-        int pi = en.park_find(ids, n, plen);
-        bool from_park = pi >= 0 && plen > (best >= 0 ? bl : own + 64);
+        int pi = en.park_find(ids, n - 1, plen);
+        bool from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
         if (best < 0 && !from_park) {
             if (own < (int) en.hist.size()) en.park_slot(0);   // the read keeps only the shared start of slot 0's conversation
             return;
@@ -3692,8 +3709,8 @@ class Served : public ServeEngine {
             if (from_park) en.park_touch(pi);
             en.park_slot(0);
             if (from_park) {
-                pi = en.park_find(ids, n, plen);
-                from_park = pi >= 0 && plen > (best >= 0 ? bl : own + 64);
+                pi = en.park_find(ids, n - 1, plen);
+                from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
                 if (best < 0 && !from_park) return;
             }
         }
