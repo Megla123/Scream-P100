@@ -36,6 +36,14 @@ T* dmal(size_t n) {
 
 template <class P, int NT, int RG, int RL, int TL>
 void run_gemm(const P& p, dim3 g, cudaStream_t st) {
+#ifdef Q4E_TITAN
+    if constexpr ((RG * RL + (NT / RG) * TL) * 256 <= 49152) {   // the f32 product (Q4E_PF32=0: the f16 one)
+        if (titan_pf32()) {
+            k_gemm32<P, NT, RG, RL, TL><<<g, NT, 0, st>>>(p);
+            return;
+        }
+    }
+#endif
     if (g_fold == 1) k_gemm<P, NT, RG, RL, TL, 1><<<g, NT, 0, st>>>(p);
     else if (g_fold == 2) k_gemm<P, NT, RG, RL, TL, 2><<<g, NT, 0, st>>>(p);
     else k_gemm<P, NT, RG, RL, TL, 0><<<g, NT, 0, st>>>(p);
@@ -167,7 +175,11 @@ struct Bufs {
         };
         auto phase_m = [&](Carve& c) {
             rlog = c.get<float>(T * (NEXP + 1)); wsel = c.get<float>(T * 8); ye = c.get<float>(T * 8 * N); shgu = c.get<float>(T * 2 * FFH);
+#ifdef Q4E_TITAN
+            ysh = c.get<float>(T * N); sel = c.get<int>(T * 8); list = c.get<int>(T * 8); tiles = c.get<int4>(T + NEXP);   /* tiles down to 8 slots */
+#else
             ysh = c.get<float>(T * N); sel = c.get<int>(T * 8); list = c.get<int>(T * 8); tiles = c.get<int4>(T * 8 / 16 + NEXP);
+#endif
             h = c.get<__half>(T * 8 * FFH); shh = c.get<__half>(T * FFH);
         };
         {
@@ -359,7 +371,11 @@ struct Chunk {
                     if (!ga) return stage_copy(sg, L, s, pend, b0.st);
                     CK(cudaEventRecord(sg.freed, b0.st));
                     CK(cudaStreamWaitEvent(sg.cs, sg.freed, 0));
+#ifdef Q4E_TITAN
+                    k_seg_list<<<1, QSA_SEG / 64, 0, sg.cs>>>(sg.need, s, sg.map[s & 1], sg.list[s & 1], sg.cnt + (s & 1));
+#else
                     k_seg_list<<<1, 1024, 0, sg.cs>>>(sg.need, s, sg.map[s & 1], sg.list[s & 1], sg.cnt + (s & 1));
+#endif
                     k_seg_gather<<<64, 256, 0, sg.cs>>>(L.kt.Kh, L.kt.Vh, sg.list[s & 1], sg.cnt + (s & 1), sg.K[s & 1], sg.V[s & 1]);
                     CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
                 };
@@ -433,7 +449,15 @@ struct Chunk {
         kq_dispatch(L.gu_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeGU<TY> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale};
+#ifdef Q4E_TITAN
+            const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE
+            if (tsh == 1) k_gemm32<MoeGU<TY>, 128, 16, 8, 2><<<dim3(maxt, FFH / 64), 128, 0, b.st>>>(p);
+            else if (tsh == 2) k_gemm32<MoeGU<TY>, 64, 8, 8, 2><<<dim3(maxt, FFH / 32), 64, 0, b.st>>>(p);
+            else if (tsh == 3) k_gemm32<MoeGU<TY>, 64, 8, 8, 1><<<dim3(maxt, FFH / 32), 64, 0, b.st>>>(p);
+            else if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
+#else
             if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
+#endif
             else if (g_mbt == 64) run_gemm<MoeGU<TY>, 128, 8, 8, 4>(p, dim3(maxt, 2 * FFH / 64), b.st);   // 64 rows x 64 slots
             else run_gemm<MoeGU<TY>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);
         });
@@ -444,7 +468,15 @@ struct Chunk {
         kq_dispatch(L.d_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeDown<TY> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, FFH};
+#ifdef Q4E_TITAN
+            const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE
+            if (tsh == 1) k_gemm32<MoeDown<TY>, 128, 16, 8, 2><<<dim3(maxt, N / 128), 128, 0, b.st>>>(p);
+            else if (tsh == 2) k_gemm32<MoeDown<TY>, 64, 8, 8, 2><<<dim3(maxt, N / 64), 64, 0, b.st>>>(p);
+            else if (tsh == 3) k_gemm32<MoeDown<TY>, 64, 8, 8, 1><<<dim3(maxt, N / 64), 64, 0, b.st>>>(p);
+            else if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
+#else
             if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
+#endif
             else if (g_mbt == 64) run_gemm<MoeDown<TY>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
             else run_gemm<MoeDown<TY>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
         });
@@ -1081,7 +1113,13 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     if (v && std::string(v) == "0") return nullptr;
     if (const char* e = std::getenv("Q4E_PF_QG")) g_qg = std::max(1, std::atoi(e));
     if (const char* e = std::getenv("Q4E_PF_QK")) g_qk = std::max(1, std::atoi(e));
+#ifdef Q4E_TITAN
+    if (const char* e = std::getenv("Q4E_PF_CFG")) g_cfg = std::max(1, std::min(3, std::atoi(e)));   // the dense tile shape
+#endif
     if (const char* e = std::getenv("Q4E_PF_MBT")) g_mbt = std::atoi(e) == 16 || std::atoi(e) == 64 ? std::atoi(e) : 32;   // expert tile slots
+#ifdef Q4E_TITAN
+    if (titan_pf32() && titan_moe_shape()) g_mbt = titan_moe_shape() == 3 ? 8 : 16;   // the f32 tiles' slots
+#endif
     size_t fr = SIZE_MAX, f0 = 0, t0 = 0;
     for (auto& kc : en.k) {
         CK(cudaSetDevice(kc.dev));

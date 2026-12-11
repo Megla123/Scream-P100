@@ -386,6 +386,177 @@ std::vector<uint8_t> any_to_q8(int type, const std::vector<uint8_t>& bytes, int 
     }
     return o;
 }
+#ifdef Q4E_TITAN
+// ------------------------------------------------------------------ Titan Xp: sm_61, 12 GB cards (Dec 8-9, 2026; ARCH=sm_61)
+// draft windows of at most Q4E_SNAP_T tokens (GDN snapshots are written only there); with prompt lookup
+// (Q4E_LOOKUP, drafts up to 15) back to TMAX
+inline int titan_graph_t() {   // Q4E_GRAPH_T: graphs for windows up to this size
+    static const int v = [] {
+        const char* e = std::getenv("Q4E_GRAPH_T");
+        return e ? std::max(1, std::min(TS, std::atoi(e))) : TS;
+    }();
+    return v;
+}
+inline int titan_moe_shape() {   // Q4E_PF32_MOE: the f32 expert tile shape
+    static const int v = [] { const char* e = std::getenv("Q4E_PF32_MOE"); return e ? std::max(0, std::min(3, std::atoi(e))) : 0; }();
+    return v;
+}
+inline bool titan_pf32() {   // Q4E_PF32: the prompt-path product in f32 (on by default; 0: the f16 one)
+    static const bool v = [] { const char* e = std::getenv("Q4E_PF32"); return !(e && std::string(e) == "0"); }();
+    return v;
+}
+inline int titan_snap_t() {
+    static const int v = [] {
+        const char* e = std::getenv("Q4E_SNAP_T");
+        if (!e || std::getenv("Q4E_LOOKUP")) return TMAX;
+        return std::max(2, std::min(TMAX, std::atoi(e)));
+    }();
+    return v;
+}
+// Q6_K -> Q5_K (rows of ncols values)
+// Q5_K as llama.cpp's quantize_row_q5_K_ref (ggml-quants.c, MIT): each block of 32 gets its scale and minimum from
+// make_qkx2_quants (a search over 16 scales, error weighted by av_x + |x|), then 6-bit scales and minimums
+static inline int q5k_nearest_int(float fval) {
+    float val = fval + 12582912.f;
+    int i;
+    std::memcpy(&i, &val, sizeof(int));
+    return (i & 0x007fffff) - 0x00400000;
+}
+static float q5k_make_qkx2(int n, int nmax, const float* x, const float* weights, uint8_t* L, float* the_min, uint8_t* Laux,
+                           float rmin, float rdelta, int nstep) {
+    float min = x[0], max = x[0], sum_w = weights[0], sum_x = sum_w * x[0];
+    for (int i = 1; i < n; ++i) {
+        if (x[i] < min) min = x[i];
+        if (x[i] > max) max = x[i];
+        const float w = weights[i];
+        sum_w += w;
+        sum_x += w * x[i];
+    }
+    if (min > 0) min = 0;
+    if (max == min) {
+        for (int i = 0; i < n; ++i) L[i] = 0;
+        *the_min = -min;
+        return 0.f;
+    }
+    float iscale = nmax / (max - min), scale = 1 / iscale, best_error = 0;
+    for (int i = 0; i < n; ++i) {
+        const int l = q5k_nearest_int(iscale * (x[i] - min));
+        L[i] = (uint8_t) std::max(0, std::min(nmax, l));
+        const float diff = scale * L[i] + min - x[i];
+        best_error += weights[i] * diff * diff;
+    }
+    for (int is = 0; is <= nstep; ++is) {
+        iscale = (rmin + rdelta * is + nmax) / (max - min);
+        float sum_l = 0, sum_l2 = 0, sum_xl = 0;
+        for (int i = 0; i < n; ++i) {
+            int l = q5k_nearest_int(iscale * (x[i] - min));
+            l = std::max(0, std::min(nmax, l));
+            Laux[i] = (uint8_t) l;
+            const float w = weights[i];
+            sum_l += w * l;
+            sum_l2 += w * l * l;
+            sum_xl += w * l * x[i];
+        }
+        const float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (D > 0) {
+            float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D, this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+            if (this_min > 0) {
+                this_min = 0;
+                this_scale = sum_xl / sum_l2;
+            }
+            float cur_error = 0;
+            for (int i = 0; i < n; ++i) {
+                const float diff = this_scale * Laux[i] + this_min - x[i];
+                cur_error += weights[i] * diff * diff;
+            }
+            if (cur_error < best_error) {
+                for (int i = 0; i < n; ++i) L[i] = Laux[i];
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    *the_min = -min;
+    return scale;
+}
+void q5k_quant_row(const float* x, int n, uint8_t* out) {
+    for (int sb = 0; sb < n / 256; ++sb, x += 256, out += 176) {
+        uint8_t L[256], Laux[32];
+        float mins[8], scales[8], weights[32], max_scale = 0, max_min = 0;
+        for (int j = 0; j < 8; ++j) {
+            float sum_x2 = 0;
+            for (int l = 0; l < 32; ++l) sum_x2 += x[32 * j + l] * x[32 * j + l];
+            const float av_x = std::sqrt(sum_x2 / 32);
+            for (int l = 0; l < 32; ++l) weights[l] = av_x + std::fabs(x[32 * j + l]);
+            scales[j] = q5k_make_qkx2(32, 31, x + 32 * j, weights, L + 32 * j, &mins[j], Laux, -0.5f, 0.1f, 15);
+            max_scale = std::max(max_scale, scales[j]);
+            max_min = std::max(max_min, mins[j]);
+        }
+        std::memset(out, 0, 176);
+        uint8_t* s = out + 4;
+        const float inv_scale = max_scale > 0 ? 63.f / max_scale : 0.f, inv_min = max_min > 0 ? 63.f / max_min : 0.f;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t ls = (uint8_t) std::min(63, q5k_nearest_int(inv_scale * scales[j]));
+            const uint8_t lm = (uint8_t) std::min(63, q5k_nearest_int(inv_min * mins[j]));
+            if (j < 4) {
+                s[j] = ls;
+                s[j + 4] = lm;
+            } else {
+                s[j + 4] = (ls & 0xF) | ((lm & 0xF) << 4);
+                s[j - 4] |= (ls >> 4) << 6;
+                s[j] |= (lm >> 4) << 6;
+            }
+        }
+        const __half hd = __float2half(max_scale / 63.f), hm = __float2half(max_min / 63.f);
+        std::memcpy(out, &hd, 2);
+        std::memcpy(out + 2, &hm, 2);
+        const float d0 = __half2float(hd), dm0 = __half2float(hm);
+        for (int j = 0; j < 8; ++j) {
+            int sc, m;
+            kq_scale_min(j, s, sc, m);
+            const float d = d0 * sc;
+            if (!d) continue;
+            const float dm = dm0 * m;
+            for (int ii = 0; ii < 32; ++ii) L[32 * j + ii] = (uint8_t) std::max(0, std::min(31, q5k_nearest_int((x[32 * j + ii] + dm) / d)));
+        }
+        uint8_t *qh = out + 16, *ql = out + 48;
+        uint8_t m1 = 1, m2 = 2;
+        for (int nn = 0; nn < 256; nn += 64) {
+            for (int j = 0; j < 32; ++j) {
+                int l1 = L[nn + j], l2 = L[nn + j + 32];
+                if (l1 > 15) l1 -= 16, qh[j] |= m1;
+                if (l2 > 15) l2 -= 16, qh[j] |= m2;
+                ql[j] = (uint8_t) (l1 | (l2 << 4));
+            }
+            m1 <<= 2;
+            m2 <<= 2;
+            ql += 32;
+        }
+    }
+}
+std::vector<uint8_t> q6k_to_q5k(const std::vector<uint8_t>& src, int ncols, float* err) {
+    const size_t nr = src.size() / row_bytes(T_Q6_K, ncols), sb = row_bytes(T_Q6_K, ncols), rb = row_bytes(T_Q5_K, ncols);
+    std::vector<uint8_t> out(nr * rb);
+    std::vector<float> es(8, 0.f), ms(8, 0.f);
+    std::vector<std::thread> th;
+    for (int t = 0; t < 8; ++t)
+        th.emplace_back([&, t] {
+            std::vector<float> f(ncols), g(ncols);
+            for (size_t r = t; r < nr; r += 8) {
+                deq_k_row(T_Q6_K, src.data() + r * sb, ncols, f.data());
+                q5k_quant_row(f.data(), ncols, out.data() + r * rb);
+                if (err) {
+                    deq_k_row(T_Q5_K, out.data() + r * rb, ncols, g.data());
+                    for (int i = 0; i < ncols; ++i) es[t] = std::max(es[t], std::fabs(g[i] - f[i])), ms[t] = std::max(ms[t], std::fabs(f[i]));
+                }
+            }
+        });
+    for (auto& x : th) x.join();
+    if (err) *err = *std::max_element(es.begin(), es.end()) / std::max(*std::max_element(ms.begin(), ms.end()), 1e-20f);
+    return out;
+}
+#endif  // Q4E_TITAN
 
 // ------------------------------------------------------------------ the model on one card
 struct Layer {
@@ -681,7 +852,11 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         L.ssm_out = mat(so, take_cols(so, cr), 16 * HS);
         L.conv_st = dalloc((size_t) 3 * (2 * 8 * HS + 16 * HS));
         L.S = dalloc((size_t) 16 * HS * HS);
+#ifdef Q4E_TITAN
+        L.snapS = dalloc((size_t) (titan_snap_t() - 1) * 16 * HS * HS);   // Q4E_SNAP_T
+#else
         L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
+#endif
         L.snapC = dalloc((size_t) (TMAX - 1) * 3 * 4096);
     } else {
         const GTensor& wq = g.t(blk(il, "attn_q.weight"));   // [q | gate] a head: 512 rows
@@ -799,7 +974,13 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         if (ue.type != ge.type) throw std::runtime_error("gate and up experts of different types");
         L.gu_rb = ge.row_bytes();
         L.gu_eb = L.gu_rb * FFH;
+#ifdef Q4E_TITAN
+        // Q6_K down experts (ggml-org: 20 layers) as Q5_K: memory (Q4E_KEEP_Q6K=1: keep Q6_K)
+        const bool titan_q5 = de.type == G_Q6_K && !std::getenv("Q4E_KEEP_Q6K");
+        L.d_type = titan_q5 ? (int) T_Q5_K : (int) de.type;
+#else
         L.d_type = (int) de.type;
+#endif
         L.d_rb = L.d_type == T_Q6_K ? Q6K_SB : row_bytes(L.d_type, FFH);
         L.d_eb = L.d_rb * N;
         std::vector<uint8_t> gb, ub, db;
@@ -812,6 +993,13 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
             auto b = take_rows(ue, {{c * FFH, FFH}}, e);
             ub.insert(ub.end(), b.begin(), b.end());
             auto d = take_cols(de, {{c * FFH, FFH}}, e);
+#ifdef Q4E_TITAN
+            if (titan_q5) {
+                float err = 0.f;
+                d = q6k_to_q5k(d, FFH, e == 0 ? &err : nullptr);
+                if (e == 0 && c == 0) std::fprintf(stderr, "q4e titan: layer %d down experts Q6_K -> Q5_K, max error %.4f of max |w|\n", il, err);
+            }
+#endif
             db.insert(db.end(), d.begin(), d.end());
         }
         L.gate_e = upload(gb.data(), gb.size());
@@ -904,8 +1092,14 @@ void load_card(Card& k, const GgufMin& g) {
     }
     // the MTP layer: its dense K-quant matrices as Q8_0 (they make drafts only: the window checks every one)
     g_dense_q8 = true;
+#ifdef Q4E_TITAN
+    const bool titan_mtp = !std::getenv("Q4E_NO_MTP_LAYER");   // Q4E_NO_MTP_LAYER=1: without the MTP layer (memory)
+    if (titan_mtp) load_layer(k, g, k.mtp, NL, vh, kh);
+    if (titan_mtp) {
+#else
     load_layer(k, g, k.mtp, NL, vh, kh);
     {
+#endif
         auto f = [&](const char* nm) { return blk(NL, nm); };
         const GTensor& eh = g.t(f("nextn.eh_proj.weight"));   // [4096 in] -> 2048
         k.eh = mat_all(eh);
@@ -921,6 +1115,13 @@ void load_card(Card& k, const GgufMin& g) {
     k.head_up = mat_all(g.t("output_hc_up.weight"));
     const GTensor& o = g.t("output.weight");
     k.out = mat(o, take_rows(o, {{c * VOCAB / 2, VOCAB / 2}}), N);
+#ifdef Q4E_TITAN
+    {   // how much VRAM is left after the weights
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        std::fprintf(stderr, "q4e titan: card %d after the weights: %.0f MiB free of %.0f\n", c, fr / 1048576.0, tot / 1048576.0);
+    }
+#endif
     // activations
     k.res = dalloc(D); k.xn = dalloc(D); k.li = dalloc(LR + HC); k.lo = dalloc(LR); k.gate = dalloc(D); k.mixed = dalloc(N);
     k.part = dalloc(N); k.full = dalloc(N); k.emb = dalloc(N); k.ple_emb = dalloc(N);
@@ -1259,7 +1460,13 @@ struct Engine {
         cap = cap / 4 * 4;
         kv_tier = cap < MAXPOS;
         kv_cache = kv_tier ? (int) cap : MAXPOS;
+#ifdef Q4E_TITAN
+        // the threshold with the real prompt chunk (Q4E_PF_CHUNK, 256..8192; 4096 by default as before)
+        const int titan_pfc = std::getenv("Q4E_PF_CHUNK") ? std::min(8192, std::max(256, std::atoi(std::getenv("Q4E_PF_CHUNK")))) : 4096;
+        if (kv_tier && cap < 4 * (KV_MISS + titan_pfc))
+#else
         if (kv_tier && cap < 4 * (KV_MISS + 4096))
+#endif
             throw std::runtime_error("q4e: room on the cards for " + std::to_string(cap) + " positions of K/V only (--max-context " +
                                      std::to_string(MAXPOS) + ")");
         for (auto& kc : k) {
@@ -3201,6 +3408,9 @@ struct Engine {
     void capture_win() {
         for (int lg = 0; lg < 2; ++lg)
             for (int T = 0; T <= TS; ++T) {
+#ifdef Q4E_TITAN
+                if (T > titan_graph_t()) continue;   // Q4E_GRAPH_T
+#endif
                 s_T = T;
                 s_long = lg;
                 for (auto& kc : k) {
@@ -3269,9 +3479,17 @@ struct Engine {
         for (auto& kc : k)   // the graphs back to back, after both cards' copies
             if (kc.wexec) {
                 CK(cudaSetDevice(kc.dev));
+#ifdef Q4E_TITAN
+                CK(cudaGraphLaunch(lg ? (T <= titan_graph_t() ? kc.wexecL_t[T] : kc.wexecL) : (T <= titan_graph_t() ? kc.wexec_t[T] : kc.wexec), kc.st));
+#else
                 CK(cudaGraphLaunch(lg ? (T <= TS ? kc.wexecL_t[T] : kc.wexecL) : (T <= TS ? kc.wexec_t[T] : kc.wexec), kc.st));
+#endif
             }
+#ifdef Q4E_TITAN
+        s_T = T <= titan_graph_t() ? T : 0;
+#else
         s_T = T <= TS ? T : 0;
+#endif
         s_long = lg;
         if (!k[0].wexec)   // Q4E_PROF: the parts in turn, timed
             for (int p = 0; p < NPART; ++p)
@@ -3375,6 +3593,9 @@ struct Engine {
     void capture_mtp() {
         for (int lg = 0; lg < 2; ++lg)
             for (int T = 0; T <= TS; ++T) {
+#ifdef Q4E_TITAN
+                if (T > titan_graph_t()) continue;   // Q4E_GRAPH_T
+#endif
                 s_T = T;
                 s_long = lg;
                 for (auto& kc : k) {
@@ -3437,7 +3658,11 @@ struct Engine {
             CK(cudaMemcpyAsync(kc.d_T, kc.h_wT, 4, cudaMemcpyHostToDevice, kc.st));
             CK(cudaMemcpyAsync(kc.d_snap, kc.h_snap, 4, cudaMemcpyHostToDevice, kc.st));
             const bool lg = pos0 + T - 1 >= QSA_LONG;
+#ifdef Q4E_TITAN
+            CK(cudaGraphLaunch(lg ? (T <= titan_graph_t() ? kc.mexecL_t[T] : kc.mexecL) : (T <= titan_graph_t() ? kc.mexec_t[T] : kc.mexec), kc.st));
+#else
             CK(cudaGraphLaunch(lg ? (T <= TS ? kc.mexecL_t[T] : kc.mexecL) : (T <= TS ? kc.mexec_t[T] : kc.mexec), kc.st));
+#endif
         }
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
@@ -4514,6 +4739,9 @@ int main(int argc, char** argv) {
         Engine en(model);
         const char* mv = std::getenv("Q4E_MTP");
         const int KM = mv ? std::min(std::atoi(mv), TS - 1) : 0;
+#ifdef Q4E_TITAN
+        if (KM + 1 > titan_snap_t()) throw std::runtime_error("q4e titan: Q4E_MTP " + std::to_string(KM) + " needs Q4E_SNAP_T > " + std::to_string(KM));
+#endif
         if (KM > 0) {
             en.load_drafter(default_draft_vocab());
         }

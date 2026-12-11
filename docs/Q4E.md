@@ -367,6 +367,51 @@ without reasoning, two pictures in one request, a follow-up question, a 1920 x 1
 are the same to the character, the others part after a few tokens, as text does between the two engines. Picture requests
 sent at the same time as others (moved into a slot while writing, read beside another conversation) answered the same as alone.
 
+## Titan Xp (sm_61, 12 GB cards)
+
+`ARCH=sm_61 bash engine-q4e/build.sh` builds q4e for two Titan Xp 12 GB (GP102) and ggml-org's GGUF
+([above](#ggml-orgs-gguf)). That build defines `Q4E_TITAN`, and everything in this section sits behind `#ifdef Q4E_TITAN`:
+the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN` on `q4e.cu`, `q4e_pf.cuh` and
+`q4e_pf_read.cuh` gives them back byte for byte). Checked on one machine only: an X79 board, Xeon E5-2697 v2 (AVX, no AVX2),
+64 GB DDR3, 2 × Titan Xp on PCIe 3.0 x16 (P2P works), driver 580, CUDA 12.9.
+
+- **12 GB instead of 16.** The Q6_K down experts (20 of ggml-org's layers) become Q5_K at load, with a port of llama.cpp's
+  `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K=1`
+  keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size; `Q4E_GRAPH_T`: exact graphs only up to
+  that size; the reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
+  `Q4E_NVFLAGS`); the two-tier K/V threshold follows `Q4E_PF_CHUNK`; `Q4E_NO_MTP_LAYER=1` loads no MTP layer.
+- **The prompt read in f32.** GP102 runs FP16 arithmetic at 1/64 of the f32 rate, and the f16 product read prompts at
+  40 tokens/s. `k_gemm32` is the same tiled product with the weights decoded to f32 and FFMA, its shared memory in two planes of
+  float4 within sm_61's 48 KB: 810-860 tokens/s. `Q4E_PF32=0` goes back to the f16 product, `Q4E_PF32_MOE=1` takes 16-slot
+  expert tiles (+3 %), `Q4E_PF_CFG` picks the dense tile shape. First-token KL against reading the same prompts through the
+  decode windows (6 prompts): 0.025, the f16 reader's 0.030.
+
+The 64k server on 2 × 12 GB (Strata 0.2.29's server, one chat at a time):
+
+```
+Q4E_EXTRA_GGUF=/path/to/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
+Q4E_PF=1 Q4E_PF_CHUNK=512 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1     # 1,024-token chunks do not fit
+Q4E_KV_CACHE=6144 Q4E_KV_KEEP_MIB=300 Q4E_KV_KEEP_TIER_MIB=300 Q4E_SNAP_T=5 Q4E_GRAPH_T=4
+--native Qwen4-35B-A3B-Q4_K_M.gguf --mtp nextn --draft-vocab draft_vocab_latin.bin --max-context 65536 --spec 3
+--conversation-cache-mib 0
+```
+
+Measured on 11 Dec 2026 (q4e) and 8-9 Dec (the others), same cards and same GGUF, through Strata 0.2.29's server
+(llama-server for llama.cpp), thinking off. Writing: median of six 400-token answers. Energy: CPU package (RAPL) plus both
+cards while writing. Reading: a 17,699-token prompt with a word hidden in it, found by every engine. Coding: twelve Python
+exercises with unit tests, two rounds, temperature 0.2.
+
+| engine (MTP drafting where it has it) | writing, tokens/s | J/token | reading, tokens/s | coding |
+|---|---|---|---|---|
+| llama.cpp b12974 | 45.2 | 6.9 | 1,150 | 21/24 |
+| llama.cpp b12974, MTP | 53.0 | 6.4 | 912 | 20/24 |
+| Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
+| **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
+
+Limits: no pictures; prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
+only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
+fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
+
 ## Limits
 
 - With the four-chat config on 16 GB cards, the extra slots hold 32,768, 8,192 and 8,192 positions. A short prompt that comes
