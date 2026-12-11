@@ -660,7 +660,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     const bool bdrafts = nbatch > 1 && e.batch_drafts() && (a.spec > 0 || a.lookup > 0) &&
                          [] { const char* v = std::getenv("Q4E_BATCH_DRAFTS"); return !(v && std::string(v) == "0"); }();
     o.say("INFO engine=q4e version=0.1 spec=" + std::to_string(a.spec) + " lookup=" + std::to_string(a.lookup) +
-          " conversation_cache_mib=0 logit_bias=1" + (nbatch > 1 ? " batch_slots=" + std::to_string(nbatch) : "") +
+          " conversation_cache_mib=" + std::to_string(e.conversation_cache_mib()) + " logit_bias=1" + (nbatch > 1 ? " batch_slots=" + std::to_string(nbatch) : "") +
           (e.info().empty() ? "" : " " + e.info()));
     // ---- batch slots: BGEN reads a prompt into a slot, answers its first token (T, DONE, BADM <slot> 1 when it goes on); the
     // decoding slots then share windows, a token each (BT <slot> <id>), until BDONE <slot> <produced> <finish> <ms> 0 0 <rounds>

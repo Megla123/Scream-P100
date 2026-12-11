@@ -3016,8 +3016,22 @@ struct Engine {
     size_t park_used = 0;
     long park_clock = 0;
     long park_guard = -1;   // the used stamp of the parked conversation park_touch marked: the next park_slot does not throw it out
+    // --conversation-cache-mib (serve_main sets it from the args before the first park_cap()): q4e's conversation cache IS the
+    // park pool, so a flag above 0 sets its budget. The templates pass 0 ("not given": the flag used to be ignored, and a 0
+    // here must not turn parking off); Q4E_PARK_MIB wins when both are set (said once); neither: 4000 a card, as before
+    static inline long cache_flag_mib = -1;
+    static void set_cache_mib(long mib) { cache_flag_mib = mib; }
     static size_t park_cap() {
-        static const size_t v = (size_t) (std::getenv("Q4E_PARK_MIB") ? std::atol(std::getenv("Q4E_PARK_MIB")) : 4000) << 20;
+        static const size_t v = [] {
+            const char* env = std::getenv("Q4E_PARK_MIB");
+            if (env) {
+                const long m = std::atol(env);
+                if (cache_flag_mib > 0 && m != cache_flag_mib)
+                    std::fprintf(stderr, "q4e serve: --conversation-cache-mib %ld ignored: Q4E_PARK_MIB=%ld wins\n", cache_flag_mib, m);
+                return (size_t) m << 20;
+            }
+            return (size_t) (cache_flag_mib > 0 ? cache_flag_mib : 4000) << 20;
+        }();
         return v;
     }
     // the first gap of bytes in the pools (SIZE_MAX: none)
@@ -4582,6 +4596,7 @@ class Served : public ServeEngine {
         return k;
     }
     std::string info() const override { return std::string("mtp=") + (mtp ? "nextn" : "off"); }
+    long conversation_cache_mib() const override { return (long) (Engine::park_cap() >> 20); }
 
   private:
     // the MTP layer reads its pending pairs, `last` the token of the last one (it must sit at the conversation's end)
@@ -4648,6 +4663,7 @@ static std::string default_draft_vocab() {
 
 int serve_main(int argc, char** argv) {
     const ServeArgs a = parse_serve_args(argc, argv);
+    Engine::set_cache_mib(a.cache_mib);   // --conversation-cache-mib sets the park pool's budget (Q4E_PARK_MIB still wins)
     const auto t0 = std::chrono::steady_clock::now();
     MAXPOS = ctx_round(std::getenv("Q4E_CTX") ? std::atol(std::getenv("Q4E_CTX")) : (long) a.max_ctx);   // the K/V for --max-context
     const std::vector<int> slot_ctxs = slot_ctx_env(16384);
