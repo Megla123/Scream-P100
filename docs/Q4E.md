@@ -256,7 +256,8 @@ Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,88
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |
-| `Q4E_XCHG=host` | P2P | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM); the MTP layer then runs after each window instead of folded into it, in the four-chat config too (#46) |
+| `Q4E_XCHG=host` | P2P | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM); the MTP layer then runs after each window instead of folded into it, in the four-chat config too (#46). Since 11 Dec (#49) the chunked read's copies between the cards take the host path too: the same bits |
+| `Q4E_P2P_PROBE=0` | probe | skips the load's P2P test (#49): with peer access reported, 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log. A few milliseconds; where P2P works, the same code runs (our window, 11 Dec: every answer byte for byte as before) |
 
 Every switch below keeps every bit: the same tokens and logits as with all of them off.
 
