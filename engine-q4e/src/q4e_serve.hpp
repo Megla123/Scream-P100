@@ -76,6 +76,10 @@ public:
     }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
+    // pin=N on a GEN (Strata): the first n ids are a shared read-only prefix. A parked conversation that holds it is never
+    // the eviction victim (q4e's park pool skips pinned ones; with only pinned ones left a new park is refused rather than
+    // evicting one). 0: this request pins nothing. A later pin= replaces the prefix
+    virtual void set_pin_prefix(const int* ids, int n) { (void) ids; (void) n; }
 
     // ---- images (GENI, --vision): the image-pad token a prompt's picture runs are made of (-1: no images), and the
     // pictures of the conversation the next read goes on with (all of them, in cell order; none: text only). Their rows
@@ -179,6 +183,9 @@ struct Sampling {
 struct GenRequest {
     int slot = -1;   // BGEN's slot (GEN: -1)
     int max_new = 0;
+    // pin=N (Strata's hint): the first N prompt tokens are a shared read-only prefix; a parked conversation holding it is
+    // never thrown out to make room (0: none; a pin at or past the prompt's end is no pin)
+    long long pin = 0;
     Sampling s;
     std::vector<int> ids;
     // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in

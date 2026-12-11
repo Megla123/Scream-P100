@@ -2702,6 +2702,12 @@ struct Engine {
     uint8_t* park_pool[2] = {};
     size_t park_used = 0;
     long park_clock = 0;
+    // pin=N (a request's hint, Strata's semantics): the first N tokens are a shared read-only prefix (a long document many
+    // short queries branch from). A parked conversation that holds it is never thrown out to make room; the oldest UNPINNED
+    // one leaves first, and with only pinned ones left a new park is refused rather than evicting one. One pinned prefix at
+    // a time: a later pin= replaces it (entries already pinned stay pinned, as Strata's borrowed checkpoints do)
+    std::vector<int> pin_prefix;
+    void set_pin_prefix(const int* ids, int n) { pin_prefix.assign(ids, ids + n); }
     static size_t park_cap() {
         static const size_t v = (size_t) (std::getenv("Q4E_PARK_MIB") ? std::atol(std::getenv("Q4E_PARK_MIB")) : 4000) << 20;
         return v;
@@ -2743,7 +2749,8 @@ struct Engine {
         if (S.mKraw) f((void*) S.mKraw, (size_t) npos * IDX_D * 2, false, true);
         if (S.mKpool) f((void*) S.mKpool, (size_t) (npos / 4) * IDX_D * 2, false, false);
     }
-    // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest go to make room).
+    // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest unpinned go to
+    // make room — a pinned one stays, and with only pinned ones left the new one is not parked, said on stderr).
     // at_ckpt (slot 0): as it was at its checkpoint (ck_pos: a prompt read's last token but one; its rows up to there and the
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
     void park_slot(int s, bool at_ckpt = false) {
@@ -2752,9 +2759,14 @@ struct Engine {
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
         const int npos = (int) h.size();
         if (npos < pmin || !park_cap()) return;
+        // pin=N's prefix (Strata's request hint): a parked conversation that holds it is never the eviction victim
+        const auto holds_pin = [&]() {
+            return !pin_prefix.empty() && h.size() >= pin_prefix.size() && std::equal(pin_prefix.begin(), pin_prefix.end(), h.begin());
+        };
         for (Parked& p : park)
             if (p.toks == h) {
                 p.used = ++park_clock;
+                if (holds_pin()) p.pin = true;   // a request that pins the same prefix again sets it (Strata)
                 return;
             }
         size_t bytes = 0;
@@ -2773,12 +2785,20 @@ struct Engine {
             for (size_t i = 0; i < park.size(); ++i)
                 if (!park[i].pin && (o < 0 || park[i].used < park[(size_t) o].used)) o = (long) i;
             if (o < 0) break;
+            std::fprintf(stderr, "q4e: park: a conversation (%d tokens, %.1f MB) left to make room (the oldest unpinned; %zu pinned "
+                                 "stay)\n", (int) park[(size_t) o].toks.size(), park[(size_t) o].bytes / 1e6,
+                         (size_t) std::count_if(park.begin(), park.end(), [](const Parked& p) { return p.pin; }));
             park_used -= park[(size_t) o].bytes;
             park.erase(park.begin() + o);
         }
-        if (off == SIZE_MAX) return;
+        if (off == SIZE_MAX) {   // every parked conversation that could go is pinned: the new one is not parked, not a pinned one evicted
+            std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens, %.1f MB) not parked: the pool has no gap and all %zu "
+                                 "parked conversations are pinned\n", s, npos, bytes / 1e6, park.size());
+            return;
+        }
         Parked p;
         p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock;
+        p.pin = holds_pin();
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             p.h[kc.c] = park_pool[kc.c] + off;
@@ -3528,6 +3548,7 @@ class Served : public ServeEngine {
     // the next read's pictures: the read gives them to the slot it reads in (prefill: engine slot 0, read_in_slot: its slot),
     // after the conversations moved; the rows go after the read
     void set_images(const std::vector<Image>& images) override { pimg = images; }
+    void set_pin_prefix(const int* ids, int n) override { en.set_pin_prefix(ids, n); }
     std::vector<Image> pimg;
     bool is_eos(int t) const override { return t == 248046 || t == 248044; }
     int max_window() const override { return TMAX; }
