@@ -118,6 +118,36 @@ can keep. Through Strata's server, 125 W, a 14,768-token prompt, 1,500 tokens (c
 | sampled (0.7), slot 0 holding the last cut's resubmission | 20.4 s, first token after 8.7 s | **12.0 s**, first token after 0.3 s |
 | answers (greedy and seeded) | | the same, character for character |
 
+### Two agents' long conversations parked (11 Dec 2026, evening)
+
+Two Hermes agents at once with conversations past 32k (a main agent at 60-100k, a delegated one at 130-150k) both run in
+slot 0, turn about: each turn parks the other agent's conversation in host memory and brings its own back. The pool of
+parked conversations (`Q4E_PARK_MIB` a card, ~15 KB a token) was first fit, oldest out. A growing conversation parks a
+little more each turn than the gap its last turn left, so the pool threw out the other agent's conversation though both
+fitted in it together. In ten minutes of production, 7 of the main agent's 9 prompts were read again whole (60-80k
+tokens, 35-49 s each), and the delegated agent's 145k once (128k read again, 78 s).
+
+Now, when no gap fits, the pool is compacted if the room is there in all (a memmove a card, a thread each). When it is
+not, a parked conversation's older forms go first (one that shares at least 90 % of itself with the conversation parked
+now: the turn it goes on from), then the oldest. A prompt parked as read (up to `Q4E_PARK_PROMPT_MAX`) is never an older
+form: when a reply does not come back as the model wrote it, the next prompt goes on from that prompt only.
+
+`bench/two_agents.py`: two agents, each a system prompt, one task and a tool that returns the next lines of a source file
+(500 and 380 lines a call), the replies sent back as they came (reasoning included), 8 turns each, one at a time, greedy,
+`max_tokens` 1500 (agent B's replies reach the thinking budget, so its next prompt goes on from the turn's prompt only, in
+every run alike). Through Strata's server, 125 W a card, the four-chat config, the conversations growing to 73k and 55k:
+
+| | before | after |
+|---|---:|---:|
+| pool 1,600 MiB a card: prompt tokens read again | 434,273 | **275,175** |
+| the same: the 16 calls | 333.5 s | **240.9 s** |
+| pool 6,000 MiB a card (nothing thrown out that is needed) | | 132,872 tokens, 163.8 s |
+| a compaction | | 0.1-0.3 s (1.5 GB a card), 0.8-1.3 s (a full 6 GB) |
+| replies (greedy, reasoning too) | | the same, character for character, in every call that kept as much |
+
+Our server runs `Q4E_PARK_MIB=6000` (12 GB of page-locked memory for two cards, ~420k tokens parked); the default stays
+4000 for 64 GB machines.
+
 ## The MTP update of 7 Dec
 
 On 7 Dec 2026 Qwen updated Qwen4-35B-A3B's MTP (draft) layer and Unsloth uploaded the GGUFs again (revision `400b9113`). In
@@ -244,7 +274,7 @@ Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,88
 | `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
-| `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none) |
+| `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |

@@ -2697,11 +2697,13 @@ struct Engine {
         size_t off = 0, bytes = 0;   // its place in the pools, its size (a card's)
         long used = 0;               // the last park or bring back (the oldest goes first)
         bool pin = false;            // never thrown out to make room (a decoding conversation parked for a moment)
+        bool prompt = false;         // a prompt as read (park_slot at_ckpt), not a whole conversation
     };
     std::vector<Parked> park;
     uint8_t* park_pool[2] = {};
     size_t park_used = 0;
     long park_clock = 0;
+    long park_guard = -1;   // the used stamp of the parked conversation park_touch marked: the next park_slot does not throw it out
     static size_t park_cap() {
         static const size_t v = (size_t) (std::getenv("Q4E_PARK_MIB") ? std::atol(std::getenv("Q4E_PARK_MIB")) : 4000) << 20;
         return v;
@@ -2747,6 +2749,8 @@ struct Engine {
     // at_ckpt (slot 0): as it was at its checkpoint (ck_pos: a prompt read's last token but one; its rows up to there and the
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
     void park_slot(int s, bool at_ckpt = false) {
+        const long guard = park_guard;   // (one park_slot only, whatever it does)
+        park_guard = -1;
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
         if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
@@ -2767,18 +2771,50 @@ struct Engine {
                 CK(cudaSetDevice(kc.dev));
                 park_pool[kc.c] = (uint8_t*) host_alloc(park_cap(), cudaHostAllocPortable);
             }
-        size_t off;
-        while ((off = park_fit(bytes)) == SIZE_MAX && !park.empty()) {   // the oldest out until a gap fits (a pinned one stays)
+        // Room (11 Dec, two Hermes agents at once: of 9 prompts of the agent with the shorter conversation, 7 were read again
+        // whole, ~35-49 s each, and once the longer one's 128k, 78 s, both thrown out of a pool they fitted in together: first
+        // fit left gaps a growing conversation no longer fit in, its turn parking a little more than the last turn took). When
+        // no gap fits and the room is there in all, the pool is compacted (~0.15 ms a MB moved, a thread a card). When it is
+        // not, out go first the older forms of this very conversation, a parked one that shares at least 90 % of itself with
+        // it (an earlier turn's, which this one goes on from; or a branch that left it near its end), then the oldest. Never a
+        // pinned one, nor the one park_touch has just marked (a prompt goes on from it after this parking). A prompt parked as
+        // read (at_ckpt) is never an older form, only the oldest: when a reply does not come back as it was written (cut at
+        // the thinking budget and sent again with a wrap-up, a tool call written again in another form), the next prompt goes
+        // on from the turn's prompt only, not from the whole conversation
+        auto family = [&](const Parked& q) {
+            if (q.prompt) return false;
+            const size_t m = std::min(q.toks.size(), h.size());
+            const size_t c = (size_t) (std::mismatch(q.toks.begin(), q.toks.begin() + (long) m, h.begin()).first - q.toks.begin());
+            return c * 10 >= q.toks.size() * 9;
+        };
+        auto pick = [&](bool fam) {   // the oldest that may go (fam: of the older forms only); -1: none
             long o = -1;
             for (size_t i = 0; i < park.size(); ++i)
-                if (!park[i].pin && (o < 0 || park[i].used < park[(size_t) o].used)) o = (long) i;
+                if (!park[i].pin && park[i].used != guard && (!fam || family(park[i])) && (o < 0 || park[i].used < park[(size_t) o].used))
+                    o = (long) i;
+            return o;
+        };
+        size_t off;
+        double cms = -1;
+        while ((off = park_fit(bytes)) == SIZE_MAX) {
+            if (park_used + bytes <= park_cap()) {
+                if (cms >= 0) break;   // (compacted already: cannot be)
+                const auto c0 = std::chrono::steady_clock::now();
+                park_compact();
+                cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+                continue;
+            }
+            long o = pick(true);
+            if (o < 0) o = pick(false);
             if (o < 0) break;
+            std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
+                         family(park[(size_t) o]) ? "an older form of the one parked now" : "the oldest");
             park_used -= park[(size_t) o].bytes;
             park.erase(park.begin() + o);
         }
         if (off == SIZE_MAX) return;
         Parked p;
-        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock;
+        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt;
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             p.h[kc.c] = park_pool[kc.c] + off;
@@ -2795,9 +2831,32 @@ struct Engine {
         sync();
         park_used += bytes;
         park.push_back(std::move(p));
-        std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens%s, %.1f MB a card) parked in %.1f ms; %zu parked, %.2f GB\n", s, npos,
+        char cmp[48] = "";
+        if (cms >= 0) std::snprintf(cmp, sizeof cmp, " (the pool compacted: %.0f ms)", cms);
+        std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens%s, %.1f MB a card) parked in %.1f ms%s; %zu parked, %.2f GB\n", s, npos,
                      at_ckpt ? ", its prompt" : "", bytes / 1e6,
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(), park.size(), park_used / 1e9);
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(), cmp, park.size(), park_used / 1e9);
+    }
+    // the parked conversations moved to the pools' start in their order, so the gaps between them are one at the end (host
+    // memory: memmove, a thread a card; the cards' copies to and from the pools are done, park_slot and unpark sync)
+    void park_compact() {
+        std::vector<size_t> ord(park.size());
+        for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return park[a].off < park[b].off; });
+        std::vector<size_t> to(park.size());
+        size_t at = 0;
+        for (size_t i : ord) to[i] = at, at += park[i].bytes;
+        auto move = [&](int c) {
+            for (size_t i : ord)
+                if (park[i].off != to[i]) std::memmove(park_pool[c] + to[i], park_pool[c] + park[i].off, park[i].bytes);
+        };
+        std::thread t1(move, (int) k[1].c);
+        move(k[0].c);
+        t1.join();
+        for (size_t i = 0; i < park.size(); ++i) {
+            park[i].off = to[i];
+            for (auto& kc : k) park[i].h[kc.c] = park_pool[kc.c] + to[i];
+        }
     }
     // the parked conversation that ids starts with, the longest (-1: none); its length in len
     int park_find(const int* ids, int n, int& len) const {
@@ -2812,7 +2871,7 @@ struct Engine {
     }
     // parked conversation i counts as used now: a park_slot before its unpark throws the others out first. park_slot moves the
     // indices (it erases the oldest), so the conversation is looked up again after it
-    void park_touch(int i) { park[(size_t) i].used = ++park_clock; }
+    void park_touch(int i) { park[(size_t) i].used = park_guard = ++park_clock; }   // (and the next park_slot keeps it)
     // the parked conversation that is exactly toks (-1: none); pinned, or not, so no park_slot throws it out meanwhile
     int park_exact(const std::vector<int>& toks) const {
         int len = 0;
