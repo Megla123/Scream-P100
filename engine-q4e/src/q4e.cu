@@ -118,7 +118,12 @@ std::vector<uint8_t> take_rows(const GTensor& t, const std::vector<std::pair<int
     return out;
 }
 // columns of every row: the column ranges (whole blocks) one after another
-std::vector<uint8_t> take_cols(const GTensor& t, const std::vector<std::pair<int, int>>& ranges, int e = 0) {
+std::vector<uint8_t> take_cols(const GTensor& t, const std::vector<std::pair<int, int>>& ranges0, int e = 0) {
+    // adjacent ranges merged (ggml-org's Q4_K ssm_out: 128-column heads, in groups of 8 = whole blocks)
+    std::vector<std::pair<int, int>> ranges;
+    for (auto [c0, n] : ranges0)
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == c0) ranges.back().second += n;
+        else ranges.push_back({c0, n});
     const size_t rb = t.row_bytes();
     const GTypeInfo ti = gtype_info(t.type);
     const uint8_t* base = t.data + (size_t) e * t.ne[1] * rb;
@@ -139,6 +144,7 @@ uint8_t* upload(const void* p, size_t n) {
     return d;
 }
 float* upload_f(const std::vector<float>& v) { return (float*) upload(v.data(), v.size() * 4); }
+void deq_k_row(int type, const uint8_t* row, int n, float* y);   // below
 std::vector<float> f32_of(const GTensor& t) {
     const int64_t n = t.ne[0] * t.ne[1] * t.ne[2];
     std::vector<float> v(n);
@@ -158,6 +164,18 @@ std::vector<float> f32_of(const GTensor& t) {
             std::memcpy(&h, t.data + 2 * i, 2);
             const uint32_t u = (uint32_t) h << 16;
             std::memcpy(&v[i], &u, 4);
+        }
+    } else if (t.type == G_Q4_K || t.type == G_Q5_K || t.type == G_Q6_K) {   // ggml-org's GGUF
+        const int64_t nr = n / t.ne[0];
+        for (int64_t r = 0; r < nr; ++r) deq_k_row((int) t.type, t.data + r * t.row_bytes(), (int) t.ne[0], v.data() + r * t.ne[0]);
+    } else if (t.type == G_Q8_0) {
+        for (int64_t b = 0; b < n / 32; ++b) {
+            uint16_t h;
+            std::memcpy(&h, t.data + 34 * b, 2);
+            __half_raw r;
+            r.x = h;
+            const float d = __half2float(__half(r));
+            for (int j = 0; j < 32; ++j) v[32 * b + j] = d * (float) (int8_t) t.data[34 * b + 2 + j];
         }
     } else {
         throw std::runtime_error("f32_of: " + t.name + " is type " + std::to_string(t.type));
@@ -243,11 +261,24 @@ std::vector<uint8_t> k_to_q8(int type, const std::vector<uint8_t>& bytes, int nc
 }
 bool g_dense_q8 = false;   // while the MTP layer loads: its K-quant dense matrices become Q8_0 (q4e's window kernels are Q8_0)
 
+// ggml-org's GGUF: dense matrices in BF16 or K-quants, which the window kernels read as Q8_0 (Unsloth's are Q8_0, but for the
+// MTP layer's K-quants: g_dense_q8 above, the same conversion)
+std::vector<uint8_t> any_to_q8(int type, const std::vector<uint8_t>& bytes, int ncols);
+inline bool dense_as_q8(const std::string& n) {
+    for (const char* x : {"ple_", "indexer", "_exps", "gate_inp", "token_embd"})
+        if (n.find(x) != std::string::npos) return false;
+    return n != "output.weight";
+}
 Mat mat(const GTensor& t, const std::vector<uint8_t>& bytes, int ncols) {
     if (g_dense_q8 && (t.type == G_Q4_K || t.type == G_Q5_K || t.type == G_Q6_K)) {
         GTensor q = t;
         q.type = G_Q8_0;
         return mat(q, k_to_q8((int) t.type, bytes, ncols), ncols);
+    }
+    if ((t.type == G_BF16 || t.type == G_Q4_K || t.type == G_Q5_K || t.type == G_Q6_K) && ncols % 32 == 0 && dense_as_q8(t.name)) {
+        GTensor q = t;
+        q.type = G_Q8_0;
+        return mat(q, any_to_q8((int) t.type, bytes, ncols), ncols);
     }
     Mat m;
     m.type = (int) t.type;
@@ -292,6 +323,68 @@ void iq4nl_row(const uint8_t* row, int n, float* y) {
             y[32 * b + l + 16] = d * kv[p[2 + l] >> 4];
         }
     }
+}
+
+// ------------------------------------------------------------------ ggml-org's GGUF (Dec 8, 2026)
+// table rows in Q5_0 (ggml-org's PLE) and Q4_K (ggml-org's token_embd), besides IQ4_NL (Unsloth)
+void q5_0_row(const uint8_t* row, int n, float* y) {
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t* p = row + 22 * b;
+        const float d = h2f_host(p);
+        uint32_t qh;
+        std::memcpy(&qh, p + 2, 4);
+        const uint8_t* qs = p + 6;
+        for (int j = 0; j < 16; ++j) {
+            const int x0 = ((qs[j] & 0xF) | (((qh >> j) << 4) & 0x10)) - 16;
+            const int x1 = ((qs[j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16;
+            y[32 * b + j] = d * x0;
+            y[32 * b + j + 16] = d * x1;
+        }
+    }
+}
+void table_row(int type, const uint8_t* row, int n, float* y) {
+    if (type == T_IQ4_NL) iq4nl_row(row, n, y);
+    else if (type == (int) G_Q5_0) q5_0_row(row, n, y);
+    else deq_k_row(type, row, n, y);
+}
+// one row of any type in the file (BF16, F32, Q8_0, K-quants) as floats
+void row_f32(int st, const uint8_t* row, int ncols, float* f) {
+    if (st == T_BF16) {
+        for (int i = 0; i < ncols; ++i) {
+            const uint32_t u = (uint32_t) (row[2 * i] | (row[2 * i + 1] << 8)) << 16;
+            std::memcpy(&f[i], &u, 4);
+        }
+    } else if (st == T_F32) {
+        std::memcpy(f, row, (size_t) ncols * 4);
+    } else if (st == T_Q8_0) {
+        for (int b = 0; b < ncols / 32; ++b) {
+            const float d = h2f_host(row + 34 * b);
+            for (int j = 0; j < 32; ++j) f[32 * b + j] = d * (float) (int8_t) row[34 * b + 2 + j];
+        }
+    } else {
+        deq_k_row(st, row, ncols, f);
+    }
+}
+// rows of any type -> Q8_0: K-quants with k_to_q8, BF16 and F32 the same way (amax / 127 per block of 32)
+std::vector<uint8_t> any_to_q8(int type, const std::vector<uint8_t>& bytes, int ncols) {
+    if (type == T_Q8_0) return bytes;
+    if (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K) return k_to_q8(type, bytes, ncols);
+    const size_t rb = row_bytes(type, ncols), nr = bytes.size() / rb;
+    std::vector<uint8_t> o(nr * (ncols / 32) * 34);
+    std::vector<float> y(ncols);
+    for (size_t r = 0; r < nr; ++r) {
+        row_f32(type, bytes.data() + r * rb, ncols, y.data());
+        for (int b = 0; b < ncols / 32; ++b) {
+            float amax = 0.f;
+            for (int l = 0; l < 32; ++l) amax = std::max(amax, std::fabs(y[32 * b + l]));
+            const float dd = amax / 127.f, id = dd ? 1.f / dd : 0.f;
+            uint8_t* blk = o.data() + (r * (ncols / 32) + b) * 34;
+            const __half hd = __float2half(dd);
+            std::memcpy(blk, &hd, 2);
+            for (int l = 0; l < 32; ++l) blk[2 + l] = (uint8_t) (int8_t) std::lround(y[32 * b + l] * id);
+        }
+    }
+    return o;
 }
 
 // ------------------------------------------------------------------ the model on one card
@@ -560,9 +653,14 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         for (int h : vh) rb.push_back({h, 1});
         for (int h : vh) rb.push_back({NVH + h, 1});
         std::vector<uint8_t> both = take_rows(w, r), bab = take_rows(ba, rb);
-        if (w.type != ba.type) throw std::runtime_error("qkv_gate and beta_alpha of different types");
-        both.insert(both.end(), bab.begin(), bab.end());
-        L.qkvzba = mat(w, both, N);
+        {   // ggml-org's qkv_gate (Q4_K/Q6_K) and beta|alpha (BF16), each from its own type to Q8_0
+            both = any_to_q8((int) w.type, both, N);
+            bab = any_to_q8((int) ba.type, bab, N);
+            both.insert(both.end(), bab.begin(), bab.end());
+            GTensor wq8 = w;
+            wq8.type = G_Q8_0;
+            L.qkvzba = mat(wq8, both, N);
+        }
         // conv weights [8192 channels][4] -> this card's q | k | v channels
         const std::vector<float> cw = f32_of(g.t(blk(il, "ssm_conv1d.weight")));
         std::vector<float> cl;
@@ -591,9 +689,15 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& wv = g.t(blk(il, "attn_v.weight"));
         std::vector<uint8_t> qkv = take_rows(wq, {{c * 8 * 2 * HD, 8 * 2 * HD}}), kb = take_rows(wk, {{c * HD, HD}}),
                              vb = take_rows(wv, {{c * HD, HD}});
+        // ggml-org's q (Q4_K), k (Q4_K), v (Q6_K in 6 layers of 10), each from its own type to Q8_0
+        qkv = any_to_q8((int) wq.type, qkv, N);
+        kb = any_to_q8((int) wk.type, kb, N);
+        vb = any_to_q8((int) wv.type, vb, N);
         qkv.insert(qkv.end(), kb.begin(), kb.end());
         qkv.insert(qkv.end(), vb.begin(), vb.end());
-        L.wqkv = mat(wq, qkv, N);
+        GTensor wq8 = wq;
+        wq8.type = G_Q8_0;
+        L.wqkv = mat(wq8, qkv, N);
         const GTensor& wo = g.t(blk(il, "attn_output.weight"));
         L.wo = mat(wo, take_cols(wo, {{c * 8 * HD, 8 * HD}}), 8 * HD);
         L.q_norm = upload_f(f32_of(g.t(blk(il, "attn_q_norm.weight"))));
@@ -1091,9 +1195,10 @@ struct Engine {
         alloc_kv();
         std::fprintf(stderr, "q4e: exchange through %s, %s\n", p2p ? "card to card (p2p)" : "page-locked host memory",
                      use_graph ? "one CUDA graph a card a token" : "no graphs");
-        // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold)
+        // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold).
+        // Its row reader takes IQ4_NL (Unsloth); another table (ggml-org's Q4_K token_embd): no fold
         const char* fv = std::getenv("Q4E_FOLD");
-        if (p2p && tok_own && use_graph && !(fv && std::string(fv) == "0")) {
+        if (p2p && tok_own && use_graph && tok_embd->type == G_IQ4_NL && !(fv && std::string(fv) == "0")) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -3394,7 +3499,7 @@ struct Engine {
             for (int gi = 0; gi < 8; ++gi) {
                 const int h = (n - 2) * 8 + gi;
                 const uint64_t row = mixed % ple_voc[h] + ple_off[h];
-                iq4nl_row(ple_data + row * rb, 128, e + h * 128);
+                table_row((int) ple_tab->type, ple_data + row * rb, 128, e + h * 128);
             }
         }
     }
@@ -3410,7 +3515,7 @@ struct Engine {
             throw std::runtime_error("q4e: image cell " + std::to_string(cell) + " without its row");
         }
         if (tok < 0 || tok >= VOCAB) throw std::runtime_error("q4e: token " + std::to_string(tok) + " outside the vocabulary");
-        iq4nl_row(tok_data + (size_t) tok * tok_embd->row_bytes(), N, y);
+        table_row((int) tok_embd->type, tok_data + (size_t) tok * tok_embd->row_bytes(), N, y);
     }
     // slot s's pictures (in order, cells of its conversation as the request numbers them): the rows for the reads, and the rotary
     // table of the slot's whole context on both cards (as Strata's set_images); none: a cell's position is the cell again
