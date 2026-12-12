@@ -1,0 +1,690 @@
+{
+  "backends": {
+    "ink2_v1": "Megla Inkling",
+    "strata-inkling": "Strata Inkling",
+    "strata": "Strata layer split",
+    "strata-split": "Scream tensor split",
+    "q4e": "Qwen 4 Q4E"
+  },
+  "settings": {
+    "host": {
+      "mode": "serve"
+    },
+    "port": {
+      "mode": "serve"
+    },
+    "server_python": {
+      "mode": "serve"
+    },
+    "server_directory": {
+      "validation": "Also supplies the run-argument resolver for native Strata runs."
+    },
+    "server_options": {
+      "mode": "serve"
+    },
+    "strata_config": {
+      "backends": [
+        "strata-inkling",
+        "strata",
+        "strata-split",
+        "q4e"
+      ]
+    },
+    "strata_settings": {
+      "backends": [
+        "strata-inkling",
+        "strata",
+        "strata-split",
+        "q4e"
+      ]
+    },
+    "num_passes": {
+      "backends": [
+        "ink2_v1",
+        "strata-inkling"
+      ],
+      "rules": {
+        "ink2_v1": {
+          "integer": [
+            1,
+            3
+          ]
+        }
+      }
+    },
+    "vision_device": {
+      "backends": [
+        "ink2_v1",
+        "strata-inkling",
+        "strata",
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "vision_residency": {
+      "backends": [
+        "ink2_v1",
+        "strata-inkling",
+        "strata",
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "engine_options.draft_beam": {
+      "backends": [
+        "strata-inkling"
+      ],
+      "integer": [
+        1,
+        8
+      ]
+    },
+    "engine_options.draft_cost": {
+      "backends": [
+        "strata-inkling"
+      ]
+    },
+    "engine_options.draft_plain": {
+      "backends": [
+        "strata-inkling"
+      ]
+    },
+    "engine_options.repetition_guard": {
+      "backends": [
+        "ink2_v1",
+        "strata-inkling"
+      ],
+      "choices": [
+        "on",
+        "off"
+      ]
+    },
+    "engine_options.spec": {
+      "rules": {
+        "q4e": {
+          "mode": "serve",
+          "integer": [
+            0,
+            2147483647
+          ]
+        },
+        "strata-split": {
+          "integer": [
+            0,
+            15
+          ]
+        }
+      }
+    },
+    "engine_options.lookup": {
+      "rules": {
+        "q4e": {
+          "mode": "serve",
+          "integer": [
+            0,
+            2147483647
+          ]
+        },
+        "strata-inkling": {
+          "integer": [
+            0,
+            7
+          ]
+        },
+        "strata-split": {
+          "integer": [
+            0,
+            15
+          ]
+        }
+      }
+    },
+    "engine_options.conversation_cache_mib": {
+      "rules": {
+        "q4e": {
+          "mode": "serve",
+          "integer": [
+            0,
+            2147483647
+          ]
+        }
+      }
+    },
+    "engine_options.draft_vocab": {
+      "rules": {
+        "q4e": {
+          "mode": "serve"
+        }
+      }
+    },
+    "engine_options.mtp": {
+      "rules": {
+        "q4e": {
+          "unused": true
+        }
+      }
+    },
+    "engine_options.layer_split": {
+      "rules": {
+        "q4e": {
+          "unused": true
+        }
+      },
+      "backends": [
+        "strata",
+        "strata-inkling"
+      ]
+    },
+    "context": {
+      "rules": {
+        "q4e": {
+          "integer": [
+            16,
+            2147483647
+          ]
+        },
+        "ink2_v1": {
+          "integer": [
+            1,
+            524288
+          ]
+        }
+      }
+    },
+    "env.q4e_slot_ctx": {
+      "backends": [
+        "q4e"
+      ],
+      "mode": "serve",
+      "integer": [
+        1,
+        2147483647
+      ]
+    },
+    "env.q4e_kv_keep_tier_mib": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        2147483647
+      ]
+    },
+    "env.q4e_kv_min_cache": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        1,
+        2147483647
+      ]
+    },
+    "env.q4e_pf_hcsplit": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        2
+      ]
+    },
+    "env.q4e_pf_tskip": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        1
+      ]
+    },
+    "env.q4e_pf_gdnside": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        2
+      ]
+    },
+    "env.q4e_selr": {
+      "backends": [
+        "q4e"
+      ],
+      "integer": [
+        0,
+        2
+      ]
+    },
+    "env.q4e_on": {
+      "backends": [
+        "q4e"
+      ]
+    },
+    "env.q4e_slot_keep_mib": {
+      "backends": [
+        "q4e"
+      ],
+      "mode": "serve",
+      "integer": [
+        0,
+        2147483647
+      ]
+    },
+    "engine_options.ep_split": {
+      "backends": [
+        "strata-inkling"
+      ],
+      "fraction": true
+    },
+    "engine_options.gpus": {
+      "backends": [
+        "strata-inkling"
+      ]
+    },
+    "engine_options.devices": {
+      "backends": [
+        "strata-inkling"
+      ]
+    },
+    "engine_options.dspark": {
+      "backends": [
+        "strata-inkling"
+      ]
+    },
+    "engine_options.draft": {
+      "backends": [
+        "strata-inkling",
+        "strata"
+      ],
+      "rules": {
+        "strata-inkling": {
+          "choices": [
+            "auto",
+            "off",
+            "dspark"
+          ]
+        },
+        "strata": {
+          "choices": [
+            "mtp",
+            "dflash2",
+            "auto"
+          ]
+        }
+      }
+    },
+    "engine_options.rope_scale": {
+      "backends": [
+        "strata",
+        "strata-split"
+      ],
+      "rules": {
+        "strata": {
+          "rope_scale": true
+        },
+        "strata-split": {
+          "minimum": 1
+        }
+      }
+    },
+    "engine_options.vram_reserve_mib": {
+      "backends": [
+        "strata",
+        "strata-inkling"
+      ],
+      "integer": [
+        0,
+        2147483647
+      ]
+    },
+    "engine_options.kv_offload": {
+      "backends": [
+        "strata",
+        "strata-inkling"
+      ],
+      "choices": [
+        "auto",
+        "on",
+        "off"
+      ]
+    },
+    "strata_settings.vision": {
+      "backends": [
+        "strata-inkling",
+        "strata",
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "strata_settings.vision.mmproj": {
+      "backends": [
+        "strata-inkling",
+        "strata",
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "strata_settings.vision.model": {
+      "backends": [
+        "strata-inkling",
+        "strata",
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "strata_settings.vision.exe": {
+      "backends": [
+        "strata-inkling",
+        "strata",
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "strata_settings.split_fallback": {
+      "backends": [
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "strata_settings.layer_split": {
+      "backends": [
+        "strata",
+        "strata-inkling"
+      ],
+      "mode": "serve"
+    },
+    "strata_settings.drafting": {
+      "backends": [
+        "strata",
+        "strata-split"
+      ],
+      "mode": "serve"
+    },
+    "strata_settings.max_queue": {
+      "mode": "serve",
+      "integer": [
+        0,
+        4096
+      ]
+    },
+    "strata_settings.lazy_load": {
+      "mode": "serve"
+    },
+    "strata_settings.tokenizer": {
+      "mode": "serve"
+    },
+    "strata_settings.gpu": {
+      "mode": "serve"
+    },
+    "strata_settings.model_name": {
+      "mode": "serve"
+    },
+    "strata_settings.aliases": {
+      "mode": "serve"
+    },
+    "strata_settings.queue_timeout": {
+      "mode": "serve"
+    },
+    "strata_settings.reasoning_budget_tokens": {
+      "mode": "serve"
+    },
+    "strata_settings.fit_max_tokens": {
+      "mode": "serve"
+    },
+    "strata_settings.anthropic_thinking": {
+      "mode": "serve"
+    },
+    "strata_settings.effort_position": {
+      "mode": "serve"
+    },
+    "strata_settings.idle_unload_s": {
+      "mode": "serve"
+    },
+    "strata_settings.mtp": {
+      "mode": "serve"
+    },
+    "strata_settings.engine_silence_s": {
+      "mode": "serve"
+    },
+    "strata_settings.api_monitor": {
+      "mode": "serve"
+    },
+    "strata_settings.open_browser": {
+      "mode": "serve"
+    },
+    "env.fnx_rope_scale": {
+      "backends": [
+        "strata-split"
+      ],
+      "minimum": 1
+    },
+    "engine_options.concurrent_requests": {
+      "rules": {
+        "q4e": {
+          "mode": "serve",
+          "integer": [
+            1,
+            16
+          ]
+        },
+        "strata-inkling": {
+          "integer": [
+            1,
+            64
+          ]
+        },
+        "strata-split": {
+          "integer": [
+            1,
+            8
+          ]
+        },
+        "strata": {
+          "integer": [
+            0,
+            2147483647
+          ]
+        }
+      },
+      "backends": [
+        "q4e",
+        "strata-inkling",
+        "strata",
+        "strata-split"
+      ]
+    },
+    "engine_options.kv_cache_format": {
+      "backends": [
+        "strata-inkling",
+        "strata"
+      ],
+      "rules": {
+        "strata-inkling": {
+          "choices": [
+            "auto",
+            "fp16",
+            "fp8",
+            "k8v8",
+            "k8v4"
+          ]
+        },
+        "strata": {
+          "choices": [
+            "fp16",
+            "int8",
+            "q4_0",
+            "k8v4"
+          ]
+        }
+      }
+    },
+    "engine_options.max_new_tokens": {
+      "mode": "native",
+      "integer": [
+        0,
+        2147483647
+      ]
+    },
+    "engine_options.vision": {
+      "backends": [
+        "q4e",
+        "strata",
+        "strata-split"
+      ],
+      "boolean": true,
+      "rules": {
+        "q4e": {
+          "mode": "serve"
+        }
+      }
+    },
+    "engine_options.vision_pack": {
+      "backends": [
+        "strata-inkling"
+      ],
+      "string": true
+    },
+    "engine_options.q4e_prompt_file": {
+      "backends": [
+        "q4e"
+      ],
+      "mode": "native"
+    },
+    "engine_options.q4e_dump_prefix": {
+      "backends": [
+        "q4e"
+      ],
+      "mode": "native"
+    },
+    "engine_options.prompt_file": {
+      "mode": "native"
+    },
+    "engine_options.token_output_file": {
+      "mode": "native"
+    },
+    "engine_options.layer_dump_directory": {
+      "backends": [
+        "ink2_v1"
+      ],
+      "mode": "native"
+    },
+    "engine_options.benchmark_new_tokens": {
+      "backends": [
+        "strata-inkling"
+      ],
+      "mode": "native",
+      "integer": [
+        1,
+        2147483647
+      ]
+    },
+    "engine_options.draft_model_file": {
+      "backends": [
+        "ink2_v1",
+        "strata-inkling"
+      ]
+    },
+    "engine_options.mtp_runtime_directory": {
+      "backends": [
+        "strata",
+        "strata-split"
+      ]
+    },
+    "engine_options.greedy_decoding": {
+      "backends": [
+        "strata"
+      ],
+      "mode": "native",
+      "boolean": true
+    },
+    "engine_options.binary_token_file": {
+      "backends": [
+        "ink2_v1"
+      ],
+      "mode": "native"
+    },
+    "engine_options.inline_token_ids": {
+      "backends": [
+        "strata"
+      ],
+      "mode": "native"
+    },
+    "engine_options.text_token_file": {
+      "backends": [
+        "strata"
+      ],
+      "mode": "native"
+    },
+    "engine_options.benchmark_prompt_ids": {
+      "backends": [
+        "strata-inkling"
+      ],
+      "mode": "native"
+    }
+  },
+  "prefixes": {
+    "env.q4e_": {
+      "backends": [
+        "q4e"
+      ]
+    },
+    "env.ink2_": {
+      "backends": [
+        "ink2_v1"
+      ]
+    },
+    "env.ik2_": {
+      "backends": [
+        "strata-inkling"
+      ]
+    },
+    "env.strata_ink_": {
+      "backends": [
+        "strata-inkling"
+      ]
+    },
+    "sampling.": {
+      "rules": {
+        "q4e": {
+          "mode": "serve"
+        }
+      }
+    },
+    "server_options.": {
+      "mode": "serve"
+    }
+  },
+  "strict_worker_options": {
+    "q4e": [
+      "spec",
+      "lookup",
+      "draft_vocab",
+      "conversation_cache_mib",
+      "layer_split",
+      "concurrent_requests",
+      "vision",
+      "q4e_prompt_file",
+      "q4e_dump_prefix",
+      "prompt_file",
+      "token_output_file",
+      "max_new_tokens"
+    ],
+    "strata-split": [
+      "serve",
+      "draft_vocab",
+      "spec",
+      "lookup",
+      "conversation_cache_mib",
+      "layer_split",
+      "rope_scale",
+      "vision",
+      "vram_elastic",
+      "vram_segment_mib",
+      "concurrent_requests",
+      "mtp_runtime_directory",
+      "prompt_file",
+      "token_output_file",
+      "max_new_tokens"
+    ]
+  }
+}

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unified Engine configuration options</title>
+<style>
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 2rem auto; max-width: 78rem; padding: 0 1.25rem; }
+form { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; }
+label { display: grid; gap: .25rem; }
+input, select, button { font: inherit; padding: .3rem; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border-bottom: 1px solid GrayText; padding: .65rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+summary { cursor: pointer; }
+dt { font-weight: 600; }
+dd { margin: 0 0 .3rem; }
+nav { display: flex; align-items: center; gap: .75rem; margin: 1rem 0; }
+@media (max-width: 600px) { th, td { padding: .25rem; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Unified Engine configuration options</h1>
+<p>Filter the reference by engine and launch mode. The launcher warns when it ignores a setting with a known restriction. Settings marked “Worker-dependent” are forwarded for validation by the worker or adapter.</p>
+<p><a href="../unified/CONFIGURATION.md">Configuration guide</a> · <a href="../unified/SETTINGS.md">Markdown settings reference</a></p>
+<form id="filters">
+<label>Search <input type="search" id="query" placeholder="Setting or legacy name"></label>
+<label>Engine <select id="engine"><option value="">All engines</option></select></label>
+<label>Mode <select id="mode"><option value="serve">HTTP serving</option><option value="native">Native</option><option value="either">Either</option></select></label>
+<label>Applicability <select id="use"><option value="">All options</option><option value="used">Used</option><option value="used-or-unknown" selected>Potential for use</option><option value="unused">Ignored</option><option value="unknown">Worker-dependent</option></select></label>
+<button type="reset">Clear filters</button>
+</form>
+<nav aria-label="Results pages"><button id="previous" type="button">Previous</button><output id="status" aria-live="polite"></output><button id="next" type="button">Next</button></nav>
+<table><thead><tr><th scope="col">Option</th><th scope="col">Engine applicability</th><th scope="col">Description and values</th></tr></thead><tbody id="results"></tbody></table>
+</main>
+<script type="application/json" id="data"><!-- DATA --></script>
+<script>
+"use strict";
+const {rules, rows} = JSON.parse(document.getElementById("data").textContent);
+const get = id => document.getElementById(id);
+const engines = Object.entries(rules.backends);
+for (const [key, label] of engines) get("engine").add(new Option(label, key));
+const size = 25;
+let page = 0;
+function applicability(name, backend, mode) {
+  const base = rules.settings[name] ?? Object.entries(rules.prefixes).find(([prefix]) => name.startsWith(prefix))?.[1];
+  const rule = {...base, ...base?.rules?.[backend]};
+  const strict = rules.strict_worker_options[backend];
+  const option = name.startsWith("engine_options.") ? name.slice("engine_options.".length) : null;
+  if ((strict && option && !strict.includes(option)) || rule.unused ||
+      (rule.backends && !rule.backends.includes(backend)) || (rule.mode && rule.mode !== mode)) return ["unused", "Ignored"];
+  const known = strict && option || rule.backends || rule.mode || rule.integer || rule.choices || rule.boolean || rule.fraction || rule.minimum !== undefined || rule.rope_scale ||
+                (!base?.validation && !name.includes("."));
+  if (!known) return ["unknown", "Worker-dependent"];
+  return ["used", "Used" + (rule.integer ? ` · ${rule.integer.join("–")}` :
+                                  rule.choices ? ` · ${rule.choices.join(", ")}` : rule.fraction ? " · 0 < value < 1" : rule.minimum !== undefined ? ` · ≥ ${rule.minimum}` : rule.rope_scale ? " · 0 or ≥ 1" : rule.boolean ? " · true or false" : "")];
+}
+function modeApplicability(name, backend, mode) {
+  if (mode !== "either") return applicability(name, backend, mode);
+  const http = applicability(name, backend, "serve");
+  const native = applicability(name, backend, "native");
+  const status = [http[0], native[0]].includes("used") ? "used" :
+                 [http[0], native[0]].includes("unknown") ? "unknown" : "unused";
+  const label = http[1] === native[1] ? http[1] : `HTTP: ${http[1]} · Native: ${native[1]}`;
+  return [status, label];
+}
+function render() {
+  const query = get("query").value.trim().toLowerCase();
+  const mode = get("mode").value;
+  const visible = engines.filter(([id]) => !get("engine").value || id === get("engine").value);
+  const filter = get("use").value;
+  const statuses = filter === "used-or-unknown" ? ["used", "unknown"] : [filter];
+  const items = rows.filter(row => JSON.stringify(row).toLowerCase().includes(query) &&
+      (!filter || visible.some(([id]) => statuses.includes(modeApplicability(row.name, id, mode)[0]))));
+  const offset = page * size;
+  const table = get("results");
+  table.replaceChildren();
+  for (const item of items.slice(offset, offset + size)) {
+    const tr = table.insertRow();
+    const name = document.createElement("code");
+    name.textContent = item.name;
+    tr.insertCell().append(name);
+    const applies = tr.insertCell();
+    for (const [id, label] of visible) {
+      const line = document.createElement("div");
+      line.textContent = label + " · " + modeApplicability(item.name, id, mode)[1];
+      applies.append(line);
+    }
+    const description = tr.insertCell();
+    description.textContent = item.summary;
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "Names and usage";
+    const list = document.createElement("dl");
+    for (const [key, value] of Object.entries(item.details)) {
+      const term = document.createElement("dt");
+      term.textContent = key;
+      const definition = document.createElement("dd");
+      definition.textContent = value;
+      list.append(term, definition);
+    }
+    details.append(summary, list);
+    description.append(details);
+  }
+  get("status").textContent = items.length ? `${offset + 1}–${Math.min(offset + size, items.length)} of ${items.length}` : "No matching options";
+  get("previous").disabled = page === 0;
+  get("next").disabled = offset + size >= items.length;
+}
+function resetPage() { page = 0; render(); }
+get("filters").addEventListener("input", resetPage);
+get("filters").addEventListener("submit", event => event.preventDefault());
+get("filters").addEventListener("reset", () => queueMicrotask(resetPage));
+get("previous").addEventListener("click", () => { page--; render(); });
+get("next").addEventListener("click", () => { page++; render(); });
+render();
+</script>
+</body>
+</html>
