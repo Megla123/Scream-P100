@@ -79,6 +79,10 @@ __device__ __forceinline__ void run_words(const uint32_t (&W)[kGrW<TY>], uint32_
         w[0] = g16<2 + 4 * IB>(W) | (g16<4 + 4 * IB>(W) << 16);
         w[1] = g16<34 + 4 * IB>(W) | (g16<36 + 4 * IB>(W) << 16);
         w[2] = g8<66 + IB>(W) | (g8<74 + IB>(W) << 8) | (g16<0>(W) << 16);
+    } else if constexpr (TY == 17) {
+        w[0] = g16<2 + 8 * IB>(W) | (g16<4 + 8 * IB>(W) << 16);
+        w[1] = g16<6 + 8 * IB>(W) | (g16<8 + 8 * IB>(W) << 16);
+        w[2] = g8<66 + IB>(W) | (g16<0>(W) << 16);
     } else if constexpr (TY == 16) {   // IQ2_XXS: d, qs[64] (a run: 4 code bytes, then its signs and scale word)
         w[0] = g16<2 + 8 * IB>(W) | (g16<4 + 8 * IB>(W) << 16);
         w[1] = g16<6 + 8 * IB>(W) | (g16<8 + 8 * IB>(W) << 16);
@@ -177,7 +181,7 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
                                         float (&s)[TT]) {
     uint32_t rw[RunWords<TY>::n];
     run_words<TY, IB>(W, rw);
-    if constexpr (TY == 18 || TY == 21 || TY == 22 || TY == 16 || TY == 29) {
+    if constexpr (TY == 18 || TY == 21 || TY == 22 || TY == 16 || TY == 17 || TY == 29) {
         uint4 o[4];
         float d0, d1;
         if constexpr (TY == 18) {
@@ -202,6 +206,17 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
                 const uint4 sg = sign[(rw[4] >> (8 * j)) & 255];
                 const uint2 g1 = grid[i1], g2 = grid[i2];
                 o[j] = make_uint4(g1.x ^ sg.x, g1.y ^ sg.y, g2.x ^ sg.z, g2.y ^ sg.w);
+            }
+        } else if constexpr (TY == 17) {
+            const uint32_t sc = rw[2] & 255;
+            const float df = h2f(uint16_t(rw[2] >> 16)) * 0.125f;
+            d0 = df * float(1 + 2 * (sc & 15));
+            d1 = df * float(1 + 2 * (sc >> 4));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t q = (rw[j / 2] >> (16 * (j & 1))) & 65535;
+                const uint4 g = __ldg(t.g2xs + (q & 511)), sg = tab[q >> 9];
+                o[j] = make_uint4(g.x ^ sg.x, g.y ^ sg.y, g.z ^ sg.z, g.w ^ sg.w);
             }
         } else if constexpr (TY == 16) {   // IQ2_XXS: the grid rows and the 7-bit signs staged, one scale a run
             const uint4* grid = tab;
@@ -252,7 +267,7 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
             }
             float2 f = __half22float2(h);
             float a = f.x + f.y;
-            if constexpr (TY == 22 || TY == 29) {
+            if constexpr (TY == 22 || TY == 17 || TY == 29) {
                 a *= d0;
                 h = as_half2(0u);
             }
@@ -265,7 +280,7 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
                 h = __hfma2(as_half2(o[q].w), as_half2(x.w), h);
             }
             f = __half22float2(h);
-            if constexpr (TY == 22 || TY == 29) s[k] += a + d1 * (f.x + f.y);
+            if constexpr (TY == 22 || TY == 17 || TY == 29) s[k] += a + d1 * (f.x + f.y);
             else s[k] += d0 * (f.x + f.y);
         }
     } else {
@@ -959,6 +974,7 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
         case T_IQ4_NL: rows_launch<20>(a, T, njobs_cap, s); break;
         case T_NVFP4: rows_launch<40>(a, T, njobs_cap, s); break;   // edge0_patch.py
         case T_Q4_0: rows_launch<2>(a, T, njobs_cap, s); break;
+        case T_IQ2_XS: rows_launch<17>(a, T, njobs_cap, s); break;
         case T_IQ2_XXS: rows_launch<16>(a, T, njobs_cap, s); break;
         case T_IQ1_M: rows_launch<29>(a, T, njobs_cap, s); break;
         case T_Q4_K: rows_launch<12>(a, T, njobs_cap, s); break;   // q4x_patch.py

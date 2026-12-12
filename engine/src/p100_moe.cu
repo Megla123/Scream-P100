@@ -637,6 +637,7 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
         case T_Q5_1: P100_JOB(7); break;
         case T_Q8_0: P100_JOB(8); break;
         case T_Q4_0: P100_JOB(2); break;
+        case T_IQ2_XS: job_launch<17>(a, njobs_cap, s); break;
         case T_IQ2_XXS: job_launch<16>(a, njobs_cap, s); break;
         case T_IQ1_M: job_launch<29>(a, njobs_cap, s); break;
         default: throw std::runtime_error("p100 moe: expert type " + std::to_string(A.type) + " not handled");

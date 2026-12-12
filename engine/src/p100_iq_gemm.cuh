@@ -24,6 +24,7 @@ constexpr int kThreads = 128, kTL = 6, kRL = 8, kFold = 8, kMaxExperts = 16;
 struct Tabs {
     uint2* g3xxs;    // 256: 4 half
     uint2* g3s;      // 512: 4 half
+    uint4* g2xs;
     uint4* g2s;      // 1024: 8 half
     uint4* sign8;    // 256: the sign masks of 8 halves from a sign byte
     uint4* sign7;    // 128: the same from IQ3_XXS's 7-bit field
@@ -96,6 +97,11 @@ __global__ void __launch_bounds__(256) tabs_kernel(Tabs t) {
         t.g2s[i] = make_uint4(b2h(g.x & 255) | (b2h((g.x >> 8) & 255) << 16), b2h((g.x >> 16) & 255) | (b2h(g.x >> 24) << 16),
                               b2h(g.y & 255) | (b2h((g.y >> 8) & 255) << 16), b2h((g.y >> 16) & 255) | (b2h(g.y >> 24) << 16));
     }
+    if (i < 512) {
+        const uint2 g = reinterpret_cast<const uint2*>(iq2xs_grid)[i];
+        t.g2xs[i] = make_uint4(b2h(g.x & 255) | (b2h((g.x >> 8) & 255) << 16), b2h((g.x >> 16) & 255) | (b2h(g.x >> 24) << 16),
+                               b2h(g.y & 255) | (b2h((g.y >> 8) & 255) << 16), b2h((g.y >> 16) & 255) | (b2h(g.y >> 24) << 16));
+    }
     if (i < 256) {
         const uint2 g = reinterpret_cast<const uint2*>(iq2xxs_grid)[i];
         t.g2xxs[i] = make_uint4(b2h(g.x & 255) | (b2h((g.x >> 8) & 255) << 16), b2h((g.x >> 16) & 255) | (b2h(g.x >> 24) << 16),
@@ -145,6 +151,7 @@ template <> struct RunWords<40> { static constexpr int n = 5; };   // NVFP4 (edg
 template <> struct RunWords<2> { static constexpr int n = 5; };
 template <> struct RunWords<42> { static constexpr int n = 3; };
 template <> struct RunWords<22> { static constexpr int n = 3; };
+template <> struct RunWords<17> { static constexpr int n = 3; };
 template <> struct RunWords<16> { static constexpr int n = 3; };   // IQ2_XXS: the codes, the signs and scale word, d
 template <> struct RunWords<29> { static constexpr int n = 3; };   // IQ1_M: the codes, qh | the run's two scales << 16, d
 
@@ -247,6 +254,12 @@ __device__ __forceinline__ void run_load(const uint8_t* __restrict__ row, const 
         kq_words<TY>(row + (run >> 2) * 106, run & 3, w);
     } else if constexpr (TY == 7 || TY == 8) {
         kq_words<TY>(row + run * (TY == 7 ? 24 : 34), 0, w);
+    } else if constexpr (TY == 17) {
+        const block_iq2_xs* x = reinterpret_cast<const block_iq2_xs*>(row) + (run >> 3);
+        const int ib = run & 7;
+        w[0] = P100_U16(x->qs, 8 * ib) | (P100_U16(x->qs, 8 * ib + 2) << 16);
+        w[1] = P100_U16(x->qs, 8 * ib + 4) | (P100_U16(x->qs, 8 * ib + 6) << 16);
+        w[2] = uint32_t(x->scales[ib]) | (P100_U16(&x->d, 0) << 16);
     } else if constexpr (TY == 18) {   // IQ3_XXS
         const block_iq3_xxs* x = reinterpret_cast<const block_iq3_xxs*>(row) + (run >> 3);
         const int ib = run & 7;
@@ -314,6 +327,17 @@ __device__ __forceinline__ void run_finish(const Tabs& t, const uint32_t (&w)[Ru
             const uint4 sg = __ldg(t.sign7 + ((aux >> (7 * j)) & 127));
             const uint2 g1 = __ldg(t.g3xxs + (w[j] & 255)), g2 = __ldg(t.g3xxs + (w[j] >> 8));
             out[j] = make_uint4(hmul(g1.x ^ sg.x, dd), hmul(g1.y ^ sg.y, dd), hmul(g2.x ^ sg.z, dd), hmul(g2.y ^ sg.w, dd));
+        }
+    } else if constexpr (TY == 17) {
+        const uint32_t sc = w[2] & 255;
+        const float d = h2f(uint16_t(w[2] >> 16)) * 0.125f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = (w[j / 2] >> (16 * (j & 1))) & 65535;
+            const uint4 g = __ldg(t.g2xs + (q & 511));
+            const uint4 sg = __ldg(t.sign7 + (q >> 9));
+            const half2 dd = dup_f(d * float(1 + 2 * (j < 2 ? (sc & 15) : (sc >> 4))));
+            out[j] = make_uint4(hmul(g.x ^ sg.x, dd), hmul(g.y ^ sg.y, dd), hmul(g.z ^ sg.z, dd), hmul(g.w ^ sg.w, dd));
         }
     } else if constexpr (TY == 21) {
         const uint32_t qh = w[5] & 255, sc = (w[5] >> 8) & 255;
@@ -481,9 +505,9 @@ __global__ void gemm_kernel(Args a) {
 // ---- gemm4: a lane owns a row.  A warp reading 2-byte fields of 32 different rows fetches a cache line for each: 47 times the traffic of the
 // weights, which on the card's L2 costs as much as the products.  So a lane first reads its row's next IQ block with aligned 16-byte loads into
 // shared memory (the bytes in flight, one round trip) and decodes from there.
-template <int TY> inline constexpr int kSU = TY == 12 ? 10 : TY == 13 ? 12 : TY == 46 ? 8 : TY == 7 ? 7 : TY == 8 ? 10 : TY == 23 ? 10 : TY == 18 || TY == 21 ? 8 : TY == 22 ? 7 : TY == 20 || TY == 2 || TY == 40 ? 6 : TY == 16 || TY == 29 ? 5 : 4;
+template <int TY> inline constexpr int kSU = TY == 12 ? 10 : TY == 13 ? 12 : TY == 46 ? 8 : TY == 7 ? 7 : TY == 8 ? 10 : TY == 23 ? 10 : TY == 18 || TY == 21 ? 8 : TY == 22 ? 7 : TY == 20 || TY == 2 || TY == 40 ? 6 : TY == 16 || TY == 17 || TY == 29 ? 5 : 4;
 template <int TY> inline constexpr int kRunsGr = TY == 20 || TY == 2 || TY == 42 || TY == 7 || TY == 8 || TY == 40 || TY == 46 ? 4 : 8;
-template <int TY> inline constexpr int kGrBytes = TY == 12 ? 144 : TY == 13 ? 176 : TY == 46 ? 106 : TY == 7 ? 96 : TY == 8 ? 136 : TY == 18 ? 98 : TY == 21 ? 110 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 20 || TY == 2 || TY == 40 ? 72 : TY == 16 ? 66 : TY == 29 ? 56 : 36;
+template <int TY> inline constexpr int kGrBytes = TY == 12 ? 144 : TY == 13 ? 176 : TY == 46 ? 106 : TY == 7 ? 96 : TY == 8 ? 136 : TY == 18 ? 98 : TY == 21 ? 110 : TY == 22 ? 82 : TY == 23 ? 136 : TY == 20 || TY == 2 || TY == 40 ? 72 : TY == 16 ? 66 : TY == 17 ? 74 : TY == 29 ? 56 : 36;
 
 template <int TY>
 __device__ __forceinline__ void run_load_s(const uint8_t* p, const int run, uint32_t (&w)[RunWords<TY>::n]) {
@@ -517,6 +541,12 @@ __device__ __forceinline__ void run_load_s(const uint8_t* p, const int run, uint
         w[0] = i0 | (i1 << 16);
         w[1] = s0 | (s1 << 16);
         w[2] = qh | (sc << 8) | (du << 16);
+    } else if constexpr (TY == 17) {
+        const block_iq2_xs* x = reinterpret_cast<const block_iq2_xs*>(p);
+        const int ib = run & 7;
+        w[0] = P100_U16(x->qs, 8 * ib) | (P100_U16(x->qs, 8 * ib + 2) << 16);
+        w[1] = P100_U16(x->qs, 8 * ib + 4) | (P100_U16(x->qs, 8 * ib + 6) << 16);
+        w[2] = uint32_t(x->scales[ib]) | (P100_U16(&x->d, 0) << 16);
     } else if constexpr (TY == 16) {   // IQ2_XXS: d, qs[32] (a run: 4 code bytes, then its signs and scale word)
         const block_iq2_xxs* x = reinterpret_cast<const block_iq2_xxs*>(p);
         const int ib = run & 7;
@@ -566,6 +596,7 @@ template <> struct TabU<18> { static constexpr int n = 256; };
 template <> struct TabU<21> { static constexpr int n = 512; };
 template <> struct TabU<22> { static constexpr int n = 256; };
 template <> struct TabU<42> { static constexpr int n = 128; };
+template <> struct TabU<17> { static constexpr int n = 128; };
 template <> struct TabU<16> { static constexpr int n = 384; };   // IQ2_XXS: its grid (256), the 7-bit signs (128)
 template <> struct TabU<29> { static constexpr int n = 8; };     // IQ1_M: its 64 KB of grids stay in global memory
 // q4x_patch.py: no tables, and none of their room either: Q8_0's 256-lane job kernels (down's mode 5) need exactly Pascal's 48 KiB
@@ -586,6 +617,8 @@ __device__ __forceinline__ void stage_tabs(const Tabs& t, uint4* tab, const int 
         for (int i = tid; i < 256; i += nt) tab[256 + i] = __ldg(t.sign8 + i);
     } else if constexpr (TY == 22) {
         for (int i = tid; i < 256; i += nt) tab[i] = __ldg(t.sign8 + i);
+    } else if constexpr (TY == 17) {
+        for (int i = tid; i < 128; i += nt) tab[i] = __ldg(t.sign7 + i);
     } else if constexpr (TY == 16) {
         for (int i = tid; i < 256; i += nt) tab[i] = __ldg(t.g2xxs + i);
         for (int i = tid; i < 128; i += nt) tab[256 + i] = __ldg(t.sign7 + i);
@@ -644,6 +677,17 @@ __device__ __forceinline__ void finish_s(const uint4* tab, const Tabs& t, const 
             const uint4 sg = tab[(w[1] >> (8 * j)) & 255];
             const uint4 g = gv[j];
             const half2 dd = j < 2 ? d0 : d1;
+            out[j] = make_uint4(hmul(g.x ^ sg.x, dd), hmul(g.y ^ sg.y, dd), hmul(g.z ^ sg.z, dd), hmul(g.w ^ sg.w, dd));
+        }
+    } else if constexpr (TY == 17) {
+        const uint32_t sc = w[2] & 255;
+        const float d = h2f(uint16_t(w[2] >> 16)) * 0.125f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = (w[j / 2] >> (16 * (j & 1))) & 65535;
+            const uint4 g = __ldg(t.g2xs + (q & 511));
+            const uint4 sg = tab[q >> 9];
+            const half2 dd = dup_f(d * float(1 + 2 * (j < 2 ? (sc & 15) : (sc >> 4))));
             out[j] = make_uint4(hmul(g.x ^ sg.x, dd), hmul(g.y ^ sg.y, dd), hmul(g.z ^ sg.z, dd), hmul(g.w ^ sg.w, dd));
         }
     } else if constexpr (TY == 16) {   // IQ2_XXS: d (0.5 + s) / 4 = d (1 + 2 s) / 8
@@ -826,7 +870,7 @@ inline const Tabs& tabs(cudaStream_t st) {
     if (t.g3xxs == nullptr) {
         cudaMalloc(&t.g3xxs, 256 * 8); cudaMalloc(&t.g3s, 512 * 8); cudaMalloc(&t.g2s, 1024 * 16); cudaMalloc(&t.sign8, 256 * 16);
         cudaMalloc(&t.sign7, 128 * 16); cudaMalloc(&t.nib, 256 * 4); cudaMalloc(&t.nib4, 256 * 4); cudaMalloc(&t.q20, 256 * 8); cudaMalloc(&t.s12, 16 * 4); cudaMalloc(&t.s6, 64 * 4);
-        cudaMalloc(&t.g2xxs, 256 * 16); cudaMalloc(&t.g1p, 2048 * 16); cudaMalloc(&t.g1m, 2048 * 16); cudaMalloc(&t.fp4, 256 * 4);
+        cudaMalloc(&t.g2xs, 512 * 16); cudaMalloc(&t.g2xxs, 256 * 16); cudaMalloc(&t.g1p, 2048 * 16); cudaMalloc(&t.g1m, 2048 * 16); cudaMalloc(&t.fp4, 256 * 4);
         tabs_kernel<<<8, 256, 0, st>>>(t);
     }
     return t;
