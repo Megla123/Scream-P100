@@ -18,9 +18,10 @@
 --engine     for qwen4_35b: q4e (default), our own engine (four chats at once, or one with --one-chat; docs/Q4E.md); split:
              strata-split-2. The other models: split only (the default for them)
 --quant      for qwen4_35b on q4e (docs/Q4E.md, "Other weights"): q4_k_xl (default), Unsloth's UD-Q4_K_XL; q5_k_xl,
-             Unsloth's UD-Q5_K_XL (one conversation, 24,576 positions on two 16 GB cards: its weights leave ~1.3 GB a card);
-             abliterated, SC117's abliterated UD-Q4_K_XL (refusals removed; the same settings as q4_k_xl); q3_k_xl, Unsloth's
-             UD-Q3_K_XL (IQ3_S / IQ4_XS gate/up experts; the same settings as q4_k_xl)
+             Unsloth's UD-Q5_K_XL (one conversation, 262,144 positions on two 16 GB cards, the read in chunks of 1024: its
+             weights leave ~1.7 GB a card); abliterated, SC117's abliterated UD-Q4_K_XL (refusals removed; the same settings as
+             q4_k_xl); q3_k_xl, Unsloth's UD-Q3_K_XL (IQ3_S / IQ4_XS gate/up experts; q4_k_xl's settings, and the four-chat config
+             reads in chunks of 4096)
 --one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
              chunks of 4096; docs/Q4E.md, "One chat or four")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
@@ -95,9 +96,10 @@ QWEN4_QUANTS = {
     "abliterated": ("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl-abliterated"),
     "q3_k_xl": ("Qwen4-35B-A3B-UD-Q3_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q3_k_xl"),
 }
-# UD-Q5_K_XL on two 16 GB cards (12 Dec 2026): its weights leave ~1.30 GB a card, room for the K/V of ~24k positions and no
-# extra slots; 786,432 positions would need ~2.25 GB a card. Cards with more memory can raise --max-context in the written config
-Q5_MAX_CONTEXT = "24576"
+# UD-Q5_K_XL on two 16 GB cards (12 Dec 2026): its weights leave ~1.66 GB a card (q4e stores its Q6_K experts without a pad):
+# one conversation of 262,144 positions in two tiers, chunks of 1024 for the read and ~37,700 positions cached on the cards; 524,288
+# positions do not fit beside the window graphs and the reader. Cards with more memory can raise --max-context in the written config
+Q5_MAX_CONTEXT = "262144"
 
 
 def main():
@@ -133,7 +135,7 @@ def main():
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
     ap.add_argument("--one-chat", action="store_true", help="with --engine q4e: one conversation at a time (reads faster)")
     ap.add_argument("--quant", choices=sorted(QWEN4_QUANTS), default="q4_k_xl",
-                    help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 24,576 positions on 16 GB cards), "
+                    help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 262,144 positions on 16 GB cards), "
                          "q3_k_xl (Unsloth's UD-Q3_K_XL) or abliterated (SC117's abliterated UD-Q4_K_XL; docs/Q4E.md, \"Other weights\")")
     ap.add_argument("--template", help="another template than the model's")
     ap.add_argument("--out", required=True)
@@ -211,14 +213,21 @@ def main():
         if "vision" in cfg:
             cfg["vision"]["model"] = cfg["vision"]["model"].replace(q4, files[0])
     if a.engine == "q4e" and a.quant == "q5_k_xl":
-        # 12 Dec 2026, two P100 16 GB: one conversation of 24,576 positions, every K/V block on the cards, 900 MiB kept a card
+        # 12 Dec 2026, two P100 16 GB: one conversation of 262,144 positions (two tiers), the read in chunks of 1024, 1000 MiB kept a
+        # card for the window graphs, the drafter and the reader
         cfg["args"][cfg["args"].index("--max-context") + 1] = Q5_MAX_CONTEXT
         if "--batch" in cfg["args"]:
             i = cfg["args"].index("--batch")
             del cfg["args"][i:i + 2]
-        for k in ("Q4E_SLOT_CTX", "Q4E_KV_KEEP_TIER_MIB", "Q4E_KV_MIN_CACHE", "Q4E_PF_CHUNK"):
+        for k in ("Q4E_SLOT_CTX", "Q4E_KV_MIN_CACHE", "Q4E_KV_KEEP_MIB"):
             cfg["env"].pop(k, None)
-        cfg["env"]["Q4E_KV_KEEP_MIB"] = "900"
+        cfg["env"]["Q4E_PF_CHUNK"] = "1024"
+        cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "1000"
+    if a.engine == "q4e" and a.quant == "q3_k_xl" and "--batch" in cfg["args"]:
+        # 12 Dec 2026: UD-Q3_K_XL leaves 2.8 GB more a card, so the four-chat config reads in chunks of 4096 too (36k read 1,727 ->
+        # 1,820 tok/s) and still keeps ~191,000 positions on the cards
+        cfg["env"]["Q4E_PF_CHUNK"] = "4096"
+        cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
     cfg["gpu"] = ",".join(c.strip() for c in cards)
     if a.draft_vocab:
         cfg["args"][cfg["args"].index("--draft-vocab") + 1] = str(Path(a.draft_vocab).resolve())

@@ -293,8 +293,8 @@ P100 cards.
 | `--quant` | Weights | Download | Config |
 |---|---|---|---|
 | `q4_k_xl` (default) | Unsloth's UD-Q4_K_XL | 36 GB | both configs, 786,432 positions |
-| `q3_k_xl` | Unsloth's [UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL) | 19 GB (its second shard is UD-Q4_K_XL's) | both configs, 786,432 positions, **more of them on the cards** |
-| `q5_k_xl` | Unsloth's [UD-Q5_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL) | 43 GB | one chat, **24,576 positions** on 16 GB cards |
+| `q3_k_xl` | Unsloth's [UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL) | 19 GB (its second shard is UD-Q4_K_XL's) | both configs, 786,432 positions, **more of them on the cards**; the four-chat config reads in chunks of 4096 |
+| `q5_k_xl` | Unsloth's [UD-Q5_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL) | 43 GB | one chat, **262,144 positions** on 16 GB cards |
 | `abliterated` | SC117's [abliterated UD-Q4_K_XL](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/4506910f25535c114bb2139213518677e6c1335e/UD-Q4_K_XL) | 25 GB (its second shard is Unsloth's) | both configs, as `q4_k_xl` |
 
 **UD-Q3_K_XL** keeps UD-Q4_K_XL's dense matrices, tables, output head and MTP layer, has Q4_K down experts in every layer,
@@ -305,7 +305,7 @@ ggml's 16-entry table with `__byte_perm`, and the read decodes both straight to 
 above (`Q4E_IQ_RPW`; `Q4E_OFF=iqsmem`: the grid from global memory); every way gives the same bits.
 
 The room it frees goes to the K/V cache on the cards: at load 5.81 GB stay free a card (UD-Q4_K_XL: 3.01 GB), and slot 0 keeps
-270,532 positions on the cards instead of ~46,000, so a long conversation reads less from host memory. Measured in one window
+270,532 positions on the cards instead of 21,792, so a long conversation reads less from host memory. Measured in one window
 (12 Dec 2026, 125 W a card, the four-chat config, both weights):
 
 | | **UD-Q3_K_XL** | UD-Q4_K_XL |
@@ -330,11 +330,24 @@ Its first tokens match llama.cpp's (the same file on the cards) on 16 of 16 test
 With these kernels UD-Q4_K_XL's output stays the same bits (32 of 32 files). Pick it for long conversations, and for cards with
 less memory.
 
+Since the evening of 12 Dec, the four-chat config `setup.sh` writes for UD-Q3_K_XL reads in chunks of 4096 as the one-chat config
+does (`Q4E_PF_CHUNK=4096`, `Q4E_KV_KEEP_TIER_MIB=2250`): the room is there, and 191,404 positions still stay on the cards. In one
+window: a 36k read 1,727 → **1,820** tok/s, writing right after it 137.4 / 137.0, fresh writing 155.2, code edits 282.3 / 299.3.
+
 **UD-Q5_K_XL** has types UD-Q4_K_XL does not: a Q6_K token table, a Q5_1 PLE table, a Q8_0 output head and Q6_K gate/up
-experts in 8 layers. q4e reads the tables by type, runs the Q8_0 head through the dense Q8_0 product, and pads Q6_K gate/up
-rows like the down experts'. On two 16 GB cards its weights leave ~1.30 GB a card: room for the K/V of 24,576 positions on
-the cards (`Q4E_KV_KEEP_MIB=900`, no extra slots); 786,432 positions would need ~2.25 GB a card. On cards with more memory,
-raise `--max-context` in the written config.
+experts in 9 layers (and Q6_K down experts in all 41). q4e reads the tables by type and runs the Q8_0 head through the dense
+Q8_0 product. Since 12 Dec evening it keeps Q6_K experts without a pad (`T_Q6_KX` in `engine-q4e/src/q4e_fast.cuh`): a gate/up
+row holds its superblocks' 208 bytes of values and scales, then their 8 half-float `d`; a down expert holds its 2,048 rows of
+208 bytes, then their `d`. Before, every Q6_K superblock was padded from 210 to 224 bytes for 16-byte loads. The sums are the
+same (32 of 32 files for UD-Q5_K_XL and UD-Q4_K_XL, whose 24 Q6_K down layers use it too; `Q4E_OFF=q6x` pads as before), the
+windows as fast or faster (UD-Q5_K_XL T 1 / 16: 8.37 / 45.46 ms against 8.32 / 46.29; UD-Q4_K_XL 8.41 / 46.52 against
+8.41 / 46.99), and UD-Q5_K_XL's weights leave 1.66 GB a card instead of 1.28. Its Q6_K token table also feeds the MTP fold now
+(the MTP layer right after a window, no host step; before, only IQ4_NL tables did): served fresh writing 146.4 → 156.5.
+
+The config `setup.sh` writes for it: one conversation of 262,144 positions in two tiers (`Q4E_PF_CHUNK=1024`,
+`Q4E_KV_KEEP_TIER_MIB=1000`), 37,712 positions on the cards. 524,288 positions do not fit beside the window graphs (~0.28 GB),
+the drafter and the reader; the engine prints where its memory goes at load (`q4e: GB free on the cards after: ...`). On cards
+with more memory, raise `--max-context` in the written config.
 
 Is it worth it? Not on 16 GB cards. Against UD-Q5_K_XL as the reference (llama.cpp's `llama-perplexity` on the CPU,
 `--kl-divergence`, ctx 2,048, ~10k tokens of English prose and ~8k of C++):
@@ -347,8 +360,10 @@ Is it worth it? Not on 16 GB cards. Against UD-Q5_K_XL as the reference (llama.c
 
 The perplexities are the same within their error (±0.004 of the ratio). At 125 W a card (12 Dec 2026), the 16 test
 prompts without drafts: 118.7 tok/s (UD-Q4_K_XL 117.9 in the same window), 159 with MTP 2. Served with the config `setup.sh`
-writes (one chat, pictures on): fresh writing 146.4 (UD-Q4_K_XL's four-chat config 155.6), code edits 299.5 / 313.0 (297.4 /
-309.3); 11 of PR #26's 12 picture requests answered, the twelfth (a picture inside a 60k-token prompt) does not fit in 24,576
+writes (one chat, 262,144 positions, pictures on; 12 Dec evening): fresh writing **156.5** (UD-Q4_K_XL's four-chat config
+155.8), code edits **305.3 / 321.2** (299.4 / 312.1), a 36k read 1,495 (chunks of 1024; 1,751), writing right after it 135.2
+(127.7). With the earlier config of 24,576 positions, 11 of PR #26's 12 picture requests were answered; the twelfth (a picture
+inside a 60k-token prompt) did not fit in 24,576
 positions.
 
 **The abliterated UD-Q4_K_XL** changes 78 of 911 tensors (`ssm_out`, `attn_output`, `ffn_down_shexp` and `ffn_down_exps` in
@@ -389,6 +404,7 @@ gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cp
 | `Q4E_CTX` | `--max-context` | positions of K/V (a multiple of 256) |
 | `Q4E_KV_KEEP_MIB` | 1500 | card memory left beside K/V when every position fits on the cards |
 | `Q4E_KV_CACHE` | as fits | at most this many positions on the cards (tests) |
+| `Q4E_OFF=q6x` | no pad | Q6_K experts padded to 224 bytes a superblock as before 12 Dec (the same bits; default `T_Q6_KX`: no pad, ~0.4 GB a card less in UD-Q5_K_XL) |
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |

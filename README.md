@@ -92,13 +92,19 @@ The rest of this page is mostly about `strata-split-2`.
 
 ## ✨ Highlights
 
+- 🆕 **UD-Q5_K_XL to 262k on two 16 GB cards, more K/V on the cards for every Qwen4 weight (12 Dec 2026, evening):** q4e now
+  stores Q6_K experts without their 14-byte pad (the same bits): UD-Q5_K_XL leaves 1.66 GB a card instead of 1.28, so
+  `--quant q5_k_xl` sets up one chat of **262,144** positions (was 24,576), and UD-Q4_K_XL's four-chat config keeps 35,200
+  positions on the cards instead of 21,792 (writing right after a 36k read 121.6 → 127.7). UD-Q5_K_XL's Q6_K token table now
+  feeds the MTP fold too: its fresh writing **156.5** (was 146.4), code edits **305 / 321**. UD-Q3_K_XL's four-chat config
+  reads in chunks of 4096: a 36k read **1,820** tok/s (1,727). [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
 - 🆕 **UD-Q3_K_XL on q4e (12 Dec 2026):** `setup.sh --model qwen4_35b --quant q3_k_xl`. New IQ3_S / IQ4_XS expert kernels; 5.4 GB
   smaller, so 270k positions of K/V stay on the cards instead of ~46k: writing right after a 36k read **137** tok/s against
   UD-Q4_K_XL's 122, fresh writing 153 against 151, code edits ~4 % slower. [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
 - 🆕 **More Qwen4-35B-A3B weights on q4e (12 Dec 2026):** `setup.sh --model qwen4_35b --quant q5_k_xl` sets up Unsloth's
   UD-Q5_K_XL, `--quant abliterated` SC117's abliterated UD-Q4_K_XL (no refusals; the same speed, context and configs as
-  UD-Q4_K_XL). UD-Q5_K_XL is not measurably better on two 16 GB cards: the same perplexity on English and code,
-  6 % slower served writing, and room for only 24,576 positions. [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
+  UD-Q4_K_XL). UD-Q5_K_XL is not measurably better on two 16 GB cards: the same perplexity on English and code
+  (its context and speed: the entry above). [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
 - 🆕 **q4e is Qwen4-35B-A3B's engine (8 Dec 2026):** our own engine, written from scratch, now what `setup.sh` sets up for
   Qwen4-35B-A3B, in two configs: one chat at a time, or four at once. At 125 W a card against `strata-split-2`'s build for it:
   fresh writing **155.7** (151.5), code edits **300 / 312** (272 / 281), reading a 36k prompt **1,889** with one chat

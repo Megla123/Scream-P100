@@ -148,7 +148,7 @@ __device__ __forceinline__ void iq_dec(const Raw& r, int j, int h, uint4* out) {
 
 // K-quant rows (Q6_K padded to 224 bytes, KSB in q4e_fast.cuh): the k-step is quarter j = (k0 / 64) % 4 of superblock k0 / 256
 template <int TY>
-__device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0, int h, Raw& r) {
+__device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0, int h, Raw& r, const uint8_t* dq = nullptr) {
     const uint8_t* b = row + (size_t) (k0 >> 8) * KSB<TY>::B;
     const int j = (k0 >> 6) & 3;
     if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
@@ -166,7 +166,7 @@ __device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0,
         r.b = __ldg((const uint4*) (b + 64 * n2 + 32 + 16 * h));
         r.c = __ldg((const uint4*) (b + 128 + 32 * n2 + 16 * h));
         const uint8_t* sc = b + 192 + 8 * n2;
-        r.s = (uint32_t) __ldg((const unsigned short*) (b + 208)) | ((uint32_t) __ldg(sc + h + 4 * o) << 16) | ((uint32_t) __ldg(sc + h + 4 * o + 2) << 24);
+        r.s = (uint32_t) __ldg((const unsigned short*) (TY == T_Q6_KX ? dq : b + 208)) | ((uint32_t) __ldg(sc + h + 4 * o) << 16) | ((uint32_t) __ldg(sc + h + 4 * o + 2) << 24);
     }
 }
 // get_scale_min_k4 on the 12 scale bytes held in words c.y, c.z, c.w
@@ -665,7 +665,8 @@ struct MoeGU {
     __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
         const uint8_t* m = ((lr >> 2) & 1) ? U : G;
-        kq_load<TY>(m + (size_t) c.e * eb + (size_t) (c.r0 + (lr >> 3) * 4 + (lr & 3)) * rb, k0, h_, r);
+        const uint8_t* row = m + (size_t) c.e * eb + (size_t) (c.r0 + (lr >> 3) * 4 + (lr & 3)) * rb;
+        kq_load<TY>(row, k0, h_, r, TY == T_Q6_KX ? q6x_dgu(row + (size_t) (k0 >> 8) * Q6X_SB, k0 >> 8) : nullptr);
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
 #ifdef Q4E_TITAN
@@ -713,7 +714,7 @@ struct MoeDown {
     }
     __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
-        kq_load<TY>(W + (size_t) c.e * eb + (size_t) (c.r0 + lr) * rb, k0, h_, r);
+        kq_load<TY>(W + (size_t) c.e * eb + (size_t) (c.r0 + lr) * rb, k0, h_, r, TY == T_Q6_KX ? q6x_ddn(W + (size_t) c.e * eb, c.r0 + lr) : nullptr);
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
 #ifdef Q4E_TITAN

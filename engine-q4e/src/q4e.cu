@@ -189,6 +189,37 @@ std::vector<uint8_t> pad_q6k(const std::vector<uint8_t>& b) {
     for (size_t i = 0; i < n; ++i) std::memcpy(o.data() + i * Q6K_SB, b.data() + i * 210, 210);
     return o;
 }
+// Q6_KX (12 Dec, q4e_fast.cuh): the experts' Q6_K without the pad. Rows of nsb superblocks: each superblock's first 208 bytes, then
+// the row's nsb d (gate|up); q6x_down: experts of `rows` rows of one superblock, each expert's rows' 208 bytes then their d
+std::vector<uint8_t> q6x_rows(const std::vector<uint8_t>& b, int nsb) {
+    const size_t rb = (size_t) nsb * 210, n = b.size() / rb;
+    std::vector<uint8_t> o(b.size());
+    for (size_t r = 0; r < n; ++r)
+        for (int s = 0; s < nsb; ++s) {
+            const uint8_t* src = b.data() + r * rb + (size_t) s * 210;
+            uint8_t* row = o.data() + r * rb;
+            std::memcpy(row + (size_t) Q6X_SB * s, src, Q6X_SB);
+            std::memcpy(row + (size_t) Q6X_SB * nsb + 2 * s, src + Q6X_SB, 2);
+        }
+    return o;
+}
+std::vector<uint8_t> q6x_down(const std::vector<uint8_t>& b, int rows) {
+    const size_t eb = (size_t) rows * 210, ne = b.size() / eb;
+    std::vector<uint8_t> o(b.size());
+    for (size_t e = 0; e < ne; ++e)
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* src = b.data() + e * eb + (size_t) r * 210;
+            uint8_t* ex = o.data() + e * eb;
+            std::memcpy(ex + (size_t) Q6X_SB * r, src, Q6X_SB);
+            std::memcpy(ex + (size_t) Q6X_SB * rows + 2 * r, src + Q6X_SB, 2);
+        }
+    return o;
+}
+// Q4E_OFF=q6x: the experts' Q6_K padded to 224 as before
+inline bool q6x_on() {
+    static const bool v = [] { const char* e = std::getenv("Q4E_OFF"); return !(e && ("," + std::string(e) + ",").find(",q6x,") != std::string::npos); }();
+    return v;
+}
 
 float h2f_host(const uint8_t* p) {
     uint16_t h;
@@ -764,10 +795,17 @@ void dispatch_exp(int type, F&& f) {
         case T_Q4_K: f(std::integral_constant<int, T_Q4_K>{}); break;
         case T_Q5_K: f(std::integral_constant<int, T_Q5_K>{}); break;
         case T_Q6_K: f(std::integral_constant<int, T_Q6_K>{}); break;
+        case T_Q6_KX: f(std::integral_constant<int, T_Q6_KX>{}); break;
         case T_IQ3_S: f(std::integral_constant<int, T_IQ3_S>{}); break;
         case T_IQ4_XS: f(std::integral_constant<int, T_IQ4_XS>{}); break;
         default: throw std::runtime_error("q4e: no expert kernel for type " + std::to_string(type));
     }
+}
+// the down experts' types: dispatch's, and T_Q6_KX (the experts' Q6_K without the pad, 12 Dec)
+template <class F>
+void dispatch_dn(int type, F&& f) {
+    if (type == T_Q6_KX) f(std::integral_constant<int, T_Q6_KX>{});
+    else dispatch(type, f);
 }
 // rows a warp so that a matrix takes about 160 blocks of 8 warps (the vector is staged once a block)
 int rows_per_warp(int nrows) { return std::max(1, nrows / (8 * 160)); }
@@ -1027,7 +1065,10 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         if (ue.type != ge.type) throw std::runtime_error("gate and up experts of different types");
         // Q6_K gate/up (UD-Q5_K_XL: 8 layers): superblocks padded to Q6K_SB like down's, as every expert kernel reads them; IQ3_S
         // (UD-Q3_K_XL) moved into 112-byte superblocks (repack_iq3s)
-        L.gu_rb = L.gu_type == T_Q6_K ? (size_t) (N / 256) * Q6K_SB : L.gu_type == T_IQ3_S ? (size_t) (N / 256) * IQ3S_SB : ge.row_bytes();
+        // (12 Dec) Q6_K as T_Q6_KX unless Q4E_OFF=q6x: no pad, d apart (q6x_rows / q6x_down; ~0.4 GB a card in UD-Q5_K_XL)
+        if (L.gu_type == T_Q6_K && q6x_on()) L.gu_type = T_Q6_KX;
+        L.gu_rb = L.gu_type == T_Q6_KX ? ge.row_bytes() : L.gu_type == T_Q6_K ? (size_t) (N / 256) * Q6K_SB
+                : L.gu_type == T_IQ3_S ? (size_t) (N / 256) * IQ3S_SB : ge.row_bytes();
         L.gu_eb = L.gu_rb * FFH;
 #ifdef Q4E_TITAN
         // Q6_K down experts (ggml-org: 20 layers) as Q5_K: memory (Q4E_KEEP_Q6K=1: keep Q6_K)
@@ -1036,8 +1077,9 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
 #else
         L.d_type = (int) de.type;
 #endif
-        L.d_rb = L.d_type == T_Q6_K ? Q6K_SB : row_bytes(L.d_type, FFH);
-        L.d_eb = L.d_rb * N;
+        if (L.d_type == T_Q6_K && q6x_on()) L.d_type = T_Q6_KX;
+        L.d_rb = L.d_type == T_Q6_KX ? Q6X_SB : L.d_type == T_Q6_K ? Q6K_SB : row_bytes(L.d_type, FFH);
+        L.d_eb = L.d_type == T_Q6_KX ? (size_t) N * 210 : L.d_rb * N;
         std::vector<uint8_t> gb, ub, db;
         gb.reserve(L.gu_eb * NEXP);
         ub.reserve(L.gu_eb * NEXP);
@@ -1058,10 +1100,12 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
             db.insert(db.end(), d.begin(), d.end());
         }
         if (L.gu_type == T_Q6_K) gb = pad_q6k(gb), ub = pad_q6k(ub);
+        if (L.gu_type == T_Q6_KX) gb = q6x_rows(gb, N / 256), ub = q6x_rows(ub, N / 256);
         if (L.gu_type == T_IQ3_S) gb = repack_iq3s(gb), ub = repack_iq3s(ub);
         L.gate_e = upload(gb.data(), gb.size());
         L.up_e = upload(ub.data(), ub.size());
         if (L.d_type == T_Q6_K) db = pad_q6k(db);
+        if (L.d_type == T_Q6_KX) db = q6x_down(db, N);
         L.down_e = upload(db.data(), db.size());
     }
 }
@@ -1390,6 +1434,11 @@ struct Engine {
     std::vector<std::vector<Image>> sgeo = std::vector<std::vector<Image>>(1);
     bool p2p = false, use_graph = true;
     bool fold_ok = false;   // the fold can run: card to card, the token table registered for the cards
+    // the fold's token rows to f32 on the card (k_fold_emb: IQ4_NL, or Q6_K for UD-Q5_K_XL's table)
+    void fold_emb(Card& kc, int T) {
+        if (tok_embd->type == G_Q6_K) k_fold_emb<true><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+        else k_fold_emb<false><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+    }
     pf::Reader* pf = nullptr;   // prompts of more than pf_min tokens: all but the last in chunks (nullptr: Q4E_PF=0)
     int pf_min = 32;
 
@@ -1454,9 +1503,10 @@ struct Engine {
         std::fprintf(stderr, "q4e: exchange through %s, %s\n", p2p ? "card to card (p2p)" : "page-locked host memory",
                      use_graph ? "one CUDA graph a card a token" : "no graphs");
         // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold).
-        // Its row reader takes IQ4_NL (Unsloth); another table (ggml-org's Q4_K token_embd): no fold
+        // Its row reader takes IQ4_NL (Unsloth) and Q6_K (Unsloth's UD-Q5_K_XL, 12 Dec); another table (ggml-org's Q4_K token_embd):
+        // no fold
         const char* fv = std::getenv("Q4E_FOLD");
-        if (p2p && tok_own && use_graph && tok_embd->type == G_IQ4_NL && !(fv && std::string(fv) == "0")) {
+        if (p2p && tok_own && use_graph && (tok_embd->type == G_IQ4_NL || tok_embd->type == G_Q6_K) && !(fv && std::string(fv) == "0")) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -1517,13 +1567,10 @@ struct Engine {
         cap = cap / 4 * 4;
         kv_tier = cap < MAXPOS;
         kv_cache = kv_tier ? (int) cap : MAXPOS;
-#ifdef Q4E_TITAN
-        // the threshold with the real prompt chunk (Q4E_PF_CHUNK, 256..8192; 4096 by default as before)
-        const int titan_pfc = std::getenv("Q4E_PF_CHUNK") ? std::min(8192, std::max(256, std::atoi(std::getenv("Q4E_PF_CHUNK")))) : 4096;
-        if (kv_tier && cap < 4 * (KV_MISS + titan_pfc))
-#else
-        if (kv_tier && cap < 4 * (KV_MISS + 4096))
-#endif
+        // the threshold with the real prompt chunk (Q4E_PF_CHUNK, 256..8192; 4096 by default as before; 12 Dec: in every build, as the
+        // titan build had it, so UD-Q5_K_XL's small cache with chunks of 1024 is allowed)
+        const int pfc = std::getenv("Q4E_PF_CHUNK") ? std::min(8192, std::max(256, std::atoi(std::getenv("Q4E_PF_CHUNK")))) : 4096;
+        if (kv_tier && cap < 4 * (KV_MISS + pfc))
             throw std::runtime_error("q4e: room on the cards for " + std::to_string(cap) + " positions of K/V only (--max-context " +
                                      std::to_string(MAXPOS) + ")");
         for (auto& kc : k) {
@@ -1912,7 +1959,7 @@ struct Engine {
             mark(kc, "route");
             dispatch_exp(L.gu_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
-                if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
+                if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY))
                     k_moe_gu2<TY><<<blocks_for(TOPK * FFH, 2), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.sel, kc.mixed, kc.moe_h, FFH,
                                                                                 TOPK, 2);
                 else
@@ -1921,9 +1968,9 @@ struct Engine {
             });
             mark(kc, "moe_gu");
             CK(cudaMemsetAsync(kc.part, 0, N * 4, kc.st));
-            dispatch(L.d_type, [&](auto ty) {
+            dispatch_dn(L.d_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
-                if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
+                if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY))
                     k_moe_down2<TY><<<blocks_for(N, 2), 256, 0, kc.st>>>(L.down_e, L.d_rb, L.d_eb, kc.sel, kc.wsel, kc.moe_h, kc.part, 2);
                 else
                     k_moe_down<TY><<<N / 8, 256, 0, kc.st>>>(L.down_e, L.d_rb, L.d_eb, kc.sel, kc.wsel, kc.moe_h, kc.part, FFH, TOPK);
@@ -2823,7 +2870,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(kc.w_seldump + (size_t) il * TMAX * TOPK, kc.w_sel, TMAX * TOPK * sizeof(int), cudaMemcpyDeviceToDevice, kc.st));
             if (!skip("moe")) dispatch_exp(L.gu_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
-                if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K) {
+                if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY)) {
                     // the row groups of a token cut to the blocks that fit on the card at once (each block loops over its groups: no
                     // second wave of a few blocks; 126 registers, 2 blocks an SM at RPW 2); Q4E_OFF=moewave: the full grid
                     auto gy = [&](auto kern, int rpw) {
@@ -2834,8 +2881,8 @@ struct Engine {
                         static const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
                         return off("moewave") || s_T < wt ? full : std::min(full, std::max(1, (nsm() * bps + s_T - 1) / s_T));
                     };
-                    if (TY != T_Q6_K && s_T >= 6 && on("moee")) {   // big windows: jobs, each row decoded once (k_w_moe_gue: the same bits)
-                        if constexpr (TY != T_Q6_K) {
+                    if (!q6t(TY) && s_T >= 6 && on("moee")) {   // big windows: jobs, each row decoded once (k_w_moe_gue: the same bits)
+                        if constexpr (!q6t(TY)) {
                             k_moe_jobs<<<1, TMAX * TOPK, 0, kc.st>>>(kc.w_sel, s_T * TOPK, kc.j_exp, kc.j_n, kc.j_p, kc.j_num);
                             k_w_sx<<<s_T, N / 32, 0, kc.st>>>(kc.w_mixed, kc.w_sx, kc.d_T);
                             k_w_moe_gue<TY><<<dim3(s_T * TOPK, FFH / 8), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.j_exp, kc.j_n, kc.j_p,
@@ -2894,9 +2941,9 @@ struct Engine {
                     k_w_swiglu<<<dim3(1, tg()), FFH, 0, kc.st>>>(kc.w_shgu, kc.w_shh, FFH, 2 * FFH, kc.d_T);
                 }
             }
-            if (!skip("moe")) dispatch(L.d_type, [&](auto ty) {
+            if (!skip("moe")) dispatch_dn(L.d_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
-                if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K) {
+                if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY)) {
                     // Q4E_ON=dwave (7 Dec, P1b): windows of Q4E_MOEWAVE_T (7) and more cap the row groups to the blocks that fit at once,
                     // as k_w_moe_gu3's (each block loops over its groups: no second wave)
                     auto dgy = [&](auto kern) {
@@ -3405,7 +3452,7 @@ struct Engine {
             for (auto& kc : k) {
                 CK(cudaSetDevice(kc.dev));
                 k_fold_tok<<<1, 32, 0, kc.st>>>(kc.w_am, kc.f_peer, kc.f_own, kc.f_cnt, kc.c, T, kc.f_tok);
-                k_fold_emb<<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+                fold_emb(kc, T);
                 CK(cudaMemcpyAsync(kc.m_h, kc.w_res, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, kc.st));
                 CK(cudaMemcpyAsync(kc.d_snap, kc.h_zero, 4, cudaMemcpyHostToDevice, kc.st));
                 CK(cudaGraphLaunch(kc.mtmex[T], kc.st));
@@ -3596,7 +3643,7 @@ struct Engine {
             for (auto& kc : k) {
                 CK(cudaSetDevice(kc.dev));
                 k_fold_tok<<<1, 32, 0, kc.st>>>(kc.w_am, kc.f_peer, kc.f_own, kc.f_cnt, kc.c, T, kc.f_tok);
-                k_fold_emb<<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+                fold_emb(kc, T);
                 CK(cudaMemcpyAsync(kc.m_h, kc.w_res, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, kc.st));
                 *kc.h_pos1 = pos0 + 1;
                 CK(cudaMemcpyAsync(kc.d_pos, kc.h_pos1, 4, cudaMemcpyHostToDevice, kc.st));
@@ -4769,13 +4816,34 @@ int serve_main(int argc, char** argv) {
     if (a.batch > 1) KV_SLOTS = std::min(a.batch, TMAX), KV_SLOT_CTXS = slot_ctxs;
     VISION = a.vision;
     Engine en(a.model);
+    // (12 Dec) the cards' least free memory after each step of the start, in one line (where the memory goes, e.g. for UD-Q5_K_XL)
+    std::string mem;
+    auto memstep = [&](const char* what) {
+        size_t fr = SIZE_MAX;
+        for (auto& kc : en.k) {
+            CK(cudaSetDevice(kc.dev));
+            size_t f, t;
+            CK(cudaMemGetInfo(&f, &t));
+            fr = std::min(fr, f);
+        }
+        char b[64];
+        std::snprintf(b, sizeof b, "%s%s %.2f", mem.empty() ? "" : ", ", what, fr / 1e9);
+        mem += b;
+    };
+    memstep("weights and K/V");
     const bool mtp = a.spec > 0;
     if (mtp) en.load_drafter(a.draft_vocab.empty() ? default_draft_vocab() : a.draft_vocab);
+    if (mtp) memstep("drafter");
     if (!en.use_graph) throw std::runtime_error("q4e serve: the window graphs are needed (no Q4E_GRAPH=0 / Q4E_PROF=1)");
     en.capture();
+    memstep("token graph");
     en.capture_win();
+    memstep("window graphs");
     if (mtp) en.capture_mtp();
+    if (mtp) memstep("MTP graphs");
     en.pf = pf::make_reader(en, mtp, a.batch > 1);
+    memstep("reader");
+    std::fprintf(stderr, "q4e: GB free on the cards after: %s\n", mem.c_str());
     if (a.batch > 1) {   // as many slots as the cards hold (Q4E_SLOT_CTX positions, default 16384 each; Q4E_SLOT_KEEP_MIB kept free, 150),
                          // at most the ones the K/V's allocation left room for (the last ones go first)
         size_t fr = SIZE_MAX;

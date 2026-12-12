@@ -64,6 +64,7 @@ void kq_dispatch(int type, F&& f) {
         case T_Q4_K: f(std::integral_constant<int, T_Q4_K>{}); break;
         case T_Q5_K: f(std::integral_constant<int, T_Q5_K>{}); break;
         case T_Q6_K: f(std::integral_constant<int, T_Q6_K>{}); break;
+        case T_Q6_KX: f(std::integral_constant<int, T_Q6_KX>{}); break;   // the experts' Q6_K without the pad
         case T_IQ3_S: f(std::integral_constant<int, T_IQ3_S>{}); break;   // UD-Q3_K_XL's gate/up experts
         case T_IQ4_XS: f(std::integral_constant<int, T_IQ4_XS>{}); break;
         default: throw std::runtime_error("q4e-pf: experts of type " + std::to_string(type));

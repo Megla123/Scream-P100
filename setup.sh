@@ -42,8 +42,8 @@
 #                    profile-one.json one chat that reads faster; docs/Q4E.md); split: strata-split-2 (run 'MODEL=q35 bash
 #                    build.sh' first; docs/QWEN4-35B.md). The other models: split only
 #   --quant Q        for --model qwen4_35b on q4e (docs/Q4E.md, "Other weights"): q4_k_xl (default), Unsloth's UD-Q4_K_XL;
-#                    q5_k_xl, Unsloth's UD-Q5_K_XL (43 GB; one conversation, and on two 16 GB cards only 24,576 positions:
-#                    its weights leave ~1.3 GB a card; not measurably better than UD-Q4_K_XL); abliterated,
+#                    q5_k_xl, Unsloth's UD-Q5_K_XL (43 GB; one conversation, and on two 16 GB cards 262,144 positions:
+#                    its weights leave ~1.7 GB a card; not measurably better than UD-Q4_K_XL); abliterated,
 #                    SC117's abliterated UD-Q4_K_XL (refusals removed from 78 dense tensors; its second shard is Unsloth's
 #                    UD-Q4_K_XL's, so with that file in --models it is hard-linked, not downloaded; the q4_k_xl profiles);
 #                    q3_k_xl, Unsloth's UD-Q3_K_XL (19.4 GB; gate/up experts in IQ3_S and IQ4_XS: 5.4 GB smaller than

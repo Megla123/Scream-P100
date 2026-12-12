@@ -12,6 +12,9 @@ namespace q4e {
 
 // ------------------------------------------------------------------ weight types (GGUF numbering)
 enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ4_XS = 23, T_BF16 = 30 };
+// T_Q6_KX (12 Dec): q4e's own layout of the experts' Q6_K without the pad (q4e_fast.cuh), the same values and sums as T_Q6_K
+enum : int { T_Q6_KX = 114 };
+__host__ __device__ constexpr bool q6t(int t) { return t == T_Q6_K || t == T_Q6_KX; }
 
 // the residual: HC = 4 streams of N
 constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
