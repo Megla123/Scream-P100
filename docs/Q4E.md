@@ -273,6 +273,50 @@ stays off with a token table other than IQ4_NL. Unsloth's file takes none of the
 the MTP layer's K-quants go through `k_to_q8` as before), so it loads to the same bytes. Checked on two Titan Xp only, not on
 P100 cards.
 
+### Other weights: UD-Q5_K_XL and an abliterated UD-Q4_K_XL
+
+`setup.sh --model qwen4_35b --quant Q` (and `fill_profile.py --quant Q`) picks the weights:
+
+| `--quant` | Weights | Download | Config |
+|---|---|---|---|
+| `q4_k_xl` (default) | Unsloth's UD-Q4_K_XL | 36 GB | both configs, 786,432 positions |
+| `q5_k_xl` | Unsloth's [UD-Q5_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL) | 43 GB | one chat, **24,576 positions** on 16 GB cards |
+| `abliterated` | SC117's [abliterated UD-Q4_K_XL](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/4506910f25535c114bb2139213518677e6c1335e/UD-Q4_K_XL) | 25 GB (its second shard is Unsloth's) | both configs, as `q4_k_xl` |
+
+**UD-Q5_K_XL** has types UD-Q4_K_XL does not: a Q6_K token table, a Q5_1 PLE table, a Q8_0 output head and Q6_K gate/up
+experts in 8 layers. q4e reads the tables by type, runs the Q8_0 head through the dense Q8_0 product, and pads Q6_K gate/up
+rows like the down experts'. On two 16 GB cards its weights leave ~1.30 GB a card: room for the K/V of 24,576 positions on
+the cards (`Q4E_KV_KEEP_MIB=900`, no extra slots); 786,432 positions would need ~2.25 GB a card. On cards with more memory,
+raise `--max-context` in the written config.
+
+Is it worth it? Not on 16 GB cards. Against UD-Q5_K_XL as the reference (llama.cpp's `llama-perplexity` on the CPU,
+`--kl-divergence`, ctx 2,048, ~10k tokens of English prose and ~8k of C++):
+
+| | English | code |
+|---|---|---|
+| UD-Q4_K_XL vs UD-Q5_K_XL, mean KL | 0.028 | 0.019 |
+| same top token | 90.8 % | 96.5 % |
+| perplexity, Q4 / Q5 | 5.6455 / 5.6454 | 2.0843 / 2.0759 |
+
+The perplexities are the same within their error (±0.004 of the ratio). At 125 W a card (12 Dec 2026), the 16 test
+prompts without drafts: 118.7 tok/s (UD-Q4_K_XL 117.9 in the same window), 159 with MTP 2. Served with the config `setup.sh`
+writes (one chat, pictures on): fresh writing 146.4 (UD-Q4_K_XL's four-chat config 155.6), code edits 299.5 / 313.0 (297.4 /
+309.3); 11 of PR #26's 12 picture requests answered, the twelfth (a picture inside a 60k-token prompt) does not fit in 24,576
+positions.
+
+**The abliterated UD-Q4_K_XL** changes 78 of 911 tensors (`ssm_out`, `attn_output`, `ffn_down_shexp` and `ffn_down_exps` in
+layers 8-33) and nothing else: the same 70 metadata keys and chat template, the same types and shapes, nothing after the
+tensors; the MTP layer is Unsloth's updated one. It answers without refusing or adding warnings. Against Unsloth's
+UD-Q4_K_XL, mean KL 0.027 (English) and 0.018 (code), about as far as UD-Q4_K_XL is from UD-Q5_K_XL, with the same
+perplexity within its error. Speed and memory are UD-Q4_K_XL's
+(served with the four-chat config: fresh writing 154.4 against 155.6; code edits 293.5 / 308.3 and a 36k read 1,717 against
+297.4 / 309.3 and 1,749 the night before).
+Removing refusals also removes safeguards: what it writes is the user's responsibility.
+
+Checked on two P100 (12 Dec 2026, 16 prompts, greedy 64, `Q4E_PF=0`): with these changes UD-Q4_K_XL gives the same bits as
+before them (32 of 32 files), UD-Q5_K_XL and the abliterated file the same bits as the builds measured above; with MTP 2 each
+gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cpp's on 16 of 16 prompts (UD-Q4_K_XL: 15).
+
 ## Settings
 
 | Variable | Default (profile) | What |

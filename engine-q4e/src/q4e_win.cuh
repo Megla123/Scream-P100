@@ -4023,7 +4023,7 @@ __global__ void __launch_bounds__(256) k_w_moe_gu3(const uint8_t* __restrict__ G
     const int t = blockIdx.x;
     __shared__ __align__(16) float xs[(N / 64) * 68];
     __shared__ float sx[N / 32];
-    stage68<false>(x + t * N, xs, sx, N);
+    stage68<TY == T_Q6_K>(x + t * N, xs, TY == T_Q6_K ? nullptr : sx, N);   // Q6_K gate/up (UD-Q5_K_XL): kq_dot's order, as down's
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int sb = lane >> 2, qq = lane & 3, pc = 4 * sb + qq;
@@ -4106,7 +4106,7 @@ __global__ void __launch_bounds__(256) k_w_moe_guj(const uint8_t* __restrict__ G
     int pk[MJ];
 #pragma unroll
     for (int s = 0; s < MJ; ++s) pk[s] = s < n ? jp[j * MJ + s] : 0;
-    for (int s = 0; s < n; ++s) stage68<false>(x + (size_t) (pk[s] >> 3) * N, xs[s], sx[s], N);
+    for (int s = 0; s < n; ++s) stage68<TY == T_Q6_K>(x + (size_t) (pk[s] >> 3) * N, xs[s], TY == T_Q6_K ? nullptr : sx[s], N);
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int sb = lane >> 2, qq = lane & 3, pc = 4 * sb + qq;

@@ -92,6 +92,10 @@ The rest of this page is mostly about `strata-split-2`.
 
 ## ✨ Highlights
 
+- 🆕 **More Qwen4-35B-A3B weights on q4e (12 Dec 2026):** `setup.sh --model qwen4_35b --quant q5_k_xl` sets up Unsloth's
+  UD-Q5_K_XL, `--quant abliterated` SC117's abliterated UD-Q4_K_XL (no refusals; the same speed, context and configs as
+  UD-Q4_K_XL). UD-Q5_K_XL is not measurably better on two 16 GB cards: the same perplexity on English and code,
+  6 % slower served writing, and room for only 24,576 positions. [Numbers](docs/Q4E.md#other-weights-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
 - 🆕 **q4e is Qwen4-35B-A3B's engine (8 Dec 2026):** our own engine, written from scratch, now what `setup.sh` sets up for
   Qwen4-35B-A3B, in two configs: one chat at a time, or four at once. At 125 W a card against `strata-split-2`'s build for it:
   fresh writing **155.7** (151.5), code edits **300 / 312** (272 / 281), reading a 36k prompt **1,889** with one chat

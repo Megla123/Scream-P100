@@ -342,9 +342,33 @@ void q5_0_row(const uint8_t* row, int n, float* y) {
         }
     }
 }
+// Unsloth's UD-Q5_K_XL: the PLE table in Q5_1 (x * d + m, as ggml's dequantize_row_q5_1), the token table in Q6_K
+void q5_1_row(const uint8_t* row, int n, float* y) {
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t* p = row + 24 * b;
+        const float d = h2f_host(p), m = h2f_host(p + 2);
+        uint32_t qh;
+        std::memcpy(&qh, p + 4, 4);
+        const uint8_t* qs = p + 8;
+        for (int j = 0; j < 16; ++j) {
+            const int x0 = (qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10);
+            const int x1 = (qs[j] >> 4) | ((qh >> (j + 12)) & 0x10);
+            y[32 * b + j] = x0 * d + m;
+            y[32 * b + j + 16] = x1 * d + m;
+        }
+    }
+}
+void q8_0_row(const uint8_t* row, int n, float* y) {
+    for (int b = 0; b < n / 32; ++b) {
+        const float d = h2f_host(row + 34 * b);
+        for (int l = 0; l < 32; ++l) y[32 * b + l] = d * (float) (int8_t) row[34 * b + 2 + l];
+    }
+}
 void table_row(int type, const uint8_t* row, int n, float* y) {
     if (type == T_IQ4_NL) iq4nl_row(row, n, y);
     else if (type == (int) G_Q5_0) q5_0_row(row, n, y);
+    else if (type == (int) G_Q5_1) q5_1_row(row, n, y);
+    else if (type == T_Q8_0) q8_0_row(row, n, y);
     else deq_k_row(type, row, n, y);
 }
 // one row of any type in the file (BF16, F32, Q8_0, K-quants) as floats
@@ -972,7 +996,8 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& de = g.t(blk(il, "ffn_down_exps.weight"));
         L.gu_type = (int) ge.type;
         if (ue.type != ge.type) throw std::runtime_error("gate and up experts of different types");
-        L.gu_rb = ge.row_bytes();
+        // Q6_K gate/up (UD-Q5_K_XL: 8 layers): superblocks padded to Q6K_SB like down's, as every expert kernel reads them
+        L.gu_rb = L.gu_type == T_Q6_K ? (size_t) (N / 256) * Q6K_SB : ge.row_bytes();
         L.gu_eb = L.gu_rb * FFH;
 #ifdef Q4E_TITAN
         // Q6_K down experts (ggml-org: 20 layers) as Q5_K: memory (Q4E_KEEP_Q6K=1: keep Q6_K)
@@ -1002,6 +1027,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
 #endif
             db.insert(db.end(), d.begin(), d.end());
         }
+        if (L.gu_type == T_Q6_K) gb = pad_q6k(gb), ub = pad_q6k(ub);
         L.gate_e = upload(gb.data(), gb.size());
         L.up_e = upload(ub.data(), ub.size());
         if (L.d_type == T_Q6_K) db = pad_q6k(db);
@@ -2390,7 +2416,9 @@ struct Engine {
             mark(kc, "w_hc_mix");
             const int M = VOCAB / 2;
             if (skip("head")) return;
-            if (s_T >= 3 && !off("bkexact"))   // 5 Dec: the exact T from 3 on (T 3 / 5 -0.07 / -0.2 ms); T 1 lost 0.09 ms with it
+            if (kc.out.q8)   // a Q8_0 head (UD-Q5_K_XL): the window's Q8_0 product
+                bq8(kc, kc.out, kc.w_mixed, N, kc.w_logits, M);
+            else if (s_T >= 3 && !off("bkexact"))   // 5 Dec: the exact T from 3 on (T 3 / 5 -0.07 / -0.2 ms); T 1 lost 0.09 ms with it
                 with_T([&](auto tt) {   // T exact: G x T sums a lane (Q4E_OFF=bkexact: room for 8)
                     constexpr int T = decltype(tt)::value;
                     k_bk<T_Q6_K, 4, T><<<(M + 127) / 128, 256, 0, kc.st>>>(kc.out.d, kc.out.rb, N, kc.w_mixed, N, kc.w_logits, M, M, kc.d_T);
@@ -3594,7 +3622,9 @@ struct Engine {
         enqueue_wpart(kc, 2, &kc.mtp);
         CK(cudaMemcpyAsync(kc.m_out, kc.w_res, (size_t) tg() * D * 4, cudaMemcpyDeviceToDevice, kc.st));
         w_hc_mix(kc, kc.hh_norm, kc.hh_down, kc.hh_up);
-        if (s_T >= 3)
+        if (kc.dout.q8)   // a Q8_0 head (UD-Q5_K_XL): the draft rows the same way
+            bq8(kc, kc.dout, kc.w_mixed, N, kc.m_logits, kc.nd);
+        else if (s_T >= 3)
             with_T([&](auto tt) {
                 constexpr int T = decltype(tt)::value;
                 k_bk<T_Q6_K, 4, T><<<(kc.nd + 127) / 128, 256, 0, kc.st>>>(kc.dout.d, kc.dout.rb, N, kc.w_mixed, N, kc.m_logits, kc.nd, kc.nd, kc.d_T);

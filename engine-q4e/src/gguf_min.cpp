@@ -22,6 +22,7 @@ GTypeInfo gtype_info(uint32_t t) {
         case G_I32: return {1, 4};
         case G_Q4_0: return {32, 18};
         case G_Q5_0: return {32, 22};   // ggml-org's PLE table
+        case G_Q5_1: return {32, 24};   // Unsloth's UD-Q5_K_XL PLE table
         case G_Q8_0: return {32, 34};
         case G_Q4_K: return {256, 144};
         case G_Q5_K: return {256, 176};
