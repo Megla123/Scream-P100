@@ -15,6 +15,8 @@ struct KSB;
 template <> struct KSB<T_Q4_K> { static constexpr int B = 144; };
 template <> struct KSB<T_Q5_K> { static constexpr int B = 176; };
 template <> struct KSB<T_Q6_K> { static constexpr int B = Q6K_SB; };
+template <> struct KSB<T_IQ3_S> { static constexpr int B = IQ3S_SB; };
+template <> struct KSB<T_IQ4_XS> { static constexpr int B = IQ4XS_SB; };
 
 __device__ __forceinline__ int byte_of(const uint32_t* w, int l) { return (w[l >> 2] >> (8 * (l & 3))) & 0xFF; }
 
@@ -42,7 +44,9 @@ __device__ __forceinline__ void stage_padded(const float* __restrict__ x, float*
 // quarter q of a K-quant superblock b; xc: the superblock's 4 padded chunks (xc + 65 c)
 template <int TY>
 __device__ __forceinline__ float dotq2(const uint8_t* __restrict__ b, int q, const float* xc) {
-    if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // quarter q's 64 values in order: its padded chunk xc + 65 q
+        return iq_dot64<TY>(b, q, xc + 65 * q);
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const uint4 hd = __ldg((const uint4*) b);
         const uint8_t* hb = (const uint8_t*) &hd;
         int sc0, m0, sc1, m1;

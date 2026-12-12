@@ -273,15 +273,49 @@ stays off with a token table other than IQ4_NL. Unsloth's file takes none of the
 the MTP layer's K-quants go through `k_to_q8` as before), so it loads to the same bytes. Checked on two Titan Xp only, not on
 P100 cards.
 
-### Other weights: UD-Q5_K_XL and an abliterated UD-Q4_K_XL
+### Other weights: UD-Q3_K_XL, UD-Q5_K_XL and an abliterated UD-Q4_K_XL
 
 `setup.sh --model qwen4_35b --quant Q` (and `fill_profile.py --quant Q`) picks the weights:
 
 | `--quant` | Weights | Download | Config |
 |---|---|---|---|
 | `q4_k_xl` (default) | Unsloth's UD-Q4_K_XL | 36 GB | both configs, 786,432 positions |
+| `q3_k_xl` | Unsloth's [UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL) | 19 GB (its second shard is UD-Q4_K_XL's) | both configs, 786,432 positions, **more of them on the cards** |
 | `q5_k_xl` | Unsloth's [UD-Q5_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL) | 43 GB | one chat, **24,576 positions** on 16 GB cards |
 | `abliterated` | SC117's [abliterated UD-Q4_K_XL](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/4506910f25535c114bb2139213518677e6c1335e/UD-Q4_K_XL) | 25 GB (its second shard is Unsloth's) | both configs, as `q4_k_xl` |
+
+**UD-Q3_K_XL** keeps UD-Q4_K_XL's dense matrices, tables, output head and MTP layer, has Q4_K down experts in every layer,
+and gate/up experts in IQ3_S (layers 0-23) and IQ4_XS (layers 24-39): 5.4 GB less in all. q4e reads both types in its fast
+gate/up kernel and in the prompt read (`engine-q4e/src/q4e_iq.cuh`): IQ3_S superblocks are moved at load from 110 into 112
+bytes so a quarter of one comes in aligned loads, the block puts IQ3_S's grid in shared memory, IQ4_XS's 4-bit values go through
+ggml's 16-entry table with `__byte_perm`, and the read decodes both straight to f16. A window uses 1 row a warp at T = 1 and 2
+above (`Q4E_IQ_RPW`; `Q4E_OFF=iqsmem`: the grid from global memory); every way gives the same bits.
+
+The room it frees goes to the K/V cache on the cards: at load 5.81 GB stay free a card (UD-Q4_K_XL: 3.01 GB), and slot 0 keeps
+270,532 positions on the cards instead of ~46,000, so a long conversation reads less from host memory. Measured in one window
+(12 Dec 2026, 125 W a card, the four-chat config, both weights):
+
+| | **UD-Q3_K_XL** | UD-Q4_K_XL |
+|---|---:|---:|
+| Fresh writing | **153.1** | 150.7 |
+| Code edits (Py / Md) | 280.7 / 298.0 | **297.2 / 309.7** |
+| Reading 36k tokens | 1,709 | **1,734** |
+| Writing right after it | **137.1** | 121.6 |
+| A window of 1 / 4 / 16 rows (ms) | 8.32 / 15.96 / 47.87 | 8.38 / 15.93 / 47.02 |
+
+Code edits are ~4 % slower: their windows hold up to 16 rows, and each row decodes the IQ experts again. Quality, against
+UD-Q5_K_XL as above:
+
+| | English | code |
+|---|---|---|
+| UD-Q3_K_XL vs UD-Q5_K_XL, mean KL | 0.036 | 0.026 |
+| same top token | 89.5 % | 96.0 % |
+| perplexity, Q3 / Q4 / Q5 | 5.571 / 5.645 / 5.645 | 2.058 / 2.084 / 2.076 |
+
+Its first tokens match llama.cpp's (the same file on the cards) on 16 of 16 test prompts, greedy agreement median 36 of 64
+(UD-Q4_K_XL: 15 of 16, 22); with MTP 2 it gives its undrafted answers (16 of 16); 12 of PR #26's 12 picture requests answered.
+With these kernels UD-Q4_K_XL's output stays the same bits (32 of 32 files). Pick it for long conversations, and for cards with
+less memory.
 
 **UD-Q5_K_XL** has types UD-Q4_K_XL does not: a Q6_K token table, a Q5_1 PLE table, a Q8_0 output head and Q6_K gate/up
 experts in 8 layers. q4e reads the tables by type, runs the Q8_0 head through the dense Q8_0 product, and pads Q6_K gate/up

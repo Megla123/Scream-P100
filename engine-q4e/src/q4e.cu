@@ -740,6 +740,35 @@ void dispatch(int type, F&& f) {
         default: throw std::runtime_error("q4e: no kernel for type " + std::to_string(type));
     }
 }
+// IQ3_S superblocks (110 bytes: d | qs[64] | qh[8] | signs[32] | scales[4]) into q4e's 112 (qs | signs | qh | scales | d | pad 2,
+// q4e_iq.cuh): a quarter's bytes in aligned loads
+std::vector<uint8_t> repack_iq3s(const std::vector<uint8_t>& in) {
+    if (in.size() % 110) throw std::runtime_error("q4e: IQ3_S bytes not whole superblocks");
+    const size_t n = in.size() / 110;
+    std::vector<uint8_t> out(n * IQ3S_SB, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* s = in.data() + 110 * i;
+        uint8_t* d = out.data() + IQ3S_SB * i;
+        std::memcpy(d + IQ3S_QS, s + 2, 64);
+        std::memcpy(d + IQ3S_SG, s + 74, 32);
+        std::memcpy(d + IQ3S_QH, s + 66, 8);
+        std::memcpy(d + IQ3S_SC, s + 106, 4);
+        std::memcpy(d + IQ3S_D, s, 2);
+    }
+    return out;
+}
+// the gate/up experts' types: the K-quants, and IQ3_S / IQ4_XS (Unsloth's UD-Q3_K_XL, 12 Dec 2026)
+template <class F>
+void dispatch_exp(int type, F&& f) {
+    switch (type) {
+        case T_Q4_K: f(std::integral_constant<int, T_Q4_K>{}); break;
+        case T_Q5_K: f(std::integral_constant<int, T_Q5_K>{}); break;
+        case T_Q6_K: f(std::integral_constant<int, T_Q6_K>{}); break;
+        case T_IQ3_S: f(std::integral_constant<int, T_IQ3_S>{}); break;
+        case T_IQ4_XS: f(std::integral_constant<int, T_IQ4_XS>{}); break;
+        default: throw std::runtime_error("q4e: no expert kernel for type " + std::to_string(type));
+    }
+}
 // rows a warp so that a matrix takes about 160 blocks of 8 warps (the vector is staged once a block)
 int rows_per_warp(int nrows) { return std::max(1, nrows / (8 * 160)); }
 int blocks_for(int nrows, int rpw) { return (nrows + 8 * rpw - 1) / (8 * rpw); }
@@ -996,8 +1025,9 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& de = g.t(blk(il, "ffn_down_exps.weight"));
         L.gu_type = (int) ge.type;
         if (ue.type != ge.type) throw std::runtime_error("gate and up experts of different types");
-        // Q6_K gate/up (UD-Q5_K_XL: 8 layers): superblocks padded to Q6K_SB like down's, as every expert kernel reads them
-        L.gu_rb = L.gu_type == T_Q6_K ? (size_t) (N / 256) * Q6K_SB : ge.row_bytes();
+        // Q6_K gate/up (UD-Q5_K_XL: 8 layers): superblocks padded to Q6K_SB like down's, as every expert kernel reads them; IQ3_S
+        // (UD-Q3_K_XL) moved into 112-byte superblocks (repack_iq3s)
+        L.gu_rb = L.gu_type == T_Q6_K ? (size_t) (N / 256) * Q6K_SB : L.gu_type == T_IQ3_S ? (size_t) (N / 256) * IQ3S_SB : ge.row_bytes();
         L.gu_eb = L.gu_rb * FFH;
 #ifdef Q4E_TITAN
         // Q6_K down experts (ggml-org: 20 layers) as Q5_K: memory (Q4E_KEEP_Q6K=1: keep Q6_K)
@@ -1028,6 +1058,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
             db.insert(db.end(), d.begin(), d.end());
         }
         if (L.gu_type == T_Q6_K) gb = pad_q6k(gb), ub = pad_q6k(ub);
+        if (L.gu_type == T_IQ3_S) gb = repack_iq3s(gb), ub = repack_iq3s(ub);
         L.gate_e = upload(gb.data(), gb.size());
         L.up_e = upload(ub.data(), ub.size());
         if (L.d_type == T_Q6_K) db = pad_q6k(db);
@@ -1879,7 +1910,7 @@ struct Engine {
             mv(kc, L.router, kc.mixed, kc.rlog);
             k_route3<<<1, 32, 0, kc.st>>>(kc.rlog, NEXP + 1, kc.sel, kc.wsel);
             mark(kc, "route");
-            dispatch(L.gu_type, [&](auto ty) {
+            dispatch_exp(L.gu_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
                 if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
                     k_moe_gu2<TY><<<blocks_for(TOPK * FFH, 2), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.sel, kc.mixed, kc.moe_h, FFH,
@@ -2790,7 +2821,7 @@ struct Engine {
             mark(kc, "w_route");
             if (kc.w_seldump && !Lover)
                 CK(cudaMemcpyAsync(kc.w_seldump + (size_t) il * TMAX * TOPK, kc.w_sel, TMAX * TOPK * sizeof(int), cudaMemcpyDeviceToDevice, kc.st));
-            if (!skip("moe")) dispatch(L.gu_type, [&](auto ty) {
+            if (!skip("moe")) dispatch_exp(L.gu_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
                 if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K) {
                     // the row groups of a token cut to the blocks that fit on the card at once (each block loops over its groups: no
@@ -2829,8 +2860,27 @@ struct Engine {
                     else
                         k_w_moe_gu<TY><<<dim3(TMAX, blocks_for(TOPK * FFH, 2)), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.w_sel,
                                                                                              kc.w_mixed, kc.w_h, FFH, 2, kc.d_T);
-                } else
-                    throw std::runtime_error("q4e: window experts must be K-quants");
+                } else if (s_T) {   // IQ3_S / IQ4_XS (UD-Q3_K_XL): k_w_moe_gu3's rows, the grid capped as the K-quants' from Q4E_MOEWAVE_T;
+                    // Q4E_IQ_RPW=1|2|4 rows a warp (default: 1 in windows of one token, 2 in bigger ones; 12 Dec, two P100: T 1 8.32 /
+                    // 8.44 ms with 1 / 2, T 16 49.15 / 47.87; 4 spills), IQ3_S's grid in shared memory unless Q4E_OFF=iqsmem (the same
+                    // bits every way: 32 of 32 files)
+                    static const int iqe = [] { const char* v = std::getenv("Q4E_IQ_RPW"); const int r = v ? std::atoi(v) : 0; return r == 1 || r == 2 || r == 4 ? r : 0; }();
+                    const int iqr = iqe ? iqe : (s_T == 1 ? 1 : 2);
+                    static const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
+                    const bool gs = !off("iqsmem");
+                    auto go = [&](auto kern, int rpw) {
+                        static const int bps = occupancy(kern, 256, 0);
+                        const int full = blocks_for(TOPK * FFH, rpw);
+                        const int gyn = off("moewave") || s_T < wt ? full : std::min(full, std::max(1, (nsm() * bps + s_T - 1) / s_T));
+                        kern<<<dim3(s_T, gyn), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.w_sel, kc.w_mixed, kc.w_h, FFH);
+                    };
+                    if (iqr == 1) gs ? go(k_w_moe_gu3<TY, 1, true>, 1) : go(k_w_moe_gu3<TY, 1, false>, 1);
+                    else if (iqr == 4) gs ? go(k_w_moe_gu3<TY, 4, true>, 4) : go(k_w_moe_gu3<TY, 4, false>, 4);
+                    else gs ? go(k_w_moe_gu3<TY, 2, true>, 2) : go(k_w_moe_gu3<TY, 2, false>, 2);
+                } else {   // the T-agnostic graph: the same sums a token (iq_qdot)
+                    k_w_moe_gu<TY><<<dim3(TMAX, blocks_for(TOPK * FFH, 2)), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.w_sel,
+                                                                                         kc.w_mixed, kc.w_h, FFH, 2, kc.d_T);
+                }
             });
             mark(kc, "w_moe_gu");
             // the small graphs: no k_w_zero, the shared expert's down inside k_w_moe_down3 (after the second stream's gate|up)

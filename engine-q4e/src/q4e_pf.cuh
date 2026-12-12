@@ -73,12 +73,87 @@ __device__ __forceinline__ void q8_dec(const Raw& r, uint4* out) {
     out[3] = make_uint4(cv(r.b.z, d1, 0x4140u), cv(r.b.z, d1, 0x4342u), cv(r.b.w, d1, 0x4140u), cv(r.b.w, d1, 0x4342u));
 }
 
+// IQ3_S / IQ4_XS units (UD-Q3_K_XL's gate/up experts, 12 Dec 2026): k-step j holds 32-value blocks 2 j and 2 j + 1; a unit is
+// values 16 h .. 16 h + 15 of each. IQ4_XS (136-byte superblocks as in the file): c.x d | scales_h, c.y scales_l, a / b the two
+// blocks' 16 qs bytes. IQ3_S (q4e's 112-byte superblocks, q4e_iq.cuh): a the quarter's 16 qs bytes, c.x / c.y its sign bytes, b
+// qh[8] | scales[4] | d. Aligned loads only
+template <int TY>
+__device__ __forceinline__ void iq_load(const uint8_t* __restrict__ b, int j, Raw& r) {
+    if constexpr (TY == T_IQ4_XS) {
+        const uint2 c = __ldg((const uint2*) b);
+        r.c.x = c.x, r.c.y = c.y;
+        const uint8_t* p = b + 8 + 32 * j;
+        const uint2 a0 = __ldg((const uint2*) p), a1 = __ldg((const uint2*) (p + 8));
+        const uint2 b0 = __ldg((const uint2*) (p + 16)), b1 = __ldg((const uint2*) (p + 24));
+        r.a = make_uint4(a0.x, a0.y, a1.x, a1.y);
+        r.b = make_uint4(b0.x, b0.y, b1.x, b1.y);
+    } else {
+        r.a = __ldg((const uint4*) (b + IQ3S_QS + 16 * j));
+        const uint2 sg = __ldg((const uint2*) (b + IQ3S_SG + 8 * j));
+        r.c.x = sg.x, r.c.y = sg.y;
+        r.b = __ldg((const uint4*) (b + IQ3S_QH));
+    }
+}
+// the unit's 32 values to f16 as q8_dec does: int8 values exact in f16, times the block's scale (one rounding of the product)
+template <int TY>
+__device__ __forceinline__ void iq_dec(const Raw& r, int j, int h, uint4* out) {
+    const half2 o = u2h(0x64806480u);   // 1152 = 1024 + 128
+    auto cv = [&](uint32_t w, half2 dd, uint32_t sel) { return h2u(__hmul2(__hsub2(b2h(w ^ 0x80808080u, sel), o), dd)); };
+    if constexpr (TY == T_IQ4_XS) {
+        __half_raw dr;
+        dr.x = (unsigned short) (r.c.x & 0xFFFFu);
+        const float d = __half2float(__half(dr));
+        const uint32_t sh = r.c.x >> 16;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int ib = 2 * j + i;
+            const int ls = (int) (((r.c.y >> (8 * (ib >> 1) + 4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
+            const half2 dd = dupf(d * (float) (ls - 32));
+            const uint4 w = i ? r.b : r.a;
+            const uint32_t wa[4] = {w.x, w.y, w.z, w.w};
+            uint32_t v[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t lo, hi;
+                iq4_lut8(wa[k], lo, hi);
+                v[k] = h ? hi : lo;
+            }
+            out[2 * i] = make_uint4(cv(v[0], dd, 0x4140u), cv(v[0], dd, 0x4342u), cv(v[1], dd, 0x4140u), cv(v[1], dd, 0x4342u));
+            out[2 * i + 1] = make_uint4(cv(v[2], dd, 0x4140u), cv(v[2], dd, 0x4342u), cv(v[3], dd, 0x4140u), cv(v[3], dd, 0x4342u));
+        }
+    } else {   // IQ3_S
+        __half_raw dr;
+        dr.x = (unsigned short) (r.b.w & 0xFFFFu);
+        const float d = __half2float(__half(dr));
+        const uint32_t scb = (r.b.z >> (8 * j)) & 0xFFu;
+        const uint32_t qhw = j < 2 ? r.b.x : r.b.y;
+        const uint32_t qsw[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const half2 dd = dupf(d * (float) (1 + 2 * (int) ((scb >> (4 * i)) & 0xFu)));
+            const uint32_t qh = (qhw >> (8 * (2 * (j & 1) + i))) & 0xFFu;
+            const uint32_t w = qsw[2 * i + h], sw = i ? r.c.y : r.c.x;
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t g1 = iq3_grid(((w >> (16 * lp)) & 0xFFu) | ((qh << (8 - 2 * l)) & 256u));
+                const uint32_t g2 = iq3_grid(((w >> (16 * lp + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u));
+                const uint32_t sb = (sw >> (8 * l)) & 0xFFu;
+                const uint32_t v1 = iq3_signed(g1, sb), v2 = iq3_signed(g2, sb >> 4);
+                out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));
+            }
+        }
+    }
+}
+
 // K-quant rows (Q6_K padded to 224 bytes, KSB in q4e_fast.cuh): the k-step is quarter j = (k0 / 64) % 4 of superblock k0 / 256
 template <int TY>
 __device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0, int h, Raw& r) {
     const uint8_t* b = row + (size_t) (k0 >> 8) * KSB<TY>::B;
     const int j = (k0 >> 6) & 3;
-    if constexpr (TY == T_Q4_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+        iq_load<TY>(b, j, r);
+    } else if constexpr (TY == T_Q4_K) {
         r.c = __ldg((const uint4*) b);   // d, dmin, the 12 scale bytes
         r.a = __ldg((const uint4*) (b + 16 + 32 * j + 16 * h));
     } else if constexpr (TY == T_Q5_K) {
@@ -111,7 +186,9 @@ __device__ __forceinline__ void kq_scale_min(const uint4& c, int jj, int& sc, in
 template <int TY>
 __device__ __forceinline__ void kq_dec(const Raw& r, int k0, int h, uint4* out) {
     const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
-    if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+        iq_dec<TY>(r, (k0 >> 6) & 3, h, out);
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const int j = (k0 >> 6) & 3;
         int sc0, m0, sc1, m1;
         kq_scale_min(r.c, 2 * j, sc0, m0);
@@ -309,7 +386,19 @@ __device__ __forceinline__ void q8_dec32(const Raw& r, float* o) {
 template <int TY>
 __device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float* o) {
     const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
-    if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // the f16 units as floats (exact)
+        uint4 u[4];
+        iq_dec<TY>(r, (k0 >> 6) & 3, h, u);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t uw[4] = {u[q].x, u[q].y, u[q].z, u[q].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(u2h(uw[k]));
+                o[8 * q + 2 * k] = f.x, o[8 * q + 2 * k + 1] = f.y;
+            }
+        }
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const int j = (k0 >> 6) & 3;
         int sc0, m0, sc1, m1;
         kq_scale_min(r.c, 2 * j, sc0, m0);

@@ -3926,9 +3926,13 @@ struct KQ<T_Q6_K> {
     uint4 sv;
     float d;
 };
+template <> struct KQ<T_IQ4_XS> : IQQ<T_IQ4_XS> {};   // UD-Q3_K_XL's gate/up experts (q4e_iq.cuh)
+template <> struct KQ<T_IQ3_S> : IQQ<T_IQ3_S> {};
 template <int TY>
 __device__ __forceinline__ void kq_load(const uint8_t* __restrict__ b, int q, KQ<TY>& r) {
-    if constexpr (TY == T_Q6_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+        iq_qload<TY>(b, q, r);
+    } else if constexpr (TY == T_Q6_K) {
         const int n = q >> 1, o = q & 1;
         *(uint4*) &r.wl[0] = __ldg((const uint4*) (b + 64 * n + 32 * o));
         *(uint4*) &r.wl[4] = __ldg((const uint4*) (b + 64 * n + 32 * o + 16));
@@ -3965,7 +3969,9 @@ __device__ __forceinline__ void kq_scale_min(int j, const uint4& hd, int& sc, in
 // dotq2's sum for a loaded quarter: xq the quarter's piece (stage68), s0 / s1 its two sums (Q4_K / Q5_K)
 template <int TY>
 __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq, float s0, float s1) {
-    if constexpr (TY == T_Q6_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // the values in order (stage68<false>), no mins
+        return iq_qdot<TY>(r, q, xq);
+    } else if constexpr (TY == T_Q6_K) {
         const int n = q >> 1, o = q & 1;
         const int sh0 = 2 * o, sh1 = 2 * o + 4;
         float a00 = 0.f, a01 = 0.f, a10 = 0.f, a11 = 0.f;
@@ -4016,14 +4022,20 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
         return d * (sc0 * a0 + sc1 * a1) - dm * (m0 * s0 + m1 * s1);
     }
 }
-// gate|up: blocks (t, row group), RPW rows a warp
-template <int TY, int RPW>
+// gate|up: blocks (t, row group), RPW rows a warp. GS (IQ3_S only, 12 Dec): the block copies IQ3_S's grid (2 KB) into shared
+// memory first and reads it there (the same values)
+template <int TY, int RPW, bool GS = false>
 __global__ void __launch_bounds__(256) k_w_moe_gu3(const uint8_t* __restrict__ G, const uint8_t* __restrict__ U, size_t rb, size_t ebytes,
                                                    const int* __restrict__ sel, const float* __restrict__ x, float* __restrict__ h, int rows) {
+    constexpr bool G3 = GS && TY == T_IQ3_S;
     const int t = blockIdx.x;
     __shared__ __align__(16) float xs[(N / 64) * 68];
     __shared__ float sx[N / 32];
-    stage68<TY == T_Q6_K>(x + t * N, xs, TY == T_Q6_K ? nullptr : sx, N);   // Q6_K gate/up (UD-Q5_K_XL): kq_dot's order, as down's
+    __shared__ uint32_t gsm[G3 ? 512 : 1];
+    if constexpr (G3)
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) gsm[i] = g_iq3s_grid[i];
+    constexpr bool nosx = TY == T_Q6_K || TY == T_IQ3_S || TY == T_IQ4_XS;   // the K-quant mins' sums only for Q4_K / Q5_K
+    stage68<TY == T_Q6_K>(x + t * N, xs, nosx ? nullptr : sx, N);   // Q6_K gate/up (UD-Q5_K_XL): kq_dot's order, as down's
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int sb = lane >> 2, qq = lane & 3, pc = 4 * sb + qq;
@@ -4043,7 +4055,12 @@ __global__ void __launch_bounds__(256) k_w_moe_gu3(const uint8_t* __restrict__ G
 #pragma unroll
         for (int i = 0; i < RPW; ++i) {
             const int w = (by * RPW + i) * 8 + warp;
-            float a = kq_dot<TY>(g[i], qq, xq, s0, s1), b = kq_dot<TY>(u[i], qq, xq, s0, s1);
+            float a, b;
+            if constexpr (G3) {
+                a = iq_qdot<TY, true>(g[i], qq, xq, gsm), b = iq_qdot<TY, true>(u[i], qq, xq, gsm);
+            } else {
+                a = kq_dot<TY>(g[i], qq, xq, s0, s1), b = kq_dot<TY>(u[i], qq, xq, s0, s1);
+            }
             a = warp_sum(a);
             b = warp_sum(b);
             if (lane == 0 && w < 8 * rows) h[t * 8 * rows + w] = silu(a) * b;

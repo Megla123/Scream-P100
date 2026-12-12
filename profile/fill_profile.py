@@ -19,7 +19,8 @@
              strata-split-2. The other models: split only (the default for them)
 --quant      for qwen4_35b on q4e (docs/Q4E.md, "Other weights"): q4_k_xl (default), Unsloth's UD-Q4_K_XL; q5_k_xl,
              Unsloth's UD-Q5_K_XL (one conversation, 24,576 positions on two 16 GB cards: its weights leave ~1.3 GB a card);
-             abliterated, SC117's abliterated UD-Q4_K_XL (refusals removed; the same settings as q4_k_xl)
+             abliterated, SC117's abliterated UD-Q4_K_XL (refusals removed; the same settings as q4_k_xl); q3_k_xl, Unsloth's
+             UD-Q3_K_XL (IQ3_S / IQ4_XS gate/up experts; the same settings as q4_k_xl)
 --one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
              chunks of 4096; docs/Q4E.md, "One chat or four")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
@@ -92,6 +93,7 @@ QWEN4_QUANTS = {
     "q4_k_xl": ("Qwen4-35B-A3B-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl"),
     "q5_k_xl": ("Qwen4-35B-A3B-UD-Q5_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q5_k_xl"),
     "abliterated": ("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl-abliterated"),
+    "q3_k_xl": ("Qwen4-35B-A3B-UD-Q3_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q3_k_xl"),
 }
 # UD-Q5_K_XL on two 16 GB cards (12 Dec 2026): its weights leave ~1.30 GB a card, room for the K/V of ~24k positions and no
 # extra slots; 786,432 positions would need ~2.25 GB a card. Cards with more memory can raise --max-context in the written config
@@ -131,8 +133,8 @@ def main():
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
     ap.add_argument("--one-chat", action="store_true", help="with --engine q4e: one conversation at a time (reads faster)")
     ap.add_argument("--quant", choices=sorted(QWEN4_QUANTS), default="q4_k_xl",
-                    help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 24,576 positions on 16 GB cards) or "
-                         "abliterated (SC117's abliterated UD-Q4_K_XL; docs/Q4E.md, \"Other weights\")")
+                    help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 24,576 positions on 16 GB cards), "
+                         "q3_k_xl (Unsloth's UD-Q3_K_XL) or abliterated (SC117's abliterated UD-Q4_K_XL; docs/Q4E.md, \"Other weights\")")
     ap.add_argument("--template", help="another template than the model's")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
