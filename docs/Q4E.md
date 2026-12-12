@@ -201,6 +201,19 @@ either layer; only how many drafts stand changes.
   slot, and so is every prompt as read up to its last token: a prompt sent again, or a conversation's next turn, reads only
   what is new (a 1,443-token prompt sent again: 33 ms).
 - A single conversation left alone goes back to the single-conversation path (Strata's server does this), with its full drafts.
+- **A long prompt read beside writing conversations** (since 12 Dec 2026, after the 8K pieces of
+  [LianHe-BI/dual-mi50-strata-x99](https://github.com/LianHe-BI/dual-mi50-strata-x99)): a prompt read in slot 0's chunks lets the
+  conversations writing in the extra slots take windows between its chunks, `Q4E_READ_TURN_MS` (500) after every
+  `Q4E_READ_SLICE_MS` (1500) of reading. Before, they waited for the whole read. The read's state is untouched (its chunk in
+  flight ends first, its buffers are its own), so every answer is the one it gets without it. A conversation that fills its
+  slot meanwhile waits for the read's end (slot 0 is taken). Through Strata's server (125 W, the four-chat config): A writes
+  3,500 tokens greedy, B sends a 54,820-token prompt 6 s later, both texts the same in every run:
+
+  | `Q4E_READ_TURN_MS` | 0 (as before) | 500 | 1000 |
+  |---|---:|---:|---:|
+  | A's longest pause | 32.4 s | 3.3 s | 2.4 s |
+  | A's windows during B's read | 0 | 431 | 878 |
+  | B's first token | 32.8 s | 44.1 s | 45.3 s |
 
 ## Correctness
 
@@ -360,6 +373,8 @@ gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cp
 | `Q4E_SLOT_CTX` | 16384 (32768,8192) | positions of each extra slot: one size for all, or a list from slot 1 on (the last for the rest), each a multiple of 256 |
 | `Q4E_SLOT_SPARE` | 2048 | positions a conversation moving out of slot 0 (or a prompt read in an extra slot) should find free beyond its own; the smallest such slot is taken |
 | `Q4E_SLOT_FULL` | hold | `end`: a conversation that fills its extra slot ends its reply (`length`), as before 10 Dec, instead of going on in slot 0 |
+| `Q4E_READ_SLICE_MS` | 1500 | a prompt read in slot 0's chunks lets the writing conversations in the extra slots take windows after this much reading |
+| `Q4E_READ_TURN_MS` | 500 | how long they take each time (0: the read runs alone, as before 12 Dec) |
 | `Q4E_READ_PARK` | 1 | 0: a prompt for an extra slot (slot 0's conversation too long to move) is always read by the windows, as before 10 Dec, never through slot 0's chunks |
 | `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |

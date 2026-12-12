@@ -910,10 +910,12 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             if (go) slot_put(lanes[(size_t) i], nxt[(size_t) i]);
         }
     };
-    auto decode_step = [&] {
+    // live: between a prompt read's chunks (the slots whose conversation sits in an extra engine slot, batch_live)
+    auto decode_step = [&](bool live = false) {
         std::vector<int> rows, toks;
         for (int i = 0; i < nbatch; ++i) {
             if (!bs[(size_t) i].decoding) continue;
+            if (live && !e.batch_live(i)) continue;
             if (slot_stopped(i)) {
                 finish_slot(i, Finish::cancel);
                 continue;
@@ -957,9 +959,34 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         int kept = 0, read = 0;
         auto last_pp = Clock::now() - std::chrono::hours(1);
         int first = -1;
+        // the other slots write between the read's chunks (12 Dec 2026, after LianHe-BI/dual-mi50-strata-x99): after every
+        // Q4E_READ_SLICE_MS of reading (1500) their windows for up to Q4E_READ_TURN_MS (500; 0: none, the read alone as before)
+        static const double slice_ms = [] { const char* v = std::getenv("Q4E_READ_SLICE_MS"); return v ? std::atof(v) : 1500.0; }();
+        static const double turn_ms = [] { const char* v = std::getenv("Q4E_READ_TURN_MS"); return v ? std::atof(v) : 500.0; }();
+        auto slice_t0 = Clock::now();
+        double paused_ms = 0;
+        int turns = 0, turn_windows = 0;
         try {
             e.set_images(r.with_rows(e.image_width()));   // the prompt's pictures for the slot the read takes
             first = e.batch_read(i, r.ids.data(), total, kept, [&](int done) {
+                if (turn_ms > 0 && e.batch_interleave_ok() && ms_since(slice_t0) >= slice_ms) {
+                    bool any = false;
+                    for (int j = 0; j < nbatch; ++j) any = any || (j != i && bs[(size_t) j].decoding && !bs[(size_t) j].full && e.batch_live(j));
+                    if (any) {
+                        e.batch_sync();   // the read's chunk in flight ends first (its time is the read's)
+                        const auto u0 = Clock::now();
+                        for (;;) {
+                            bool live = false;
+                            for (int j = 0; j < nbatch; ++j) live = live || (j != i && bs[(size_t) j].decoding && !bs[(size_t) j].full && e.batch_live(j));
+                            if (!live || ms_since(u0) >= turn_ms) break;
+                            decode_step(true);
+                            ++turn_windows;
+                        }
+                        paused_ms += ms_since(u0);
+                        ++turns;
+                    }
+                    slice_t0 = Clock::now();
+                }
                 read = done;
                 if (done >= total - kept || ms_since(last_pp) >= PP_EVERY_MS) {
                     last_pp = Clock::now();
@@ -976,6 +1003,9 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             return;
         }
         const double prompt_ms = ms_since(t0);
+        if (turns)
+            std::fprintf(stderr, "q4e serve: slot %d's read let the other slots write %d times (%d windows, %.0f of its %.0f ms)\n", i, turns,
+                         turn_windows, paused_ms, prompt_ms);
         if (first < 0) {
             if (inp->yielded(i, seq)) o.say("YIELDED " + std::to_string(i) + " " + std::to_string(kept + read));
             std::snprintf(buf, sizeof buf, "DONE 0 %d %.1f 0.0 cancel 0 0 %d", kept + read, prompt_ms, kept);

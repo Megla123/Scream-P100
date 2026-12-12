@@ -121,6 +121,16 @@ public:
     }
     // slot s's request ended
     virtual void batch_end(int s) { (void) s; }
+    // ---- other slots' windows between the chunks of a prompt read (12 Dec 2026, after LianHe-BI/dual-mi50-strata-x99's 8K pieces):
+    // batch_interleave_ok() true inside batch_read's chunked read, where batch_sync() lets the read's chunk in flight end and the
+    // decoding slots that batch_live() (their conversation in an extra slot, not parked for the read) may take windows; the read's
+    // own state stays as it was, each slot's tokens are the ones it gets without the read
+    virtual bool batch_interleave_ok() const { return false; }
+    virtual bool batch_live(int s) const {
+        (void) s;
+        return true;
+    }
+    virtual void batch_sync() {}
     // ---- drafts in the batch slots' windows (optional; false: batch_step's one token a slot). batch_mtp: each of slots[0 .. n)
     // (cur[i] its next token, not read yet) up to want[i] drafts from the draft layer, cut at the first under the engine's gate
     // (its first from the slot's last window, the next ones one draft-layer window of the slots a step). batch_verify: slot

@@ -4045,6 +4045,11 @@ class Served : public ServeEngine {
         if (pos0 + n > MAXPOS) throw std::runtime_error("q4e serve: past the KV's " + std::to_string(MAXPOS) + " positions");
         int nxt = -1, start = 0;
         if (en.pf && n - 1 >= en.pf_min) {   // all but the last token in chunks (with the MTP layer's cache of their pairs)
+            il_ok = reading0;   // a batch slot's read: the other slots' windows may go between its chunks (none at its end)
+            struct Il {
+                bool& f;
+                ~Il() { f = false; }
+            } il_end{il_ok};
             if (!en.pf->read(ids, n - 1, pos0, chunk_done)) {
                 pend.on = false;
                 d0 = -1;
@@ -4136,6 +4141,12 @@ class Served : public ServeEngine {
     // 0 .. n - 1 when they step (moved down if needed: a move only goes to a slot as large or larger)
     std::vector<int> es, owner;
     int last_n = 0;   // the last batch_step's slots (1: the one-conversation window)
+    // a prompt read in engine slot 0 for a batch slot (batch_read): slot 0 is taken though no owner holds it yet (batch_grow moves
+    // nothing in); il_ok: inside its chunked read, where the other slots' windows may go between the chunks (12 Dec 2026)
+    bool reading0 = false, il_ok = false;
+    bool batch_interleave_ok() const override { return il_ok; }
+    bool batch_live(int p) const override { return !es.empty() && p >= 0 && p < (int) es.size() && es[p] > 0; }
+    void batch_sync() override { en.sync(); }
     int batch_slots() const override { return en.nslot > 1 ? en.nslot : 0; }
     int cap(int k) const { return en.scap(k); }
     // the free extra slot that takes npos positions, the smallest such (the large ones stay free for long conversations); -1: none
@@ -4184,6 +4195,7 @@ class Served : public ServeEngine {
         const int k = es[p], h = (int) en.slot_hist(k).size();
         if (h + 2 <= cap(k)) return 1;
         if (k == 0) return -1;
+        if (reading0) return 0;   // engine slot 0 reads a prompt (its windows between the read's chunks): held until the read ends
         if (owner[0] < 0) {
             if (!en.hist.empty()) en.park_slot(0);   // slot 0's last conversation (a finished request's)
             move_engine(k, 0);   // (its next draft goes with it: the MTP layer's K/V moved too)
@@ -4395,6 +4407,10 @@ class Served : public ServeEngine {
     int batch_read(int p, const int* ids, int n, int& kept, const std::function<bool(int)>& chunk_done) override {
         if (es.empty()) es.assign(en.nslot, -1), owner.assign(en.nslot, -1);
         if (n <= 0) throw std::runtime_error("q4e serve: an empty prompt read");
+        struct R0 {   // slot 0 taken while this read lasts (the chunked reads below are in slot 0; read_in_slot's windows set nothing)
+            bool& f;
+            ~R0() { f = false; }
+        } r0_end{reading0};
         if (owner[0] >= 0) {   // slot 0 decodes: its conversation moves to a free slot, or the prompt is read in one
             // (10 Dec: the smallest free slot that takes it with room to grow, Q4E_SLOT_SPARE; else as before, the smallest that
             // takes it; a move first: the prompt is then read in slot 0's chunks)
@@ -4413,7 +4429,9 @@ class Served : public ServeEngine {
                     // the windows against ~0.6 and slot 0's conversation parked and back (~16 us a position)
                     static const bool rp = [] { const char* v = std::getenv("Q4E_READ_PARK"); return !(v && std::string(v) == "0"); }();
                     if (rp && Engine::park_cap() && 3.5 * (n - have) > 0.6 * (n - have) + 0.016 * h + 20) {
+                        reading0 = true;
                         const int r = read_through_slot0(p, rd, ids, n, kept, chunk_done);
+                        reading0 = false;
                         if (r != -2) return r;
                     }
                     return read_in_slot(p, rd, ids, n, kept, chunk_done);
@@ -4422,6 +4440,7 @@ class Served : public ServeEngine {
         }
         batch_hold();
         batch_adopt(ids, n);
+        reading0 = true;
         // what engine slot 0's conversation (the last GEN's or a finished slot's) shares with the prompt is kept
         int same = 0;
         while (same < (int) en.hist.size() && same < n && en.hist[same] == ids[same]) ++same;
