@@ -1116,6 +1116,7 @@ after about 5 minutes; then the API is at `http://127.0.0.1:8080/v1`.
 | `--native` | shard 1 | the model; shard 2 is found beside it |
 | `--mtp`, `--draft-vocab` | the MTP folder, `draft_vocab_sl.bin` | the draft layer and the tokens it may propose |
 | `--max-context` | 524288 | with `FNX_ROPE_SCALE=2 FNX_YARN_ORIG_CTX=262144` (YaRN x2); longer requests get HTTP 400 |
+| `--rope-scaling none` | optional | keep the GGUF's native RoPE frequencies, overriding its YaRN metadata and ignoring `FNX_ROPE_SCALE` / `FNX_YARN_ORIG_CTX`; contexts above the trained length are allowed with a warning, without interpolation |
 | `--spec`, `--lookup` | 4, 15 | MTP draft depth; prompt-lookup drafts of up to 15 tokens (edits) |
 | `--conversation-cache-mib` | 4000 | parked conversations in RAM, so returning to one does not read it again |
 | `--batch` | 1 | one request at a time |
