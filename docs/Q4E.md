@@ -383,8 +383,8 @@ gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cp
 
 ## Two Quadro P5000 16 GB
 
-> ⚠️ **Test build, measured on our second machine**: two Quadro P5000 16 GB (Pascal GP104, sm_61), 96 GB of RAM. The P100
-> numbers above are the reference; we keep the P5000s for compatibility testing.
+> ⚠️ **Test build, a contributor's run**: measured by mdh-technics on two Quadro P5000 16 GB (Pascal GP104, sm_61),
+> 96 GB of RAM. The P100 numbers above are the reference; mdh-technics keeps the P5000s for compatibility testing.
 
 The same sources also build for two **Quadro P5000 16 GB**. The cards have the P100's 16 GB, but 20 SMs in place of 56,
 288 GB/s in place of 732, and **FP16 arithmetic at 1/64 of FP32**. q4e's windows, attention, GDN and elementwise pieces
@@ -404,9 +404,14 @@ unchanged. Its prompt path multiplied f16 tiles, which GP104 is the wrong card f
 
 ```bash
 CUDA=/path/to/cuda-12.4 bash engine-q4e/build.sh --p5000    # build-p5000/q4e
-bash setup.sh DATA --model qwen4_35b --engine q4e --p5000   # the 768k profile, no pictures
+bash setup.sh DATA --model qwen4_35b --engine q4e --p5000   # the 768k profile; pictures on the CPU
 bash run.sh DATA
 ```
+
+Pictures are the P100's CPU encoder: `setup.sh` builds `strata-vision` and downloads the projector unless
+`--no-pictures`; on the CPU path the encoder hides the cards before CUDA starts, so the P5000's sm_61 does not matter.
+`--pictures-gpu` (the encoder on a card) is not enabled for `--p5000`. mdh-technics checked the CPU path on 15 Dec 2026:
+a 64 x 64 red square came back as "Red" with the encoder on the CPU.
 
 The build is sm_61 only: it does not run on P100 (sm_60) cards, and the P100 build does not run on P5000s. `CUDA=` needs a
 CUDA 12.x toolkit (12.0 cannot compile q4e's host code with the profiles' compiler; `scripts/toolchain.sh` picks g++-12,
@@ -417,19 +422,21 @@ A card that drives a display has about 0.9 GB less free. The 768k profile's 20,4
 template's 1500 MiB keep tier, and the engine refuses to start (the cache would fall below the floor its windows need).
 `fill_profile.py --p5000` asks `nvidia-smi` for `display_active` and writes `Q4E_KV_KEEP_TIER_MIB=900` when one does; the
 chunked reader's buffers and one conversation still fit, so `--batch 4` runs one at a time (Strata's server says so). On a
-headless machine the template's 1500 MiB stands and the extra slots fit as the memory allows. Our test P5000 desktop uses
-card 1 (886 MiB), which is why its server reads 40,111 tokens at 637 tok/s in 2048-token chunks with one slot. A profile
-written before this check needs `"Q4E_KV_KEEP_TIER_MIB": "900"` added to its `env`, or deleting and running `setup.sh` again.
+headless machine the template's 1500 MiB stands and the extra slots fit as the memory allows. mdh-technics's test P5000
+desktop uses card 1 (886 MiB), which is why its server reads 40,111 tokens at 637 tok/s in 2048-token chunks with one
+slot. A profile written before this check needs `"Q4E_KV_KEEP_TIER_MIB": "900"` added to its `env`, or deleting and
+running `setup.sh` again.
 
 `F16=1 bash engine-q4e/build.sh --p5000` builds the P100's f16 prompt kernels and tiles into `build-f16/q4e` instead: on
 GP104 they are much slower, but they are the P100 release's bits, and they are the reference the f32 path is checked
 against on the same cards.
 
-**Numbers.** On our P5000 server: **81 tok/s** on a 400-token fresh answer (the 16-token continuations after prompts of 26 to
-3,000 tokens ran at 72-84), **696 tok/s** reading 38,862 tokens in 4096-token chunks (55.8 s), and **503** with 512-token
-chunks. The P100 does 145 fresh and 1,497 reading the same 38,862. 4096-token chunks are the fastest we measured (2048:
-643 tok/s), and the `MBT=32` expert tile beats `MBT=64` on this read (696 against 640). The f16 comparison build shows why
-the f32 path is needed: the same 3,000-token prompt takes 85.0 s there, against 4.13 s with `k_gemm32`.
+**Numbers.** On mdh-technics's P5000 server: **81 tok/s** on a 400-token fresh answer (the 16-token continuations after
+prompts of 26 to 3,000 tokens ran at 72-84), **696 tok/s** reading 38,862 tokens in 4096-token chunks (55.8 s), and **503**
+with 512-token chunks. The P100 does 145 fresh and 1,497 reading the same 38,862. 4096-token chunks are the fastest
+mdh-technics measured (2048: 643 tok/s), and the `MBT=32` expert tile beats `MBT=64` on this read (696 against 640). The
+f16 comparison build shows why the f32 path is needed: the same 3,000-token prompt takes 85.0 s there, against 4.13 s
+with `k_gemm32`.
 
 **Correctness.** The chunk path against the windows on the same inputs, layer by layer: every dense and expert product
 agrees to `rel` 5e-5-3.5e-4, and the router's top-8 is the same 4,096 of 4,096. End to end on the 9 prompts (26 to 3,000

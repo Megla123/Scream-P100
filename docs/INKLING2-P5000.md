@@ -22,12 +22,12 @@ build is sm_61 only: it does not mix with P100 (sm_60) or M40 (sm_52) builds, an
 
 ## Speed
 
-Measured on Quadro P5000 16 GB cards (driver 580.196.07, CUDA 12.0, `HOST_CXX=g++-12`), temperature 0, through the API with
-`tools/bench.py` at CTX 57344, with each run's server started fresh. 57344 is the context the benchmark's own fixtures need
-today: the edit prompt is the current 47,019-token `serve/ink2_server.py`, and the read is the current 53,203-token
-`docs/GUIDE.md`. The desktop was running, so Xorg and GNOME were using about 0.8 GiB of VRAM; a headless run leaves that
-much more for experts. Under load the cards ran at 1733 MHz, peaked at 186 W (their cap is 180 W) and 73 / 86 °C, and kept
-their PCIe links at Gen3 x16 (they idle at Gen1).
+Measured by mdh-technics on Quadro P5000 16 GB cards (driver 580.196.07, CUDA 12.0, `HOST_CXX=g++-12`), temperature 0,
+through the API with `tools/bench.py` at CTX 57344, with each run's server started fresh. 57344 is the context the
+benchmark's own fixtures need today: the edit prompt is the current 47,019-token `serve/ink2_server.py`, and the read is
+the current 53,203-token `docs/GUIDE.md`. The desktop was running, so Xorg and GNOME were using about 0.8 GiB of VRAM; a
+headless run leaves that much more for experts. Under load the cards ran at 1733 MHz, peaked at 186 W (their cap is
+180 W) and 73 / 86 °C, and kept their PCIe links at Gen3 x16 (they idle at Gen1).
 
 ### One card
 

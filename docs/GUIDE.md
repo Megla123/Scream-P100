@@ -115,8 +115,9 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   58.9 / 60.9. `FNX_READ_WINDOWS=32` sends prompts over 32 rows through the prompt path, whose f32 GEMMs are several times
   faster per token than the row kernels. `setup.sh --p5000` writes both; the other builds keep the P100's values.
 
-**Our numbers** (this folder's sources, one freshly loaded engine, `bench/bench.py` through Strata v0.2.9's server at
-`FNX_ROUTE_PRIOR=0`; the P100 columns are "Our numbers" below, same tests):
+**mdh-technics's numbers** (measured by mdh-technics on two Quadro P5000 16 GB, 96 GB of RAM; this folder's sources, one
+freshly loaded engine, `bench/bench.py` through Strata v0.2.9's server at `FNX_ROUTE_PRIOR=0`; the P100 columns are
+"Our numbers" below, same tests):
 
 | Test | 2 x P5000 | 2 x P100 |
 |---|---:|---:|

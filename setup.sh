@@ -186,7 +186,6 @@ if [ -z "$ENGINE" ]; then   # Qwen4-35B-A3B runs on q4e unless --engine split; t
 fi
 [ "$ENGINE" = split ] || [ "$MODEL" = qwen4_35b ] || die "--engine q4e: only with --model qwen4_35b"
 [ "$QUANT" = q4_k_xl ] || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; } || die "--quant: with --model qwen4_35b on q4e only"
-[ "$ENGINE" = split ] || PICTURES=0   # q4e reads no pictures
 [ "$P5000" = 0 ] || { [ "$RAM" = 96 ] && [ "$PICTURES_GPU" = 0 ] && [ "$CODER$FAST$CPU_EXPERTS" = 000 ] &&
   { { [ "$MODEL" = iq3_s ] && [ "$ENGINE" = split ]; } || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; }; }; } ||
   die "--p5000: two Quadro P5000 run the IQ3_S model with strata-split-2 or Qwen4-35B-A3B with q4e, in the default 96 GB mode (no --ram, --coder, --fast, --cpu-experts or --pictures-gpu; docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)"

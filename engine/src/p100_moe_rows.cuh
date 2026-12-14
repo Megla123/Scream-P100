@@ -907,7 +907,7 @@ int p100_rows_lanes_kq(int K) {
     return FNX_ROW_G;
 }
 
-#if FNX_ARCH >= 61
+#if FNX_ARCH == 61
 // p5000_rows.cuh (included after this file): the sm_61 build's f32 row kernel
 bool p5000_rows_on();
 bool p5000_moe_rows_launch(const DW& A, const RowArgs& a, int T, int njobs_cap, cudaStream_t s);
@@ -957,7 +957,7 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
     a.wdone = phase == 2 ? done : nullptr, a.wwant = want, a.wlist = list, a.wlayer = layer, a.werr = err;
     if (phase == 1 && g_row_take.n > 0)
         a.tk_dev = g_row_take.dev, a.tk_stage = g_row_take.stage, a.tk_part = g_row_take.part, a.tk_hdr = g_row_take.hdr, a.tk_y0 = njobs_cap, a.tk_n = g_row_take.n;
-#if FNX_ARCH >= 61
+#if FNX_ARCH == 61
     // FNX_P5000_ROWS=1, unless this launch carries the CPU-exact row hand-off the P5000 kernel does not handle
     if (!(phase == 1 && g_row_take.n > 0) && p5000_rows_on() && p5000_moe_rows_launch(A, a, T, njobs_cap, s)) return;
 #endif

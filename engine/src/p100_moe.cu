@@ -596,7 +596,7 @@ int q5k_v64_mode() {
 
 }  // namespace
 
-#if FNX_ARCH >= 61
+#if FNX_ARCH == 61
 // the P5000's f32 prompt expert kernel (p5000_pf_gemm.cuh): the f16 tiles below run FP16 at 1/64 of f32 on GP104
 bool p5000_pf_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, void* st);
 #endif
@@ -652,7 +652,7 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
 }
 
 void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, void* st) {
-#if FNX_ARCH >= 61
+#if FNX_ARCH == 61
     if (p5000_pf_moe(A, sa, jobs, njobs, njobs_cap, x, out, st)) return;   // FNX_P5000_PF=1
 #endif
     static const int mode = [] {
@@ -668,7 +668,7 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int 
 }  // namespace fnx
 
 #include "p100_moe_rows.cuh"
-#if FNX_ARCH >= 61
+#if FNX_ARCH == 61
 #include "p5000_pf_gemm.cuh"
 #include "p5000_rows.cuh"
 #endif
