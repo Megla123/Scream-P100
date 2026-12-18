@@ -358,6 +358,15 @@ struct PeerCtx {
     int* d_blocks_finished = nullptr;
 
     // Pinned staging for peer inputs
+    // Split output head (rows [out_row0, vocab) on the peer card, writes into main logits via P2P)
+    NcLinearWeight output_w;
+    __nv_bfloat16* d_out_a = nullptr;
+    __nv_bfloat16* d_out_scratch = nullptr;
+    float* d_out_logits = nullptr;
+    cudaEvent_t out_a_ev = nullptr;
+    cudaEvent_t out_done_ev = nullptr;
+    int out_row0 = 0;
+
     __nv_bfloat16* h_latent_in_bf16 = nullptr;
     const uint8_t** h_w1_ptrs = nullptr;
     const uint8_t** h_s1_ptrs = nullptr;
@@ -398,6 +407,8 @@ struct PeerCtx {
             for (void* p : allocs) cudaFree(p);
             allocs.clear();
             if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
+            if (out_a_ev) { cudaEventDestroy(out_a_ev); out_a_ev = nullptr; }
+            if (out_done_ev) { cudaEventDestroy(out_done_ev); out_done_ev = nullptr; }
             if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         }
         auto free_host = [](auto*& p) { if (p) { cudaFreeHost((void*)p); p = nullptr; } };
@@ -445,6 +456,9 @@ struct NcEngine::Impl {
     std::vector<GpuCtx> gpus;
     PeerCtx peer;
     bool peer_direct_signal = false;
+    bool split_output_head = false;
+    bool defer_output_split = false;
+    int out_row0 = 0;
     std::vector<BlockWeights> blocks;
     std::vector<GdpState> gdp_states;
     std::vector<DsaCache> dsa_caches;
@@ -647,6 +661,82 @@ struct NcEngine::Impl {
     }
 
     // Unified BF16 OR FP8-E4M3 block-32 linear loader!
+    bool load_output_split_gguf(GpuCtx& gl, PeerCtx& p, int vocab, int H, std::string& err) {
+        auto it = gguf.tensors.find("output.weight");
+        if (it == gguf.tensors.end() || it->second.type != GgmlType::Q8_0) {
+            err = "split output head requires Q8_0 output.weight"; return false;
+        }
+        const size_t raw_row = (size_t)(H / 32) * 34;
+        const size_t total = (size_t)vocab * raw_row;
+        std::vector<uint8_t> raw(total);
+        if (!gguf.read_raw("output.weight", raw.data(), total, err)) return false;
+        const int N0 = vocab / 2;
+        const int N1 = vocab - N0;
+        // main half
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        {
+            std::vector<uint8_t> packed((size_t)N0 * q8_packed_row_bytes((size_t)H));
+            repack_q8_rows(raw.data(), N0, H, packed.data());
+            gl.output_w = NcLinearWeight{};
+            gl.output_w.N = N0; gl.output_w.K = H; gl.output_w.stored_q8_0 = true;
+            gl.output_w.q8w = gl.dev_alloc<uint8_t>(packed.size(), err);
+            if (!gl.output_w.q8w) return false;
+            NC_CUDA_CHECK(cudaMemcpy(gl.output_w.q8w, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+        }
+        // peer half
+        NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
+        {
+            std::vector<uint8_t> packed((size_t)N1 * q8_packed_row_bytes((size_t)H));
+            repack_q8_rows(raw.data() + (size_t)N0 * raw_row, N1, H, packed.data());
+            p.output_w = NcLinearWeight{};
+            p.output_w.N = N1; p.output_w.K = H; p.output_w.stored_q8_0 = true;
+            p.output_w.q8w = p.dev_alloc<uint8_t>(packed.size(), err);
+            if (!p.output_w.q8w) return false;
+            NC_CUDA_CHECK(cudaMemcpy(p.output_w.q8w, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+            if (!(p.d_out_a = p.dev_alloc<__nv_bfloat16>((size_t)4 * H, err))) return false;
+            if (!(p.d_out_scratch = p.dev_alloc<__nv_bfloat16>(256u * 1024u, err))) return false;
+            if (!(p.d_out_logits = p.dev_alloc<float>((size_t)4 * N1, err))) return false;
+            NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+            NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.out_a_ev, cudaEventDisableTiming));
+            NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
+            NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.out_done_ev, cudaEventDisableTiming));
+            p.out_row0 = N0;
+        }
+        out_row0 = N0;
+        split_output_head = true;
+        return true;
+    }
+
+    // Launch output lm_head: main holds rows [0,out_row0), peer holds rows [out_row0,vocab).
+    // Peer reads the hidden rows over P2P and writes its logits columns into main's gl.d_logits via P2P;
+    // both halves run concurrently.
+    void output_head_f32(GpuCtx& gl, const __nv_bfloat16* A, int M, int H, int V) {
+        if (!split_output_head) {
+            nc_linear_f32(gl.cublas, A, gl.output_w, gl.d_logits, M, gl.d_fp8_deq, gl.stream);
+            return;
+        }
+        auto& p = peer;
+        cudaSetDevice(gl.dev_id);
+        cudaEventRecord(p.out_a_ev, gl.stream);
+        cudaSetDevice(p.dev_id);
+        cudaStreamWaitEvent(p.stream, p.out_a_ev, 0);
+        cudaMemcpyPeerAsync(p.d_out_a, p.dev_id, A, gl.dev_id,
+                            (size_t)M * H * sizeof(__nv_bfloat16), p.stream);
+        nc_q8w_linear_fast_f32_stride(p.d_out_a, p.output_w.q8w, p.d_out_logits,
+                                      M, p.output_w.N, H, p.output_w.N, p.stream, p.d_out_scratch);
+        cudaEventRecord(p.out_done_ev, p.stream);
+        cudaSetDevice(gl.dev_id);
+        nc_q8w_linear_fast_f32_stride(A, gl.output_w.q8w, gl.d_logits,
+                                      M, gl.output_w.N, H, V, gl.stream, gl.d_fp8_deq);
+        cudaStreamWaitEvent(gl.stream, p.out_done_ev, 0);
+        const int N1 = p.output_w.N;
+        for (int m = 0; m < M; ++m) {
+            cudaMemcpyPeerAsync(gl.d_logits + (size_t)m * V + out_row0, gl.dev_id,
+                                p.d_out_logits + (size_t)m * N1, p.dev_id,
+                                (size_t)N1 * sizeof(float), gl.stream);
+        }
+    }
+
     bool upload_linear(GpuCtx& g, const std::string& weight_name, int N, int K, NcLinearWeight& out, std::string& err) {
         out = NcLinearWeight{};
         out.N = N;
@@ -2616,7 +2706,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!impl_->upload_f32(gl, "wide_residual_readout.read_logit", 3, gl.d_readout_logit, err)) return false;
             if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
         }
-        if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err)) return false;
+        static const bool no_split_out = [] { const char* e = std::getenv("NC_NO_SPLIT_OUTPUT"); return e && *e && std::string(e) != "0"; }();
+        const bool want_split_output = opts.peer_device >= 0 && impl_->is_gguf && !no_split_out &&
+            impl_->gguf.is_q8_0("output.weight") && impl_->p100_q8_dense_on(gl);
+        impl_->defer_output_split = want_split_output;
+        if (!want_split_output) {
+            if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err)) return false;
+        }
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)4 * cfg_.vocab_size, err))) return false;
@@ -2766,6 +2862,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_latent_out_main, (void*)p.h_latent_out, 0));
         NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_done_flag_main, (void*)p.h_done_flag, 0));
 
+        // Enable P2P between the two P100s when available (output head + optional exchanges)
+        {
+            int can = 0;
+            cudaSetDevice(impl_->gpus[0].dev_id);
+            if (cudaDeviceCanAccessPeer(&can, impl_->gpus[0].dev_id, p.dev_id) == cudaSuccess && can) {
+                cudaDeviceEnablePeerAccess(p.dev_id, 0);
+                cudaGetLastError();
+            }
+            NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
+            can = 0;
+            if (cudaDeviceCanAccessPeer(&can, p.dev_id, impl_->gpus[0].dev_id) == cudaSuccess && can) {
+                cudaDeviceEnablePeerAccess(impl_->gpus[0].dev_id, 0);
+                cudaGetLastError();
+            }
+        }
+        if (impl_->defer_output_split) {
+            if (!impl_->load_output_split_gguf(impl_->gpus[0], p, cfg_.vocab_size, H, err)) return false;
+        }
         NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
         size_t p_free = 0, p_tot = 0;
         cudaMemGetInfo(&p_free, &p_tot);
@@ -3111,7 +3225,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
             if (need_full_logits || out_greedy_id != nullptr) {
                 pb(gl, 8);
-                nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
+                impl_->output_head_f32(gl, last_h, 1, H, cfg_.vocab_size);
                 pe(gl);
             }
 
@@ -3209,7 +3323,7 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
                             opts_.shortcut_overlap, opts_.promote_thresh, stats_);
         auto _d1 = std::chrono::steady_clock::now();
         cur_h = gl.d_final_h;
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
+        impl_->output_head_f32(gl, gl.d_final_h, 1, H, cfg_.vocab_size);
         nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
         int pred = 0;
         cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
@@ -3242,7 +3356,7 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
     auto _mver1 = std::chrono::steady_clock::now();
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-    nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream);
+    impl_->output_head_f32(gl, gl.d_final_h, Vlen, H, cfg_.vocab_size);
     for (int i = 0; i < Vlen; ++i) {
         nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
                       gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);

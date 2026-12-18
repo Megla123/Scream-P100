@@ -110,6 +110,8 @@ bool nc_q8w_linear_fast_bf16(const __nv_bfloat16* A, const uint8_t* W, __nv_bflo
                              int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);
 bool nc_q8w_linear_fast_f32(const __nv_bfloat16* A, const uint8_t* W, float* C,
                             int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);
+bool nc_q8w_linear_fast_f32_stride(const __nv_bfloat16* A, const uint8_t* W, float* C,
+                                   int M, int N, int K, int ldc, cudaStream_t stream, __nv_bfloat16* scratch);
 
 void nc_q8w_linear(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t* W,
                    __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);

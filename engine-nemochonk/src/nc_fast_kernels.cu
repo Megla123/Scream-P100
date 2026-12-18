@@ -298,7 +298,7 @@ __global__ void k_quant_act_q8_1(const __nv_bfloat16* __restrict__ A, int8_t* __
 template <typename OutT, int M, int R>
 __global__ __launch_bounds__(256)
 void k_q8_dense_fast(const int8_t* __restrict__ aq, const float* __restrict__ ad,
-                     const uint8_t* __restrict__ W, OutT* __restrict__ C, int N, int K) {
+                     const uint8_t* __restrict__ W, OutT* __restrict__ C, int N, int K, int ldc) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 8 + warp) * R;
     if (row0 >= N) return;
@@ -354,9 +354,9 @@ void k_q8_dense_fast(const int8_t* __restrict__ aq, const float* __restrict__ ad
             for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
             if (lane == 0) {
                 if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
-                    C[(size_t)m * N + row0 + r] = bf16_from_f32(v);
+                    C[(size_t)m * ldc + row0 + r] = bf16_from_f32(v);
                 } else {
-                    C[(size_t)m * N + row0 + r] = (OutT)v;
+                    C[(size_t)m * ldc + row0 + r] = (OutT)v;
                 }
             }
         }
@@ -365,20 +365,20 @@ void k_q8_dense_fast(const int8_t* __restrict__ aq, const float* __restrict__ ad
 
 template <typename OutT, int M>
 void launch_q8_dense_r(const int8_t* aq, const float* ad, const uint8_t* W, OutT* C,
-                       int N, int K, int rows_per_warp, cudaStream_t stream) {
+                       int N, int K, int ldc, int rows_per_warp, cudaStream_t stream) {
     const int block_rows = 8 * rows_per_warp;
     const int grid = (N + block_rows - 1) / block_rows;
     if (rows_per_warp == 1)
-        k_q8_dense_fast<OutT, M, 1><<<grid, 256, 0, stream>>>(aq, ad, W, C, N, K);
+        k_q8_dense_fast<OutT, M, 1><<<grid, 256, 0, stream>>>(aq, ad, W, C, N, K, ldc);
     else if (rows_per_warp == 2)
-        k_q8_dense_fast<OutT, M, 2><<<grid, 256, 0, stream>>>(aq, ad, W, C, N, K);
+        k_q8_dense_fast<OutT, M, 2><<<grid, 256, 0, stream>>>(aq, ad, W, C, N, K, ldc);
     else
-        k_q8_dense_fast<OutT, M, 4><<<grid, 256, 0, stream>>>(aq, ad, W, C, N, K);
+        k_q8_dense_fast<OutT, M, 4><<<grid, 256, 0, stream>>>(aq, ad, W, C, N, K, ldc);
 }
 
 template <typename OutT>
 void nc_q8w_linear_fast_impl(const __nv_bfloat16* A, const uint8_t* W, OutT* C,
-                             int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch) {
+                             int M, int N, int K, int ldc, cudaStream_t stream, __nv_bfloat16* scratch) {
     if (!scratch || M < 1 || M > 4 || (K & 31) != 0) return; // caller handles fallback
     int8_t* aq = reinterpret_cast<int8_t*>(scratch);
     size_t aq_bytes = ((size_t)M * (size_t)K + 15u) & ~size_t(15u);
@@ -387,11 +387,12 @@ void nc_q8w_linear_fast_impl(const __nv_bfloat16* A, const uint8_t* W, OutT* C,
     const int warps = M * nb;
     k_quant_act_q8_1<<<(warps + 7) / 8, 256, 0, stream>>>(A, aq, ad, M, K);
     const int rpw = (N >= 4096) ? 4 : 2;
+    const int l = (ldc > 0) ? ldc : N;
     switch (M) {
-        case 1: launch_q8_dense_r<OutT, 1>(aq, ad, W, C, N, K, rpw, stream); break;
-        case 2: launch_q8_dense_r<OutT, 2>(aq, ad, W, C, N, K, rpw, stream); break;
-        case 3: launch_q8_dense_r<OutT, 3>(aq, ad, W, C, N, K, rpw, stream); break;
-        case 4: launch_q8_dense_r<OutT, 4>(aq, ad, W, C, N, K, rpw, stream); break;
+        case 1: launch_q8_dense_r<OutT, 1>(aq, ad, W, C, N, K, l, rpw, stream); break;
+        case 2: launch_q8_dense_r<OutT, 2>(aq, ad, W, C, N, K, l, rpw, stream); break;
+        case 3: launch_q8_dense_r<OutT, 3>(aq, ad, W, C, N, K, l, rpw, stream); break;
+        case 4: launch_q8_dense_r<OutT, 4>(aq, ad, W, C, N, K, l, rpw, stream); break;
     }
 }
 
@@ -400,13 +401,13 @@ void nc_q8w_linear_fast_impl(const __nv_bfloat16* A, const uint8_t* W, OutT* C,
 bool nc_q8w_linear_fast_bf16(const __nv_bfloat16* A, const uint8_t* W, __nv_bfloat16* C,
                              int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch) {
     if (!scratch || M < 1 || M > 4 || (K & 31) != 0) return false;
-    nc_q8w_linear_fast_impl<__nv_bfloat16>(A, W, C, M, N, K, stream, scratch);
+    nc_q8w_linear_fast_impl<__nv_bfloat16>(A, W, C, M, N, K, N, stream, scratch);
     return true;
 }
 bool nc_q8w_linear_fast_f32(const __nv_bfloat16* A, const uint8_t* W, float* C,
                             int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch) {
     if (!scratch || M < 1 || M > 4 || (K & 31) != 0) return false;
-    nc_q8w_linear_fast_impl<float>(A, W, C, M, N, K, stream, scratch);
+    nc_q8w_linear_fast_impl<float>(A, W, C, M, N, K, N, stream, scratch);
     return true;
 }
 
@@ -559,6 +560,13 @@ void nc_gdp_recurrence_fast(const __nv_bfloat16* q, const __nv_bfloat16* k, cons
     k_gdp_recurrence_warp<DV_TILE><<<blocks, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out,
         T, n_heads, dv, n_hh, decay_lower_bound, ssm_hist);
+}
+
+bool nc_q8w_linear_fast_f32_stride(const __nv_bfloat16* A, const uint8_t* W, float* C,
+                                   int M, int N, int K, int ldc, cudaStream_t stream, __nv_bfloat16* scratch) {
+    if (!scratch || M < 1 || M > 4 || (K & 31) != 0) return false;
+    nc_q8w_linear_fast_impl<float>(A, W, C, M, N, K, ldc, stream, scratch);
+    return true;
 }
 
 }  // namespace strata::nemochonk

@@ -236,7 +236,8 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx512_ = nc_cpu_has_avx512();
     if (num_threads <= 0) {
         int hc = static_cast<int>(std::thread::hardware_concurrency());
-        num_threads_ = std::max(1, hc > 4 ? hc - 2 : hc);
+        // AVX-512 workloads run fastest on physical cores (no SMT contention); fall back to hc-2 for AVX2/scalar.
+        num_threads_ = use_avx512_ ? std::max(1, hc / 2) : std::max(1, hc > 4 ? hc - 2 : hc);
     } else {
         num_threads_ = std::max(1, num_threads);
     }

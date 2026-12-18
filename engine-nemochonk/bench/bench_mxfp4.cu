@@ -288,6 +288,29 @@ int main(int argc, char** argv) {
             printf("h2c        ngroups=%d cnt=%d T=%d: %.3f ms\n",ngroups,cnt,T,ms);
             cudaMemcpy(h2_acc.data(), dacc, h2_acc.size()*4, cudaMemcpyDeviceToHost);
             cudaEventDestroy(a); cudaEventDestroy(b);
+            // try alternate block sizes for cnt==1
+            if (cnt == 1) {
+                auto time_pair = [&](const char* nm, auto w1fn, auto w2fn) {
+                    cudaMemset(dacc, 0, (size_t)T*L*4);
+                    cudaEvent_t e1,e2; cudaEventCreate(&e1); cudaEventCreate(&e2);
+                    for(int i=0;i<3;++i){ w1fn(); w2fn(); }
+                    cudaDeviceSynchronize();
+                    cudaEventRecord(e1); for(int i=0;i<20;++i){ w1fn(); w2fn(); } cudaEventRecord(e2); cudaEventSynchronize(e2);
+                    float tm; cudaEventElapsedTime(&tm,e1,e2); tm/=20;
+                    printf("  %-10s ngroups=%d: %.3f ms\n", nm, ngroups, tm);
+                    cudaEventDestroy(e1); cudaEventDestroy(e2);
+                };
+                int w1s=1*(L/32)*34*2, w2s=1*(I/32)*34*2;
+                dim3 gg1((I+63)/64, ngroups), gg2((L+31)/32, ngroups);
+                time_pair("w1=512", [&]{ k_w1_h2c<512,1><<<gg1,512,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
+                                    [&]{ k_w2_h2c<512,1><<<gg2,512,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
+                dim3 g2b((L+15)/16, ngroups);
+                time_pair("w2=1024", [&]{ k_w1_h2c<512,1><<<gg1,512,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
+                                     [&]{ k_w2_h2c<1024,1><<<g2b,1024,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
+                dim3 g1b((I+15)/16, ngroups);
+                time_pair("w1=128", [&]{ k_w1_h2c<128,1><<<g1b,128,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
+                                    [&]{ k_w2_h2c<512,1><<<gg2,512,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
+            }
         }
     }
     // w1 and w2 individually for new kernels (40 groups count1)
