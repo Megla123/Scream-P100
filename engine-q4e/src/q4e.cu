@@ -3410,7 +3410,8 @@ struct Engine {
         uint8_t* h[2] = {};
         size_t off = 0, bytes = 0;   // its place in the pools, its size (a card's)
         long used = 0;               // the last park or bring back (the oldest goes first)
-        bool pin = false;            // never thrown out to make room (a decoding conversation parked for a moment)
+        bool pin = false;            // never thrown out to make room (a decoding conversation parked for a moment; read_through_slot0 clears it)
+        bool keep = false;           // pin='s prefix itself (Strata): never thrown out to make room either, and no read clears it
         bool prompt = false;         // a prompt as read (park_slot at_ckpt), not a whole conversation
     };
     std::vector<Parked> park;
@@ -3423,6 +3424,36 @@ struct Engine {
     // here must not turn parking off); Q4E_PARK_MIB wins when both are set (said once); neither: 4000 a card, as before
     static inline long cache_flag_mib = -1;
     static void set_cache_mib(long mib) { cache_flag_mib = mib; }
+    // the parked entry that should hold pin='s keep: a conversation that holds the prefix, a WHOLE one preferred over a
+    // prompt parked as read (at_ckpt) — the whole conversation is the durable artifact, the prompt form is its checkpoint
+    // alone and parks moments before the whole one — the shortest of them (-1: none holds the prefix, or pin= off)
+    int park_keep_target() const {
+        if (pin_prefix.empty()) return -1;
+        int best_whole = -1, best_prompt = -1;
+        for (size_t i = 0; i < park.size(); ++i) {
+            const std::vector<int>& t = park[i].toks;
+            if (t.size() < pin_prefix.size() || !std::equal(pin_prefix.begin(), pin_prefix.end(), t.begin())) continue;
+            int& best = park[i].prompt ? best_prompt : best_whole;
+            if (best < 0 || t.size() < park[(size_t) best].toks.size()) best = (int) i;
+        }
+        return best_whole >= 0 ? best_whole : best_prompt;
+    }
+    // pin=N (a request's hint, Strata's semantics): the first N tokens are a shared read-only prefix (a long document many
+    // short queries branch from). Strata's checkpoint at the boundary is what is kept, not every conversation that holds the
+    // prefix: exactly ONE parked entry is kept and the branches off it go out by age like any other conversation. The keep is
+    // taken at either of two moments — here, when pin= arrives and an entry already holds the prefix (park_keep_target), or
+    // in park_slot, when the first WHOLE conversation holding the prefix is parked and none is kept (the usual order: pin=
+    // arrives with the first branch, whose request is what parks the document's conversation). A later pin= with another
+    // prefix moves the keep to that prefix's entry; the same prefix again (the next branch) leaves it be
+    std::vector<int> pin_prefix;
+    void set_pin_prefix(const int* ids, int n) {
+        const std::vector<int> want(ids, ids + n);
+        if (want == pin_prefix) return;
+        pin_prefix = want;
+        for (Parked& p : park) p.keep = false;   // (keep is set only here and in park_slot, so clearing every one moves it, not read_through_slot0's pins)
+        const int t = park_keep_target();
+        if (t >= 0) park[(size_t) t].keep = true;
+    }
     static size_t park_cap() {
         static const size_t v = [] {
             const char* env = std::getenv("Q4E_PARK_MIB");
@@ -3473,7 +3504,9 @@ struct Engine {
         if (S.mKraw) f((void*) S.mKraw, (size_t) npos * IDX_D * 2, false, true);
         if (S.mKpool) f((void*) S.mKpool, (size_t) (npos / 4) * IDX_D * 2, false, false);
     }
-    // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest go to make room).
+    // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest unpinned and
+    // unkept go to make room — one that is pinned or kept stays, and with only those left the new one is not parked, said on
+    // stderr).
     // at_ckpt (slot 0): as it was at its checkpoint (ck_pos: a prompt read's last token but one; its rows up to there and the
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
     void park_slot(int s, bool at_ckpt = false) {
@@ -3505,8 +3538,9 @@ struct Engine {
         // no gap fits and the room is there in all, the pool is compacted (~0.15 ms a MB moved, a thread a card). When it is
         // not, out go first the older forms of this very conversation, a parked one that shares at least 90 % of itself with
         // it (an earlier turn's, which this one goes on from; or a branch that left it near its end), then the oldest. Never a
-        // pinned one, nor the one park_touch has just marked (a prompt goes on from it after this parking). A prompt parked as
-        // read (at_ckpt) is never an older form, only the oldest: when a reply does not come back as it was written (cut at
+        // pinned one, nor a kept one (pin='s prefix), nor the one park_touch has just marked (a prompt goes on from it after
+        // this parking). A prompt parked as read (at_ckpt) is never an older form, only the oldest: when a reply does not
+        // come back as it was written (cut at
         // the thinking budget and sent again with a wrap-up, a tool call written again in another form), the next prompt goes
         // on from the turn's prompt only, not from the whole conversation
         auto family = [&](const Parked& q) {
@@ -3518,7 +3552,8 @@ struct Engine {
         auto pick = [&](bool fam) {   // the oldest that may go (fam: of the older forms only); -1: none
             long o = -1;
             for (size_t i = 0; i < park.size(); ++i)
-                if (!park[i].pin && park[i].used != guard && (!fam || family(park[i])) && (o < 0 || park[i].used < park[(size_t) o].used))
+                if (!park[i].pin && !park[i].keep && park[i].used != guard &&
+                    (!fam || family(park[i])) && (o < 0 || park[i].used < park[(size_t) o].used))
                     o = (long) i;
             return o;
         };
@@ -3540,9 +3575,28 @@ struct Engine {
             park_used -= park[(size_t) o].bytes;
             park.erase(park.begin() + o);
         }
-        if (off == SIZE_MAX) return;
+        if (off == SIZE_MAX) {   // everything that could go is pinned or kept: the new one is not parked, none evicted
+            // (said only when a pinned or kept one is what stands in the way — with none, this is main's silent return)
+            const size_t kept_n =
+                (size_t) std::count_if(park.begin(), park.end(), [](const Parked& p) { return p.pin || p.keep; });
+            if (kept_n)
+                std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens, %.1f MB a card) not parked: the pool has no gap and "
+                                     "the %zu parked conversations left are pinned or kept\n",
+                             s, npos, bytes / 1e6, kept_n);
+            return;
+        }
         Parked p;
         p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt;
+        // The keep (pin='s prefix, Strata): the FIRST WHOLE conversation parked that holds the prefix takes it, when none is
+        // kept — the checkpoint at the boundary is pinned, the branches off it are not. pin= usually arrives before the
+        // document's conversation is parked (the first branch's request is what parks it), and set_pin_prefix then finds
+        // nothing to keep: this is where that conversation is kept. A prompt parked as read (at_ckpt) never claims it — the
+        // whole conversation is the durable artifact, and the prompt form parks moments before it. A branch parked later
+        // holds the prefix too but finds the keep taken.
+        if (!at_ckpt && !pin_prefix.empty() && h.size() >= pin_prefix.size() &&
+            std::equal(pin_prefix.begin(), pin_prefix.end(), h.begin()) &&
+            std::none_of(park.begin(), park.end(), [](const Parked& q) { return q.keep; }))
+            p.keep = true;
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             p.h[kc.c] = park_pool[kc.c] + off;
@@ -4335,6 +4389,7 @@ class Served : public ServeEngine {
     // the next read's pictures: the read gives them to the slot it reads in (prefill: engine slot 0, read_in_slot: its slot),
     // after the conversations moved; the rows go after the read
     void set_images(const std::vector<Image>& images) override { pimg = images; }
+    void set_pin_prefix(const int* ids, int n) override { en.set_pin_prefix(ids, n); }
     std::vector<Image> pimg;
     bool is_eos(int t) const override { return t == 248046 || t == 248044; }
     int max_window() const override { return TMAX; }
