@@ -571,11 +571,13 @@ struct NcEngine::Impl {
     }
 
     static bool gpu_expert_cache_on() {
-        static const bool off = [] {
-            const char* e = std::getenv("NC_LEGACY_CPU_EXPERTS");
+        // M1 prototype is opt-in until DMA overlap + dual-card expert-parallel land;
+        // default stays on the baseline CPU path for parity while developing.
+        static const bool on = [] {
+            const char* e = std::getenv("NC_GPU_EXPERT_CACHE");
             return e && *e && std::string(e) != "0";
         }();
-        return !off;
+        return on;
     }
     static bool host_arena_pinned() {
         static const bool off = [] {

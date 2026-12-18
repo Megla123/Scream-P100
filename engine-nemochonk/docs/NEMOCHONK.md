@@ -92,6 +92,11 @@ with a Scream-P100 architecture:
    and `run_gdp_mixer` to measure the exact hot spots before rewriting.
 3. Implement M1: all-host pinned expert arena + per-card expert-parallel pools and DMA copy
    path; keep current math/kernels initially, measure speedup; then swap kernels in M2.
+   - First prototype (`NC_GPU_EXPERT_CACHE=1`): all experts in pinned host RAM, decode misses
+     DMA-swapped into VRAM slots instead of CPU. Serialized copy on the compute stream gave
+     35.6 ms/call copies and 30.3 tok/s (was 49.8), because MTP T=4 verify has ~13% miss per
+     lookup and copies block compute. Next: dual-card expert split (both PCIe links + HBM) and
+     copy/compute overlap, then cache/prefetch tuning; flip it on by default once it wins.
 
 ## Notes
 - Current live service stays `strata-nemochonk.service` on :8082; rollback
