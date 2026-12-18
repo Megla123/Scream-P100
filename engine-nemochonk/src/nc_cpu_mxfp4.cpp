@@ -238,7 +238,7 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
         int hc = static_cast<int>(std::thread::hardware_concurrency());
         // AVX-512: ~70% of SMT threads was fastest on this box (14 on i9-9820X 10C/20T):
         // physical cores plus a few SMT threads hide memory latency without heavy AVX-512 throttling.
-        num_threads_ = use_avx512_ ? std::max(1, (hc * 7) / 10) : std::max(1, hc > 4 ? hc - 2 : hc);
+        num_threads_ = use_avx512_ ? std::max(1, (hc * 4) / 5) : std::max(1, hc > 4 ? hc - 2 : hc);
     } else {
         num_threads_ = std::max(1, num_threads);
     }
