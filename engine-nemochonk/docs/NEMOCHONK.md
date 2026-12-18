@@ -1,0 +1,102 @@
+# NemoChonk fast P100 engine — plan
+
+## Why
+Current live engine (`~/Projects/Strata-nemochonk`, Strata fork) is correct but carries
+Strata's generic execution model:
+
+| metric (2×P100, live config) | current Strata-nemochonk |
+|---|---:|
+| decode (MTP depth 3, live) | ~44–49 tok/s |
+| bench pp128 / tg64 (MTP 3) | 189 / 44 tok/s |
+| decode profile per call | 46.2 ms total — `moe_finish` 27.7 ms, `mix_gdp` 11.5 ms, `moe_begin` 2.2 ms, `mix_dsa` 1.8 ms, `dense` 1.7 ms |
+| VRAM experts | 7626 / 14848 (51.4%), 87% hit on bench prompt; misses run on CPU |
+| GPU use | blocks split 21/19 between cards → one card active per layer in decode |
+| prompt path | generic Q8→FP16 scratch/cuBLAS, ~189 tok/s |
+
+Scream-P100's engines reach Qwen4 35B-A3B at 155 tok/s fresh / 300+ edits / 1,800+ prompt
+tok/s by running **both cards on every layer (expert-parallel)**, keeping experts in a
+pinned-RAM cache with VRAM/CLOCK slots and DMA overlap, and using P100-specific decode and
+prompt kernels plus MTP + n-gram lookup drafts.
+
+## Strategy
+Create `engine-nemochonk` as a lean P100-native engine for Nano (Scream style, separate
+from Qwen4 engines). Reuse the proven NemoChonk model math/loader/tokenizer/server protocol
+from the current Strata fork as the **correctness oracle**, and replace the execution backend
+with a Scream-P100 architecture:
+
+1. **Two-card expert-parallel every layer**
+   - Dense/router/GDP/DSA work split across the two P100s where dimensions allow (output rows /
+     heads), small vectors exchanged through mapped pinned/peer memory; both cards execute every
+     layer so one card is never idle during decode.
+   - Routed experts partitioned across cards (balanced by route profile / hash so each token's
+     top-10 usually splits ~5/5). Both cards run their expert halves concurrently and sum the
+     latent contributions.
+   - P100 P2P works on this box (both cards P2P capable); exchange sum/partial hidden vectors
+     through mapped host/peer mailbox like Scream q4e/q35.
+
+2. **Pinned-RAM expert cache + async DMA (no CPU compute in the fast path)**
+   - Keep all routed experts in pinned host RAM (28×512 + MTP ≈ 48 GiB; box has 110 GiB) or
+     page-cache-backed file reads for low-RAM mode later.
+   - Per-card VRAM pools (uniform 3.344 MiB MXFP4 expert blobs) seeded with the route-profile
+     hottest experts; CLOCK/LRU eviction tuned like Scream (`FNX_CLOCK_K`), per-layer slots.
+   - Missing experts are copied host→VRAM with the copy engine (DMA), overlapped with
+     compute and next-layer prefetch; remove the CPU MXFP4 expert fallback from decode.
+   - Keep the optional exact CPU fallback only as a debug/low-VRAM mode.
+
+3. **P100-native kernels (sm_60)**
+   - **MXFP4 MoE experts**: rewrite around Scream's P100 row-kernel patterns (row-per-warp or
+     subwarp, vectorized `uint4` weight loads, activations in shared/L1, weights decoded once
+     and reused across window rows; fused gate/up + clamp-ReLU² + down for **M=1..4** decode
+     windows and a tiled prompt kernel for M=64..512). Avoid one-block-per-expert-row overhead
+     and repeated activation fetches.
+   - **Q8_0 dense** (already native in VMEM): retune GEMV for M=1..4 and add P100 prompt GEMM
+     tiles (no per-prefill Q8→FP16 full-matrix conversion); fuse projections where possible.
+     Consider pre-dequant dense Q8→FP16 at load where memory/layout allows.
+   - **GDP mixer** (currently 11.5 ms/call): fuse six projections / split, conv1d+SiLU,
+     Householder recurrence, o_norm+gate and wo into fewer P100 kernels; keep recurrent/conv
+     state on-card; CUDA graph the 32-layer loop.
+   - **DSA mixer** (1.8 ms/call): optimize MQA attention/indexer top-k for P100, keep KV/indexer
+     caches in VRAM, fuse q/k/v/norm/rope append.
+   - **Wide residual / RMSNorm / output head**: fuse read/write and head+argmax; 262k vocab Q8
+     output is a significant decode cost (~805 MB read/token).
+   - **Graphs**: capture decode windows by row count (MTP verify T=1..4/5, and lookup windows)
+     to remove ~hundreds of small launches per token.
+
+4. **Exact drafting**
+   - Keep MTP (`blk.40`, depth 3) drafted/verified in one window (already correct in baseline).
+   - Add prompt n-gram lookup drafting (Scream `lookup 15`, exact verified) — large edits win.
+   - Single conversation first; multi-chat/batching later if useful.
+
+5. **Server / parity / live switch**
+   - Speak the same Strata engine line protocol (`READY/PP/T/DONE/STOP`) so the existing
+     Strata v0.2.9 server + NemoChonk family/parser/tool calls/tokenizer stay unchanged; new
+     config/service points at `engine-nemochonk/build/scream-nc`.
+   - Parity harness: same prompts greedy vs `strata-nemochonk` (and llama.cpp PR #35028 as
+     independent oracle): first-token logits/argmax, greedy outputs, tool calls, streaming,
+     STOP. Target cos/argmax parity before live switch.
+   - Keep `strata-nemochonk.service` as rollback; switch only when faster and parity passes.
+
+## Milestones / targets
+| phase | work | target |
+|---|---|---|
+| **M0 (started)** | branch/scaffold, baseline profile + parity harness, design doc | baseline captured (46.2 ms/call, 44 tok/s, 189 pp) |
+| **M1** | expert-parallel both-card MoE + pinned RAM/VRAM cache + DMA, no CPU decode fallback | decode ≥ 80–90 tok/s; `moe_finish` halved; CPU path eliminated |
+| **M2** | P100 MXFP4 decode/prompt expert kernels, Q8 dense prompt GEMM, fused GDP/DSA, graphs | prefill ≥ 600 tok/s; decode ≥ 110 tok/s |
+| **M3** | MTP window + prompt lookup + output/head fusion + tuning | fresh ≥ 130–150 tok/s; edits ≥ 200 tok/s; prefill ≥ 800–1000 |
+| **M4** | parity harness, tool/stream/stop validation, new service/profile, live switch, docs | live fast engine with rollback |
+
+## First steps (in progress)
+1. Scaffold `engine-nemochonk/` in Scream-P100 (`feat/nemochonk` branch), copied baseline
+   as parity oracle, build as `scream-nc` for sm_60.
+2. Add sub-phase timing inside `finish_moe_routed` (GPU expert kernels vs CPU wait vs DMA/peer)
+   and `run_gdp_mixer` to measure the exact hot spots before rewriting.
+3. Implement M1: all-host pinned expert arena + per-card expert-parallel pools and DMA copy
+   path; keep current math/kernels initially, measure speedup; then swap kernels in M2.
+
+## Notes
+- Current live service stays `strata-nemochonk.service` on :8082; rollback
+  `strata-qwen-scream-q5.service` untouched.
+- Model files: `~/data/nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{1,2}-of-00002.gguf`;
+  tokenizer `~/.local/share/strata-nemochonk/tokenizer`; route profile
+  `~/.local/share/strata-nemochonk/route-profile.txt`.
+- Box: i9-9820X 10C/20T, 109.7 GiB RAM, P100 #1 x8 `18:00.0`, P100 #2 x16 `65:00.0`, P2P OK.
