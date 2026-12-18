@@ -183,163 +183,7 @@ void launch_fast(const __nv_bfloat16* lat, const GpuExpertGroup* d_groups, int n
 
 static float e8m0_host(uint8_t e){ uint32_t u=(uint32_t)e<<23; float f; memcpy(&f,&u,4); return f; }
 
-int main(int argc, char** argv) {
-    int ngroups = argc > 1 ? atoi(argv[1]) : 40;
-    int cnt = argc > 2 ? atoi(argv[2]) : 1;
-    int T = argc > 3 ? atoi(argv[3]) : 4;
-    const int L = 768, I = 4096, E = 64;
-    std::mt19937 rng(123);
-    const size_t w1p = (size_t)I * (L/2), w1s = (size_t)I * (L/32);
-    const size_t w2p = (size_t)L * (I/2), w2s = (size_t)L * (I/32);
-    const size_t eb = w1p + w1s + w2p + w2s;
-    std::vector<uint8_t> host((size_t)E * eb);
-    for (size_t i = 0; i < host.size(); ++i) host[i] = (uint8_t)(rng() & 0xFF);
-    // tame scales: positions in each row scale arrays set ~120..126
-    for (int e = 0; e < E; ++e) {
-        uint8_t* b = host.data() + (size_t)e * eb;
-        for (size_t i = 0; i < w1s; ++i) b[w1p + i] = (uint8_t)(120 + (rng() & 3));
-        for (size_t i = 0; i < w2s; ++i) b[w1p + w1s + w2p + i] = (uint8_t)(120 + (rng() & 3));
-    }
-    std::vector<__nv_bfloat16> hlat((size_t)T * L);
-    for (auto& v : hlat) v = __float2bfloat16((float)((int)(rng()%1000)-500) / 4000.0f);
-    std::vector<GpuExpertGroup> hg((size_t)ngroups);
-    std::vector<int32_t> htok((size_t)ngroups * cnt);
-    std::vector<float> hwt((size_t)ngroups * cnt, 1.0f);
-    for (int g = 0; g < ngroups; ++g) {
-        hg[g].w1_packed = nullptr; // fill below with device ptrs
-        hg[g].w1_scale = nullptr; hg[g].w2_packed = nullptr; hg[g].w2_scale = nullptr;
-        hg[g].tok_offset = g * cnt; hg[g].count = cnt;
-        for (int j = 0; j < cnt; ++j) htok[(size_t)g*cnt+j] = (g * 7 + j) % T;
-    }
-    uint8_t* dW = nullptr;
-    cudaMalloc(&dW, host.size());
-    cudaMemcpy(dW, host.data(), host.size(), cudaMemcpyHostToDevice);
-    for (int g = 0; g < ngroups; ++g) {
-        uint8_t* b = dW + (size_t)(g % E) * eb;
-        hg[g].w1_packed = b; hg[g].w1_scale = b + w1p;
-        hg[g].w2_packed = b + w1p + w1s; hg[g].w2_scale = b + w1p + w1s + w2p;
-    }
-    GpuExpertGroup* dgrp; int32_t* dtok; float* dwt;
-    cudaMalloc(&dgrp, hg.size()*sizeof(GpuExpertGroup));
-    cudaMalloc(&dtok, htok.size()*4); cudaMalloc(&dwt, hwt.size()*4);
-    cudaMemcpy(dgrp, hg.data(), hg.size()*sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
-    cudaMemcpy(dtok, htok.data(), htok.size()*4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwt, hwt.data(), hwt.size()*4, cudaMemcpyHostToDevice);
-    __nv_bfloat16 *dlat, *dinter; float* dacc;
-    cudaMalloc(&dlat, hlat.size()*2); cudaMalloc(&dinter, (size_t)T * 10 * I * 2);
-    // inter_scratch indexed by task offset up to T*K=40 or cnt*ngroups
-    size_t max_tasks = (size_t)std::max(ngroups * cnt, T * 10) + 8;
-    cudaMalloc(&dinter, max_tasks * I * 2);
-    cudaMalloc(&dacc, (size_t)T * L * 4);
-    cudaMemcpy(dlat, hlat.data(), hlat.size()*2, cudaMemcpyHostToDevice);
-    cudaMemset(dacc, 0, (size_t)T*L*4);
 
-    // reference old grouped
-    std::vector<float> ref_acc((size_t)T*L), new_acc((size_t)T*L);
-    auto bench = [&](const char* name, bool use_new){
-        cudaMemset(dacc, 0, (size_t)T*L*4);
-        cudaEvent_t a,b; cudaEventCreate(&a); cudaEventCreate(&b);
-        for(int i=0;i<3;++i){
-            if(use_new) launch_fast(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
-            else nc_mxfp4_experts_gpu_grouped(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
-        }
-        cudaDeviceSynchronize();
-        cudaEventRecord(a);
-        const int iters=20;
-        for(int i=0;i<iters;++i){
-            if(use_new) launch_fast(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
-            else nc_mxfp4_experts_gpu_grouped(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
-        }
-        cudaEventRecord(b); cudaEventSynchronize(b);
-        float ms; cudaEventElapsedTime(&ms,a,b);
-        ms/=iters;
-        double wbytes=(double)ngroups*eb;
-        printf("%-10s ngroups=%d cnt=%d T=%d: %.3f ms  (%.1f GB/s effective weight)\n",name,ngroups,cnt,T,ms,wbytes/ms/1e6);
-        cudaEventDestroy(a); cudaEventDestroy(b);
-        std::vector<float> out((size_t)T*L);
-        cudaMemcpy(out.data(), dacc, out.size()*4, cudaMemcpyDeviceToHost);
-        return out;
-    };
-    ref_acc = bench("old", false);
-    new_acc = bench("new", true);
-    // h2 timing & parity
-    std::vector<float> h2_acc((size_t)T*L);
-    {
-        cudaMemset(dacc, 0, (size_t)T*L*4);
-        cudaEvent_t a,b; cudaEventCreate(&a); cudaEventCreate(&b);
-        for(int i=0;i<3;++i) launch_h2(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,0);
-        cudaDeviceSynchronize();
-        cudaEventRecord(a);
-        for(int i=0;i<20;++i) launch_h2(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,0);
-        cudaEventRecord(b); cudaEventSynchronize(b);
-        float ms; cudaEventElapsedTime(&ms,a,b); ms/=20;
-        printf("h2         ngroups=%d cnt=%d T=%d: %.3f ms\n",ngroups,cnt,T,ms);
-        cudaMemcpy(h2_acc.data(), dacc, h2_acc.size()*4, cudaMemcpyDeviceToHost);
-        cudaEventDestroy(a); cudaEventDestroy(b);
-        if (cnt == 1 || cnt == 4) {
-            cudaMemset(dacc, 0, (size_t)T*L*4);
-            cudaEventCreate(&a); cudaEventCreate(&b);
-            for(int i=0;i<3;++i) launch_h2c(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,cnt,0);
-            cudaDeviceSynchronize();
-            cudaEventRecord(a);
-            for(int i=0;i<20;++i) launch_h2c(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,cnt,0);
-            cudaEventRecord(b); cudaEventSynchronize(b);
-            cudaEventElapsedTime(&ms,a,b); ms/=20;
-            printf("h2c        ngroups=%d cnt=%d T=%d: %.3f ms\n",ngroups,cnt,T,ms);
-            cudaMemcpy(h2_acc.data(), dacc, h2_acc.size()*4, cudaMemcpyDeviceToHost);
-            cudaEventDestroy(a); cudaEventDestroy(b);
-            // try alternate block sizes for cnt==1
-            if (cnt == 1) {
-                auto time_pair = [&](const char* nm, auto w1fn, auto w2fn) {
-                    cudaMemset(dacc, 0, (size_t)T*L*4);
-                    cudaEvent_t e1,e2; cudaEventCreate(&e1); cudaEventCreate(&e2);
-                    for(int i=0;i<3;++i){ w1fn(); w2fn(); }
-                    cudaDeviceSynchronize();
-                    cudaEventRecord(e1); for(int i=0;i<20;++i){ w1fn(); w2fn(); } cudaEventRecord(e2); cudaEventSynchronize(e2);
-                    float tm; cudaEventElapsedTime(&tm,e1,e2); tm/=20;
-                    printf("  %-10s ngroups=%d: %.3f ms\n", nm, ngroups, tm);
-                    cudaEventDestroy(e1); cudaEventDestroy(e2);
-                };
-                int w1s=1*(L/32)*34*2, w2s=1*(I/32)*34*2;
-                dim3 gg1((I+63)/64, ngroups), gg2((L+31)/32, ngroups);
-                time_pair("w1=512", [&]{ k_w1_h2c<512,1><<<gg1,512,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
-                                    [&]{ k_w2_h2c<512,1><<<gg2,512,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
-                dim3 g2b((L+15)/16, ngroups);
-                time_pair("w2=1024", [&]{ k_w1_h2c<512,1><<<gg1,512,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
-                                     [&]{ k_w2_h2c<1024,1><<<g2b,1024,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
-                dim3 g1b((I+15)/16, ngroups);
-                time_pair("w1=128", [&]{ k_w1_h2c<128,1><<<g1b,128,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
-                                    [&]{ k_w2_h2c<512,1><<<gg2,512,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
-            }
-        }
-    }
-    // w1 and w2 individually for new kernels (40 groups count1)
-    {
-        auto time_it=[&](auto fn, const char* nm){
-            cudaEvent_t a,b; cudaEventCreate(&a); cudaEventCreate(&b);
-            fn(); cudaDeviceSynchronize();
-            cudaEventRecord(a); for(int i=0;i<20;++i) fn(); cudaEventRecord(b); cudaEventSynchronize(b);
-            float ms; cudaEventElapsedTime(&ms,a,b); ms/=20;
-            printf("  part %-8s %.3f ms\n", nm, ms); cudaEventDestroy(a); cudaEventDestroy(b);
-        };
-        int w1sm=4*(L/32)*34*2, w2sm=4*(I/32)*34*2;
-        dim3 g1((I+31)/32, ngroups), g2((L+15)/16, ngroups);
-        time_it([&]{ k_w1_fast<256><<<g1,256,w1sm,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); }, "w1");
-        time_it([&]{ k_w2_fast<512><<<g2,512,w2sm,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); }, "w2");
-        // pure read bandwidth over same number of bytes: ngroups*eb (approx, all weights)
-        uint4* dummy=nullptr; float* dout=nullptr; cudaMalloc(&dout,4);
-        size_t bytes=(size_t)ngroups*eb;
-        time_it([&]{ k_bw_test<<<256,256,0,0>>>(dW,nullptr,dout,bytes/16); }, "pure_bw");
-        cudaFree(dout);
-    }
-    double dot=0,na=0,nb=0,md=0;
-    for(size_t i=0;i<ref_acc.size();++i){dot+=ref_acc[i]*new_acc[i];na+=ref_acc[i]*ref_acc[i];nb+=new_acc[i]*new_acc[i];md=fmax(md,fabs(ref_acc[i]-new_acc[i]));}
-    printf("parity new cos=%.7f max_abs=%g\n", dot/std::sqrt(na*nb+1e-30), md);
-    dot=na=nb=md=0;
-    for(size_t i=0;i<ref_acc.size();++i){dot+=ref_acc[i]*h2_acc[i];na+=ref_acc[i]*ref_acc[i];nb+=h2_acc[i]*h2_acc[i];md=fmax(md,fabs(ref_acc[i]-h2_acc[i]));}
-    printf("parity h2  cos=%.7f max_abs=%g\n", dot/std::sqrt(na*nb+1e-30), md);
-    return 0;
-}
 
 // ---- half2 LUT variant ----
 __device__ __forceinline__ __half e2m1_h(int nib) {
@@ -699,4 +543,162 @@ void launch_h2c(const __nv_bfloat16* lat, const GpuExpertGroup* d_groups, int n_
         dim3 g2((L + 15) / 16, n_groups);
         k_w2_h2c<512,4><<<g2, 512, w2_smem, st>>>(inter, d_groups, d_tok, d_wt, accum, L, I);
     }
+}
+
+int main(int argc, char** argv) {
+    int ngroups = argc > 1 ? atoi(argv[1]) : 40;
+    int cnt = argc > 2 ? atoi(argv[2]) : 1;
+    int T = argc > 3 ? atoi(argv[3]) : 4;
+    const int L = 768, I = 4096, E = 64;
+    std::mt19937 rng(123);
+    const size_t w1p = (size_t)I * (L/2), w1s = (size_t)I * (L/32);
+    const size_t w2p = (size_t)L * (I/2), w2s = (size_t)L * (I/32);
+    const size_t eb = w1p + w1s + w2p + w2s;
+    std::vector<uint8_t> host((size_t)E * eb);
+    for (size_t i = 0; i < host.size(); ++i) host[i] = (uint8_t)(rng() & 0xFF);
+    // tame scales: positions in each row scale arrays set ~120..126
+    for (int e = 0; e < E; ++e) {
+        uint8_t* b = host.data() + (size_t)e * eb;
+        for (size_t i = 0; i < w1s; ++i) b[w1p + i] = (uint8_t)(120 + (rng() & 3));
+        for (size_t i = 0; i < w2s; ++i) b[w1p + w1s + w2p + i] = (uint8_t)(120 + (rng() & 3));
+    }
+    std::vector<__nv_bfloat16> hlat((size_t)T * L);
+    for (auto& v : hlat) v = __float2bfloat16((float)((int)(rng()%1000)-500) / 4000.0f);
+    std::vector<GpuExpertGroup> hg((size_t)ngroups);
+    std::vector<int32_t> htok((size_t)ngroups * cnt);
+    std::vector<float> hwt((size_t)ngroups * cnt, 1.0f);
+    for (int g = 0; g < ngroups; ++g) {
+        hg[g].w1_packed = nullptr; // fill below with device ptrs
+        hg[g].w1_scale = nullptr; hg[g].w2_packed = nullptr; hg[g].w2_scale = nullptr;
+        hg[g].tok_offset = g * cnt; hg[g].count = cnt;
+        for (int j = 0; j < cnt; ++j) htok[(size_t)g*cnt+j] = (g * 7 + j) % T;
+    }
+    uint8_t* dW = nullptr;
+    cudaMalloc(&dW, host.size());
+    cudaMemcpy(dW, host.data(), host.size(), cudaMemcpyHostToDevice);
+    for (int g = 0; g < ngroups; ++g) {
+        uint8_t* b = dW + (size_t)(g % E) * eb;
+        hg[g].w1_packed = b; hg[g].w1_scale = b + w1p;
+        hg[g].w2_packed = b + w1p + w1s; hg[g].w2_scale = b + w1p + w1s + w2p;
+    }
+    GpuExpertGroup* dgrp; int32_t* dtok; float* dwt;
+    cudaMalloc(&dgrp, hg.size()*sizeof(GpuExpertGroup));
+    cudaMalloc(&dtok, htok.size()*4); cudaMalloc(&dwt, hwt.size()*4);
+    cudaMemcpy(dgrp, hg.data(), hg.size()*sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaMemcpy(dtok, htok.data(), htok.size()*4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dwt, hwt.data(), hwt.size()*4, cudaMemcpyHostToDevice);
+    __nv_bfloat16 *dlat, *dinter; float* dacc;
+    cudaMalloc(&dlat, hlat.size()*2); cudaMalloc(&dinter, (size_t)T * 10 * I * 2);
+    // inter_scratch indexed by task offset up to T*K=40 or cnt*ngroups
+    size_t max_tasks = (size_t)std::max(ngroups * cnt, T * 10) + 8;
+    cudaMalloc(&dinter, max_tasks * I * 2);
+    cudaMalloc(&dacc, (size_t)T * L * 4);
+    cudaMemcpy(dlat, hlat.data(), hlat.size()*2, cudaMemcpyHostToDevice);
+    cudaMemset(dacc, 0, (size_t)T*L*4);
+
+    // reference old grouped
+    std::vector<float> ref_acc((size_t)T*L), new_acc((size_t)T*L);
+    auto bench = [&](const char* name, bool use_new){
+        cudaMemset(dacc, 0, (size_t)T*L*4);
+        cudaEvent_t a,b; cudaEventCreate(&a); cudaEventCreate(&b);
+        for(int i=0;i<3;++i){
+            if(use_new) launch_fast(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
+            else nc_mxfp4_experts_gpu_grouped(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
+        }
+        cudaDeviceSynchronize();
+        cudaEventRecord(a);
+        const int iters=20;
+        for(int i=0;i<iters;++i){
+            if(use_new) launch_fast(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
+            else nc_mxfp4_experts_gpu_grouped(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.0f,0);
+        }
+        cudaEventRecord(b); cudaEventSynchronize(b);
+        float ms; cudaEventElapsedTime(&ms,a,b);
+        ms/=iters;
+        double wbytes=(double)ngroups*eb;
+        printf("%-10s ngroups=%d cnt=%d T=%d: %.3f ms  (%.1f GB/s effective weight)\n",name,ngroups,cnt,T,ms,wbytes/ms/1e6);
+        cudaEventDestroy(a); cudaEventDestroy(b);
+        std::vector<float> out((size_t)T*L);
+        cudaMemcpy(out.data(), dacc, out.size()*4, cudaMemcpyDeviceToHost);
+        return out;
+    };
+    ref_acc = bench("old", false);
+    new_acc = bench("new", true);
+    // h2 timing & parity
+    std::vector<float> h2_acc((size_t)T*L);
+    {
+        cudaMemset(dacc, 0, (size_t)T*L*4);
+        cudaEvent_t a,b; cudaEventCreate(&a); cudaEventCreate(&b);
+        for(int i=0;i<3;++i) launch_h2(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,0);
+        cudaDeviceSynchronize();
+        cudaEventRecord(a);
+        for(int i=0;i<20;++i) launch_h2(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,0);
+        cudaEventRecord(b); cudaEventSynchronize(b);
+        float ms; cudaEventElapsedTime(&ms,a,b); ms/=20;
+        printf("h2         ngroups=%d cnt=%d T=%d: %.3f ms\n",ngroups,cnt,T,ms);
+        cudaMemcpy(h2_acc.data(), dacc, h2_acc.size()*4, cudaMemcpyDeviceToHost);
+        cudaEventDestroy(a); cudaEventDestroy(b);
+        if (cnt == 1 || cnt == 4) {
+            cudaMemset(dacc, 0, (size_t)T*L*4);
+            cudaEventCreate(&a); cudaEventCreate(&b);
+            for(int i=0;i<3;++i) launch_h2c(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,cnt,0);
+            cudaDeviceSynchronize();
+            cudaEventRecord(a);
+            for(int i=0;i<20;++i) launch_h2c(dlat,dgrp,ngroups,dtok,dwt,dinter,dacc,L,I,16.f,cnt,0);
+            cudaEventRecord(b); cudaEventSynchronize(b);
+            cudaEventElapsedTime(&ms,a,b); ms/=20;
+            printf("h2c        ngroups=%d cnt=%d T=%d: %.3f ms\n",ngroups,cnt,T,ms);
+            cudaMemcpy(h2_acc.data(), dacc, h2_acc.size()*4, cudaMemcpyDeviceToHost);
+            cudaEventDestroy(a); cudaEventDestroy(b);
+            // try alternate block sizes for cnt==1
+            if (cnt == 1) {
+                auto time_pair = [&](const char* nm, auto w1fn, auto w2fn) {
+                    cudaMemset(dacc, 0, (size_t)T*L*4);
+                    cudaEvent_t e1,e2; cudaEventCreate(&e1); cudaEventCreate(&e2);
+                    for(int i=0;i<3;++i){ w1fn(); w2fn(); }
+                    cudaDeviceSynchronize();
+                    cudaEventRecord(e1); for(int i=0;i<20;++i){ w1fn(); w2fn(); } cudaEventRecord(e2); cudaEventSynchronize(e2);
+                    float tm; cudaEventElapsedTime(&tm,e1,e2); tm/=20;
+                    printf("  %-10s ngroups=%d: %.3f ms\n", nm, ngroups, tm);
+                    cudaEventDestroy(e1); cudaEventDestroy(e2);
+                };
+                int w1s=1*(L/32)*34*2, w2s=1*(I/32)*34*2;
+                dim3 gg1((I+63)/64, ngroups), gg2((L+31)/32, ngroups);
+                time_pair("w1=512", [&]{ k_w1_h2c<512,1><<<gg1,512,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
+                                    [&]{ k_w2_h2c<512,1><<<gg2,512,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
+                dim3 g2b((L+15)/16, ngroups);
+                time_pair("w2=1024", [&]{ k_w1_h2c<512,1><<<gg1,512,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
+                                     [&]{ k_w2_h2c<1024,1><<<g2b,1024,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
+                dim3 g1b((I+15)/16, ngroups);
+                time_pair("w1=128", [&]{ k_w1_h2c<128,1><<<g1b,128,w1s,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); },
+                                    [&]{ k_w2_h2c<512,1><<<gg2,512,w2s,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); });
+            }
+        }
+    }
+    // w1 and w2 individually for new kernels (40 groups count1)
+    {
+        auto time_it=[&](auto fn, const char* nm){
+            cudaEvent_t a,b; cudaEventCreate(&a); cudaEventCreate(&b);
+            fn(); cudaDeviceSynchronize();
+            cudaEventRecord(a); for(int i=0;i<20;++i) fn(); cudaEventRecord(b); cudaEventSynchronize(b);
+            float ms; cudaEventElapsedTime(&ms,a,b); ms/=20;
+            printf("  part %-8s %.3f ms\n", nm, ms); cudaEventDestroy(a); cudaEventDestroy(b);
+        };
+        int w1sm=4*(L/32)*34*2, w2sm=4*(I/32)*34*2;
+        dim3 g1((I+31)/32, ngroups), g2((L+15)/16, ngroups);
+        time_it([&]{ k_w1_fast<256><<<g1,256,w1sm,0>>>(dlat,dgrp,dtok,dinter,I,L,16.f,1.f/16.f); }, "w1");
+        time_it([&]{ k_w2_fast<512><<<g2,512,w2sm,0>>>(dinter,dgrp,dtok,dwt,dacc,L,I); }, "w2");
+        // pure read bandwidth over same number of bytes: ngroups*eb (approx, all weights)
+        uint4* dummy=nullptr; float* dout=nullptr; cudaMalloc(&dout,4);
+        size_t bytes=(size_t)ngroups*eb;
+        time_it([&]{ k_bw_test<<<256,256,0,0>>>(dW,nullptr,dout,bytes/16); }, "pure_bw");
+        cudaFree(dout);
+    }
+    double dot=0,na=0,nb=0,md=0;
+    for(size_t i=0;i<ref_acc.size();++i){dot+=ref_acc[i]*new_acc[i];na+=ref_acc[i]*ref_acc[i];nb+=new_acc[i]*new_acc[i];md=fmax(md,fabs(ref_acc[i]-new_acc[i]));}
+    printf("parity new cos=%.7f max_abs=%g\n", dot/std::sqrt(na*nb+1e-30), md);
+    dot=na=nb=md=0;
+    for(size_t i=0;i<ref_acc.size();++i){dot+=ref_acc[i]*h2_acc[i];na+=ref_acc[i]*ref_acc[i];nb+=h2_acc[i]*h2_acc[i];md=fmax(md,fabs(ref_acc[i]-h2_acc[i]));}
+    printf("parity h2  cos=%.7f max_abs=%g\n", dot/std::sqrt(na*nb+1e-30), md);
+    return 0;
 }

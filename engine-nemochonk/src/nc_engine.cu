@@ -194,6 +194,7 @@ struct GpuCtx {
     std::string dev_name;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
+    cudaEvent_t moe_ev = nullptr;
     cublasHandle_t cublas = nullptr;
     std::vector<void*> allocs;
 
@@ -332,6 +333,7 @@ struct GpuCtx {
         for (auto& e : prof_end) if (e) cudaEventDestroy(e);
         prof_beg.clear(); prof_end.clear(); prof_cat.clear(); prof_n = 0;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        if (moe_ev) { cudaEventDestroy(moe_ev); moe_ev = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -366,6 +368,15 @@ struct PeerCtx {
     cudaEvent_t out_a_ev = nullptr;
     cudaEvent_t out_done_ev = nullptr;
     int out_row0 = 0;
+
+    // Split GDP fused input projection (decode only): peer holds rows [gdp_n0, totalN)
+    std::vector<NcLinearWeight> gdp_w_fused;
+    __nv_bfloat16* d_gdp_in = nullptr;
+    __nv_bfloat16* d_gdp_part = nullptr;
+    __nv_bfloat16* d_gdp_scratch = nullptr;
+    cudaEvent_t gdp_a_ev = nullptr;
+    cudaEvent_t gdp_done_ev = nullptr;
+    int gdp_n0 = 0, gdp_n1 = 0;
 
     __nv_bfloat16* h_latent_in_bf16 = nullptr;
     const uint8_t** h_w1_ptrs = nullptr;
@@ -409,6 +420,8 @@ struct PeerCtx {
             if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
             if (out_a_ev) { cudaEventDestroy(out_a_ev); out_a_ev = nullptr; }
             if (out_done_ev) { cudaEventDestroy(out_done_ev); out_done_ev = nullptr; }
+            if (gdp_a_ev) { cudaEventDestroy(gdp_a_ev); gdp_a_ev = nullptr; }
+            if (gdp_done_ev) { cudaEventDestroy(gdp_done_ev); gdp_done_ev = nullptr; }
             if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         }
         auto free_host = [](auto*& p) { if (p) { cudaFreeHost((void*)p); p = nullptr; } };
@@ -458,7 +471,11 @@ struct NcEngine::Impl {
     bool peer_direct_signal = false;
     bool split_output_head = false;
     bool defer_output_split = false;
+    bool split_gdp_decode = false;
     int out_row0 = 0;
+    std::vector<std::vector<uint8_t>> deferred_gdp_peer;
+    int cfg_gdp_total_N = 0;
+    int impl_gpus0_dev_id = -1;
     std::vector<BlockWeights> blocks;
     std::vector<GdpState> gdp_states;
     std::vector<DsaCache> dsa_caches;
@@ -704,6 +721,45 @@ struct NcEngine::Impl {
         }
         out_row0 = N0;
         split_output_head = true;
+        return true;
+    }
+
+    bool upload_deferred_gdp_peer(PeerCtx& p, int Tmax, int H, std::string& err) {
+        if (deferred_gdp_peer.empty()) return true;
+        const int nlayers = (int)deferred_gdp_peer.size();
+        int totalN = 0;
+        // all GDP layers share the same fused width
+        int any = -1;
+        for (int i = 0; i < nlayers; ++i) if (!deferred_gdp_peer[(size_t)i].empty()) { any = i; break; }
+        if (any < 0) return true;
+        const int qdim = cfg_gdp_total_N;
+        totalN = qdim;
+        const int N0 = totalN / 2;
+        const int N1 = totalN - N0;
+        NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
+        p.gdp_w_fused.resize((size_t)nlayers);
+        for (int i = 0; i < nlayers; ++i) {
+            auto& bytes = deferred_gdp_peer[(size_t)i];
+            if (bytes.empty()) { err = "missing deferred GDP peer weights"; return false; }
+            p.gdp_w_fused[(size_t)i] = NcLinearWeight{};
+            p.gdp_w_fused[(size_t)i].N = N1;
+            p.gdp_w_fused[(size_t)i].K = H;
+            p.gdp_w_fused[(size_t)i].stored_q8_0 = true;
+            p.gdp_w_fused[(size_t)i].q8w = p.dev_alloc<uint8_t>(bytes.size(), err);
+            if (!p.gdp_w_fused[(size_t)i].q8w) return false;
+            NC_CUDA_CHECK(cudaMemcpy(p.gdp_w_fused[(size_t)i].q8w, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+        }
+        if (!(p.d_gdp_in = p.dev_alloc<__nv_bfloat16>((size_t)4 * H, err))) return false;
+        if (!(p.d_gdp_part = p.dev_alloc<__nv_bfloat16>((size_t)4 * N1, err))) return false;
+        if (!(p.d_gdp_scratch = p.dev_alloc<__nv_bfloat16>(256u * 1024u, err))) return false;
+        NC_CUDA_CHECK(cudaSetDevice(impl_gpus0_dev_id));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.gdp_a_ev, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.gdp_done_ev, cudaEventDisableTiming));
+        p.gdp_n0 = N0; p.gdp_n1 = N1;
+        split_gdp_decode = true;
+        deferred_gdp_peer.clear();
+        deferred_gdp_peer.shrink_to_fit();
         return true;
     }
 
@@ -1410,7 +1466,7 @@ struct NcEngine::Impl {
     }
 
     void run_gdp_mixer(GpuCtx& g, const GdpWeights& w, GdpState& st, const NcConfig& cfg,
-                       const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int T) {
+                       const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int T, int gdp_idx) {
         const int dq = cfg.gdp_q_dim();
         const int dk = cfg.gdp_k_dim();
         const int dv = cfg.gdp_v_dim();
@@ -1426,7 +1482,34 @@ struct NcEngine::Impl {
         const __nv_bfloat16* p_b = g.d_gdp_beta;
 
         if (w.has_fused_in) {
-            nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream);
+            bool split_ok = split_gdp_decode && T <= 4 && peer.active() && gdp_idx >= 0 &&
+                            gdp_idx < (int)peer.gdp_w_fused.size() && w.w_fused_in.stored_q8_0;
+            if (split_ok) {
+                auto& p = peer;
+                const int totalN = w.w_fused_in.N;
+                const int N0 = p.gdp_n0, N1 = p.gdp_n1;
+                const int Hdim = cfg.dim;
+                cudaSetDevice(g.dev_id);
+                cudaEventRecord(p.gdp_a_ev, g.stream);
+                cudaSetDevice(p.dev_id);
+                cudaStreamWaitEvent(p.stream, p.gdp_a_ev, 0);
+                cudaMemcpyPeerAsync(p.d_gdp_in, p.dev_id, x_in, g.dev_id,
+                                    (size_t)T * Hdim * sizeof(__nv_bfloat16), p.stream);
+                nc_q8w_linear_fast_bf16_stride(p.d_gdp_in, p.gdp_w_fused[(size_t)gdp_idx].q8w,
+                                               p.d_gdp_part, T, N1, Hdim, N1, p.stream, p.d_gdp_scratch);
+                cudaEventRecord(p.gdp_done_ev, p.stream);
+                cudaSetDevice(g.dev_id);
+                nc_q8w_linear_fast_bf16_stride(x_in, w.w_fused_in.q8w, g.d_gdp_fused,
+                                               T, N0, Hdim, totalN, g.stream, g.d_fp8_deq);
+                cudaStreamWaitEvent(g.stream, p.gdp_done_ev, 0);
+                for (int m = 0; m < T; ++m) {
+                    cudaMemcpyPeerAsync(g.d_gdp_fused + (size_t)m * totalN + N0, g.dev_id,
+                                        p.d_gdp_part + (size_t)m * N1, p.dev_id,
+                                        (size_t)N1 * sizeof(__nv_bfloat16), g.stream);
+                }
+            } else {
+                nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream);
+            }
             if (T == 1) {
                 p_q = g.d_gdp_fused;
                 p_k = p_q + dq;
@@ -1536,10 +1619,29 @@ struct NcEngine::Impl {
         }
     }
 
-    void begin_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
-                          const __nv_bfloat16* shortcut_in, int T,
-                          bool overlap_cpu, int promote_thresh, NcStats& stats,
-                          MoeDispatchPlan& plan) {
+    // Split MoE begin into (a) GPU launch before the mixer so the router/down projection and
+    // D2H copies run behind the mixer enqueue, and (b) host planning after enqueueing mixer +
+    // wide_write, overlapped with the GPU mixer.
+    void begin_moe_launch(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
+                          const __nv_bfloat16* shortcut_in, int T) {
+        const int L = cfg.expert_latent_dim;
+        const int E = cfg.num_experts;
+        const int K = cfg.num_experts_per_tok;
+        nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream);
+        nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
+                           T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
+        nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream);
+        nc_bf16_to_f32(g.d_latent_in, g.d_latent_in_f32, (int64_t)T * L, g.stream);
+        cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
+        cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+        cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+        cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+        cudaEventRecord(g.moe_ev, g.stream);
+    }
+
+    void begin_moe_plan(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg, int T,
+                        bool overlap_cpu, int promote_thresh, NcStats& stats,
+                        MoeDispatchPlan& plan) {
         const int L = cfg.expert_latent_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
@@ -1553,21 +1655,12 @@ struct NcEngine::Impl {
             m.promo_cand = -1;
             m.promo_slot = -1;
         }
-
-        nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream);
-        nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
-                           T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
-        nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream);
-        nc_bf16_to_f32(g.d_latent_in, g.d_latent_in_f32, (int64_t)T * L, g.stream);
-
-        cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
-        cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-        cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-        cudaStreamSynchronize(g.stream);
-
-        cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+        cudaEventSynchronize(g.moe_ev);
 
         plan.cpu_groups.clear();
+        plan.fast_decode = false;
+        plan.peer_fast = false;
+        for (int i = 0; i < 5; ++i) { plan.fast_counts[i] = 0; plan.peer_fast_counts[i] = 0; }
         plan.promote_candidates.clear();
         plan.sk_tasks.clear();
         plan.n_gpu_tasks = 0;
@@ -1873,6 +1966,14 @@ struct NcEngine::Impl {
                 plan.cpu_async_started = true;
             }
         }
+    }
+
+    void begin_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
+                          const __nv_bfloat16* shortcut_in, int T,
+                          bool overlap_cpu, int promote_thresh, NcStats& stats,
+                          MoeDispatchPlan& plan) {
+        begin_moe_launch(g, m, cfg, shortcut_in, T);
+        begin_moe_plan(g, m, cfg, T, overlap_cpu, promote_thresh, stats, plan);
     }
 
     void finish_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
@@ -2227,6 +2328,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     for (int i = 0; i < n_gpus; ++i) {
         auto& g = impl_->gpus[(size_t)i];
         g.dev_id = opts.gpu_ids[(size_t)i];
+        if (i == 0) impl_->impl_gpus0_dev_id = g.dev_id;
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         cudaDeviceProp prop{};
         NC_CUDA_CHECK(cudaGetDeviceProperties(&prop, g.dev_id));
@@ -2238,6 +2340,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         free_vram[(size_t)i] = fb;
         NC_CUDA_CHECK(cudaStreamCreate(&g.stream));
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.moe_ev, cudaEventDisableTiming));
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
         if (opts.promote_thresh > 0) {
@@ -2522,6 +2625,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         bw.gdp.w_fused_in.q8w = g.dev_alloc<uint8_t>(packed.size(), err);
                         if (!bw.gdp.w_fused_in.q8w) return false;
                         NC_CUDA_CHECK(cudaMemcpy(bw.gdp.w_fused_in.q8w, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+                        static const bool split_gdp_env = [] { const char* e = std::getenv("NC_SPLIT_GDP"); return e && *e && std::string(e) != "0"; }();
+                        if (opts.peer_device >= 0 && split_gdp_env) {
+                            const int N0 = total_N / 2;
+                            const int N1 = total_N - N0;
+                            impl_->deferred_gdp_peer.resize((size_t)cfg_.num_gdp_layers);
+                            std::vector<uint8_t> pp((size_t)N1 * Impl::q8_packed_row_bytes((size_t)H));
+                            Impl::repack_q8_rows(raw_all.data() + (size_t)N0 * row_bytes, N1, H, pp.data());
+                            impl_->deferred_gdp_peer[(size_t)spec.gdp_idx] = std::move(pp);
+                            impl_->cfg_gdp_total_N = total_N;
+                        }
                         bw.gdp.has_fused_in = true;
                     } else {
                     std::vector<uint16_t> buf((size_t)total_N * (size_t)H);
@@ -2880,6 +2993,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (impl_->defer_output_split) {
             if (!impl_->load_output_split_gguf(impl_->gpus[0], p, cfg_.vocab_size, H, err)) return false;
         }
+        if (!impl_->deferred_gdp_peer.empty()) {
+            if (!impl_->upload_deferred_gdp_peer(p, Tmax, H, err)) return false;
+        }
         NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
         size_t p_free = 0, p_tot = 0;
         cudaMemGetInfo(&p_free, &p_tot);
@@ -3108,10 +3224,10 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
             const int b0 = placement_.block_start[(size_t)gi];
             const int b1 = placement_.block_end[(size_t)gi];
+            Impl::MoeDispatchPlan moe_plan;
             for (int b = b0; b < b1; ++b) {
                 auto& bw = impl_->blocks[(size_t)b];
                 const auto& spec = bw.spec;
-                Impl::MoeDispatchPlan moe_plan;
 
                 if (spec.ffn == FfnKind::MOE) {
                     pb(g, 1);
@@ -3120,9 +3236,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                                          chunk, H, R, cfg_.norm_eps, g.stream);
                     pe(g);
                     pb(g, 2);
-                    impl_->begin_moe_routed(g, bw.moe, cfg_, g.d_shortcut, chunk,
-                                            opts_.shortcut_overlap, opts_.promote_thresh,
-                                            stats_, moe_plan);
+                    impl_->begin_moe_launch(g, bw.moe, cfg_, g.d_shortcut, chunk);
                     pe(g);
                 }
 
@@ -3134,7 +3248,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                 pb(g, spec.mixer == MixerKind::GDP ? 3 : 4);
                 if (spec.mixer == MixerKind::GDP) {
                     impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
-                                         cfg_, g.d_normed, g.d_mixer_out, chunk);
+                                         cfg_, g.d_normed, g.d_mixer_out, chunk, spec.gdp_idx);
                 } else {
                     impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
                                          cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk);
@@ -3164,6 +3278,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream);
                     pe(g);
                 } else if (spec.ffn == FfnKind::MOE) {
+                    impl_->begin_moe_plan(g, bw.moe, cfg_, chunk,
+                                          opts_.shortcut_overlap, opts_.promote_thresh,
+                                          stats_, moe_plan);
                     pb(g, 1);
                     nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                          bw.ffn_norm, g.d_ffn_in,

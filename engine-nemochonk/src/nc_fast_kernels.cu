@@ -225,8 +225,8 @@ void launch_bucket(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_group
                    cudaStream_t stream) {
     const int w1_smem = CNT * (latent_dim / 32) * 34 * (int)sizeof(uint16_t);
     const int w2_smem = CNT * (inter_dim / 32) * 34 * (int)sizeof(uint16_t);
-    dim3 g1((inter_dim + 31) / 32, n_groups);
-    k_w1_decode<256, CNT><<<g1, 256, w1_smem, stream>>>(
+    dim3 g1((inter_dim + 63) / 64, n_groups);
+    k_w1_decode<512, CNT><<<g1, 512, w1_smem, stream>>>(
         latent_in, d_groups, d_tok, inter, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
     dim3 g2((latent_dim + 15) / 16, n_groups);
     k_w2_decode<512, CNT><<<g2, 512, w2_smem, stream>>>(
@@ -566,6 +566,13 @@ bool nc_q8w_linear_fast_f32_stride(const __nv_bfloat16* A, const uint8_t* W, flo
                                    int M, int N, int K, int ldc, cudaStream_t stream, __nv_bfloat16* scratch) {
     if (!scratch || M < 1 || M > 4 || (K & 31) != 0) return false;
     nc_q8w_linear_fast_impl<float>(A, W, C, M, N, K, ldc, stream, scratch);
+    return true;
+}
+
+bool nc_q8w_linear_fast_bf16_stride(const __nv_bfloat16* A, const uint8_t* W, __nv_bfloat16* C,
+                                   int M, int N, int K, int ldc, cudaStream_t stream, __nv_bfloat16* scratch) {
+    if (!scratch || M < 1 || M > 4 || (K & 31) != 0) return false;
+    nc_q8w_linear_fast_impl<__nv_bfloat16>(A, W, C, M, N, K, ldc, stream, scratch);
     return true;
 }
 
