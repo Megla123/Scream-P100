@@ -13,6 +13,7 @@
 #include <fstream>
 #include <fcntl.h>
 #include <numeric>
+#include <unordered_map>
 #include <thread>
 #include <unistd.h>
 
@@ -488,6 +489,52 @@ struct NcEngine::Impl {
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
     bool record_gdp_hist = false;
+    bool suppress_history = false;
+    // Prompt n-gram lookup drafter (exact-verified speculative tokens; NC_LOOKUP=0 disables).
+    int lookup_n = [] {
+        const char* e = std::getenv("NC_LOOKUP_N");
+        int v = (e && *e) ? std::atoi(e) : 6;
+        return v < 2 ? 2 : (v > 16 ? 16 : v);
+    }();
+    std::vector<int> lookup_hist;
+    std::unordered_map<uint64_t, int> lookup_map;
+
+    static bool lookup_enabled() {
+        static const bool on = [] { const char* e = std::getenv("NC_LOOKUP"); return !(e && *e && std::string(e) == "0"); }();
+        return on;
+    }
+    static uint64_t lookup_key(const int* t, int n) {
+        uint64_t h = 1469598103934665603ull;
+        for (int i = 0; i < n; ++i) {
+            h ^= (uint64_t)(uint32_t)t[i] + 0x9e3779b97f4a7c15ull;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+    void lookup_reset() { lookup_hist.clear(); lookup_map.clear(); }
+    void lookup_append(int tok) {
+        if (!lookup_enabled()) return;
+        const int n = lookup_n;
+        if ((int)lookup_hist.size() >= n) {
+            uint64_t k = lookup_key(lookup_hist.data() + lookup_hist.size() - (size_t)n, n);
+            lookup_map[k] = (int)lookup_hist.size();
+        }
+        lookup_hist.push_back(tok);
+    }
+    std::vector<int> lookup_candidates(int depth) {
+        std::vector<int> out;
+        if (!lookup_enabled() || depth <= 0) return out;
+        const int n = lookup_n;
+        if ((int)lookup_hist.size() < n) return out;
+        uint64_t k = lookup_key(lookup_hist.data() + lookup_hist.size() - (size_t)n, n);
+        auto it = lookup_map.find(k);
+        if (it == lookup_map.end()) return out;
+        int idx = it->second; // index of the token following an earlier match
+        if (idx < 0 || idx >= (int)lookup_hist.size()) return out;
+        for (int d = 0; d < depth && idx + d < (int)lookup_hist.size(); ++d)
+            out.push_back(lookup_hist[(size_t)(idx + d)]);
+        return out;
+    }
     std::vector<std::vector<uint32_t>> route_profile;
     int fp8_linear_count = 0;
     int sk_expert_count = 0;
@@ -3148,6 +3195,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
 void NcEngine::reset_state() {
     cur_pos_ = 0;
+    impl_->lookup_reset();
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
@@ -3441,6 +3489,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         }
     }
     g_ncprof_gate = false;
+    if (!impl_->suppress_history && impl_->lookup_enabled()) {
+        for (int i = 0; i < T; ++i) impl_->lookup_append(token_ids[i]);
+    }
     return true;
 }
 
@@ -3464,7 +3515,18 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     const int saved_pos = cur_pos_;
     const int saved_mtp_pos = m.pos;
 
-    // 1. Draft `depth` tokens sequentially using 1-layer MTP head
+    // Prompt/context n-gram lookup drafter: append pending last_token to history, then
+    // propose continuation tokens from the most recent matching N-gram. MTP draft
+    // hidden states are still advanced (cache stays aligned); only the output-head
+    // argmax is skipped for positions supplied by lookup.
+    if (impl_->lookup_enabled()) impl_->lookup_append(last_token);
+    // Only trust a lookup match when it supplies at least 2 continuation tokens (a single-token
+    // match is too noisy on short chat prompts); with 3+ tokens allow a 3-draft window.
+    std::vector<int> lookup_draft = impl_->lookup_enabled() ? impl_->lookup_candidates(3) : std::vector<int>();
+    if (lookup_draft.size() < 2) lookup_draft.clear();
+    if (lookup_draft.size() >= 3 && depth < 3) depth = 3;
+
+    // 1. Draft `depth` tokens sequentially using 1-layer MTP head (or lookup tokens)
     std::vector<int> draft_ids;
     draft_ids.reserve((size_t)depth);
     int cur_tok = last_token;
@@ -3477,11 +3539,15 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
                             opts_.shortcut_overlap, opts_.promote_thresh, stats_);
         auto _d1 = std::chrono::steady_clock::now();
         cur_h = gl.d_final_h;
-        impl_->output_head_f32(gl, gl.d_final_h, 1, H, cfg_.vocab_size);
-        nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
         int pred = 0;
-        cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
-        cudaStreamSynchronize(gl.stream);
+        if (d < (int)lookup_draft.size()) {
+            pred = lookup_draft[(size_t)d];
+        } else {
+            impl_->output_head_f32(gl, gl.d_final_h, 1, H, cfg_.vocab_size);
+            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+            cudaStreamSynchronize(gl.stream);
+        }
         auto _d2 = std::chrono::steady_clock::now();
         if (_mprof) {
             g_ncmtpprof.draft_mtp_ms += std::chrono::duration<double, std::milli>(_d1 - _d0).count();
@@ -3502,7 +3568,9 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     const int Vlen = (int)verify_in.size();
 
     // Pass out_greedy_id=nullptr to skip redundant lm_head read inside forward_tokens!
+    impl_->suppress_history = true;
     bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
+    impl_->suppress_history = false;
     impl_->record_gdp_hist = false;
     m.loaded = old_mtp_flag;
     if (!ok) return false;
@@ -3536,6 +3604,10 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     }
     if (accepted == (int)draft_ids.size()) {
         out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
+    }
+    if (impl_->lookup_enabled()) {
+        // Everything except the final (pending) token is now in the committed context.
+        for (size_t i = 0; i + 1 < out_tokens.size(); ++i) impl_->lookup_append(out_tokens[i]);
     }
 
     stats_.mtp_drafted += (uint64_t)draft_ids.size();
