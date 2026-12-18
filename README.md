@@ -1,5 +1,8 @@
 <div align="center">
 
+The [optional Unified Engine](engine-unified/README.md) has its own build and can be selected through the existing launchers.
+
+
 # 😱 Scream P100
 
 **Big MoE models on two retired Tesla P100s. Loud fans, fast tokens.**

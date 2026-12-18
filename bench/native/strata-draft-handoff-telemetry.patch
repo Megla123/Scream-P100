@@ -1,0 +1,22 @@
+--- a/serve/server_parts/core.py
++++ b/serve/server_parts/core.py
+@@ -360,6 +360,9 @@
+     for key in ("decode_ms", "generated"):
+         previous, value = carry.get(key, 0), leg.get(key)
+         carry[key] = previous + value if previous is not None and value is not None else None
++    for key in ("drafts_offered", "drafts_accepted"):
++        if leg.get(key) is not None:
++            carry[key] = carry.get(key, 0) + leg[key]
+     carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
+     if leg.get("prompt_read") is not None:
+         carry.setdefault("prompt_read", int(leg["prompt_read"]))
+@@ -372,6 +375,9 @@
+     for key in ("decode_ms", "generated"):
+         previous, value = carry.get(key, 0), last.get(key)
+         out[key] = previous + value if previous is not None and value is not None else None
++    for key in ("drafts_offered", "drafts_accepted"):
++        if key in carry:
++            out[key] = carry[key] + (last.get(key) or 0)
+     if "prompt_read" in carry:
+         out["prompt_read"] = carry["prompt_read"]
+     return out

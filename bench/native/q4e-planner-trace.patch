@@ -1,0 +1,11 @@
+--- a/engine-q4e/src/q4e_serve.cpp
++++ b/engine-q4e/src/q4e_serve.cpp
+@@ -838,7 +838,7 @@
+                 per += " " + std::to_string(src[(size_t) i]) + ":" + std::to_string(avail[(size_t) i]) + "/" + std::to_string(plan[(size_t) i]) + "/" +
+                        std::to_string(d[(size_t) i].size()) + "/" + std::to_string(keep[(size_t) i]);
+             std::fprintf(stderr, "q4e batch: %d slots, %d rows (plan %d), window %.2f ms (planned at %.2f), chain steps %d%s; src:avail/plan/drafts/kept%s\n",
+-                         n, (int) toks.size(), T, vms, e.batch_ms((int) toks.size(), n, fold), steps, fold ? ", the draft layer after" : "", per.c_str());
++                         n, (int) toks.size(), T, vms, pc.ms, steps, fold ? ", the draft layer after" : "", per.c_str());
+         }
+         for (int i = 0; i < n; ++i) {
+             BSlot& x = bs[(size_t) lanes[(size_t) i]];
