@@ -20,11 +20,12 @@ set(ENGINE_NC_VERSION "0.1.0-p100-fast" CACHE STRING "engine version")
 set(SOURCES
   src/nc_cpu_mxfp4.cpp
   src/nc_kernels.cu
+  src/nc_fast_kernels.cu
   src/nc_engine.cu
   src/sk_codecs.cpp
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
-  list(APPEND SOURCES src/nc_cpu_mxfp4_avx2.cpp)
+  list(APPEND SOURCES src/nc_cpu_mxfp4_avx2.cpp src/nc_cpu_mxfp4_avx512.cpp)
 endif()
 
 add_library(scream_nc_core STATIC ${SOURCES})
@@ -42,8 +43,9 @@ target_compile_options(scream_nc_core PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3>
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
-  target_compile_definitions(scream_nc_core PRIVATE NC_HAVE_AVX2_TU=1)
+  target_compile_definitions(scream_nc_core PRIVATE NC_HAVE_AVX2_TU=1 NC_HAVE_AVX512_TU=1)
   set_source_files_properties(src/nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+  set_source_files_properties(src/nc_cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c")
   set_source_files_properties(src/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
 endif()
 

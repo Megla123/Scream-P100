@@ -1247,6 +1247,7 @@ static void q8w_tiled_gemm(cublasHandle_t handle, const __nv_bfloat16* A, const 
 void nc_q8w_linear(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t* W,
                    __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
                    __nv_bfloat16* scratch) {
+    if (nc_q8w_linear_fast_bf16(A, W, C, M, N, K, stream, scratch)) return;
     if (M == 1 && (K & 31) == 0) {
         k_q8w_gemv_m1<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, N, K);
         return;
@@ -1261,6 +1262,7 @@ void nc_q8w_linear(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t*
 void nc_q8w_linear_f32(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t* W,
                        float* C, int M, int N, int K, cudaStream_t stream,
                        __nv_bfloat16* scratch) {
+    if (nc_q8w_linear_fast_f32(A, W, C, M, N, K, stream, scratch)) return;
     if (M == 1 && (K & 31) == 0) {
         k_q8w_gemv_m1<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, N, K);
         return;
@@ -1510,9 +1512,8 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist) {
     (void)dk;
-    dim3 grid(n_heads, dv / 8);
-    k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
-        q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh, decay_lower_bound, ssm_hist);
+    nc_gdp_recurrence_fast(q, k, v, decay_raw, beta_raw, A_log, dt_bias,
+                           ssm_state, out, T, n_heads, n_hh, dv, decay_lower_bound, stream, ssm_hist);
 }
 
 __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,

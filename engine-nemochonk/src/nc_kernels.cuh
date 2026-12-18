@@ -106,6 +106,11 @@ void nc_fp16w_linear(cublasHandle_t handle, const __nv_bfloat16* A, const __half
                      __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);
 void nc_fp16w_linear_f32(cublasHandle_t handle, const __nv_bfloat16* A, const __half* W,
                          float* C, int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);
+bool nc_q8w_linear_fast_bf16(const __nv_bfloat16* A, const uint8_t* W, __nv_bfloat16* C,
+                             int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);
+bool nc_q8w_linear_fast_f32(const __nv_bfloat16* A, const uint8_t* W, float* C,
+                            int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);
+
 void nc_q8w_linear(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t* W,
                    __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream, __nv_bfloat16* scratch);
 void nc_q8w_linear_f32(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t* W,
@@ -116,6 +121,13 @@ void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,
                         int T, int C, cudaStream_t stream,
                         __nv_bfloat16* conv_hist = nullptr);
+
+void nc_gdp_recurrence_fast(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                            const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                            const float* A_log, const float* dt_bias,
+                            float* ssm_state, __nv_bfloat16* out,
+                            int T, int n_heads, int n_hh, int dv, float decay_lower_bound,
+                            cudaStream_t stream, float* ssm_hist);
 
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
@@ -177,6 +189,17 @@ struct GpuExpertGroup {
     int32_t tok_offset;
     int32_t count;        // 1..8 tokens in this group
 };
+
+// P100 fast decode path (T<=4): groups sorted by count 1..4, counts[c] = number of groups with count c.
+void nc_mxfp4_experts_gpu_decode_fast(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    const int counts[5], cudaStream_t stream);
 
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,

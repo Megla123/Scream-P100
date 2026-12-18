@@ -43,6 +43,7 @@ struct CpuExpertTask {
 // Active CPU MXFP4 ISA name ("avx2-fma", "neon", or "scalar")
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
+bool nc_cpu_has_avx512() noexcept;
 
 class CpuMxfp4Pool {
 public:
@@ -79,6 +80,7 @@ private:
 
     int num_threads_ = 1;
     bool use_avx2_ = false;
+    bool use_avx512_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
@@ -129,6 +131,15 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+#endif
+#if defined(NC_HAVE_AVX512_TU)
+float nc_mxfp4_dot_f32_avx512_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                   const float* x, int K) noexcept;
+void nc_mxfp4_gemv_4rows_avx512_impl(const uint8_t* packed_base, size_t packed_stride,
+                                     const uint8_t* scale_base, size_t scale_stride,
+                                     const float* x, int K, float out4[4]) noexcept;
+void nc_mxfp4_row_multi_tok_avx512_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                        const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
 #endif
 
 }  // namespace strata::nemochonk
