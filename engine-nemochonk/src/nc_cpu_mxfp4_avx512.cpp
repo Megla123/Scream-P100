@@ -63,23 +63,25 @@ void nc_mxfp4_gemv_4rows_avx512_impl(const uint8_t* packed_base, size_t packed_s
     const int n_blocks = K >> 5;
     const __m128i lut_2x = _mm_setr_epi8(0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12);
     const __m128i mask_lo = _mm_set1_epi8(0x0F);
-    __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
-    for (int b = 0; b < n_blocks; ++b) {
-        const float* xb = x + (b << 5);
-        const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16);
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const uint8_t e = scale_base[(size_t)r * scale_stride + b];
+    // Process each row sequentially (W1 rows are 384 B, W2 rows 2048 B) so the hardware
+    // prefetcher sees contiguous streams instead of four interleaved strided row streams.
+    for (int r = 0; r < 4; ++r) {
+        const uint8_t* pp = packed_base + (size_t)r * packed_stride;
+        const uint8_t* sp = scale_base + (size_t)r * scale_stride;
+        __m512 acc = _mm512_setzero_ps();
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint8_t e = sp[b];
             if (e == 0) continue;
             const __m512 vs = _mm512_set1_ps(0.5f * e8m0_to_f32_512(e));
             __m512 w0, w1;
-            decode_block32_512(packed_base + (size_t)r * packed_stride + (b << 4), w0, w1, lut_2x, mask_lo);
-            __m512 ba = _mm512_mul_ps(w0, x0);
-            ba = _mm512_fmadd_ps(w1, x1, ba);
-            acc[r] = _mm512_fmadd_ps(ba, vs, acc[r]);
+            decode_block32_512(pp + (b << 4), w0, w1, lut_2x, mask_lo);
+            const float* xb = x + (b << 5);
+            __m512 ba = _mm512_mul_ps(w0, _mm512_loadu_ps(xb));
+            ba = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xb + 16), ba);
+            acc = _mm512_fmadd_ps(ba, vs, acc);
         }
+        out4[r] = hsum512_ps(acc);
     }
-    for (int r = 0; r < 4; ++r) out4[r] = hsum512_ps(acc[r]);
 #else
     (void)packed_base; (void)packed_stride; (void)scale_base; (void)scale_stride; (void)x; (void)K;
     out4[0]=out4[1]=out4[2]=out4[3]=0.0f;

@@ -1177,9 +1177,11 @@ struct NcEngine::Impl {
                 if (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4) slot_ids.push_back(e);
             }
         }
+        const std::vector<uint32_t>* prof_ptr = nullptr;
         if (m.moe_idx >= 0 && (size_t)m.moe_idx < route_profile.size()) {
             const auto& prof = route_profile[(size_t)m.moe_idx];
             if ((int)prof.size() == E) {
+                prof_ptr = &prof;
                 std::stable_sort(slot_ids.begin(), slot_ids.end(), [&](int a, int b) {
                     return prof[(size_t)a] > prof[(size_t)b];
                 });
@@ -1195,6 +1197,41 @@ struct NcEngine::Impl {
         m.peer_expert_to_slot.assign((size_t)E, -1);
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
+        // Assign the selected expert slots to the two GPUs. Sequential assignment gives main
+        // the hottest slots and peer the next tier, which can make main (already busy with
+        // dense/KV/GDP) the expert bottleneck. With NC_EXPERT_BALANCE the selected slots are
+        // greedily alternated between cards to balance expected route mass while keeping the
+        // same total slot coverage (more slots -> more of the warmer tier goes to peer).
+        // Default bias 0.05 puts nearly all hot GPU experts on the peer card while main keeps
+        // mixer/dense work on its stream; NC_EXPERT_BALANCE=0 restores sequential placement.
+        std::vector<int> main_ids, peer_ids;
+        main_ids.reserve((size_t)m.vram_slots);
+        peer_ids.reserve((size_t)m.peer_vram_slots);
+        if (prof_ptr && m.vram_slots > 0 && m.peer_vram_slots > 0) {
+            static const double balance_bias = [] {
+                const char* e = std::getenv("NC_EXPERT_BALANCE");
+                return (e && *e) ? std::atof(e) : 0.05;
+            }();
+            if (balance_bias > 0.0) {
+                double m_mass = 0.0, p_mass = 0.0;
+                const int total = m.vram_slots + m.peer_vram_slots;
+                for (int idx = 0; idx < total; ++idx) {
+                    const int e = slot_ids[(size_t)idx];
+                    const double w = (double)(*prof_ptr)[(size_t)e];
+                    bool take_main;
+                    if ((int)main_ids.size() >= m.vram_slots) take_main = false;
+                    else if ((int)peer_ids.size() >= m.peer_vram_slots) take_main = true;
+                    else take_main = (m_mass <= p_mass * balance_bias);
+                    if (take_main) { main_ids.push_back(e); m_mass += w; }
+                    else { peer_ids.push_back(e); p_mass += w; }
+                }
+            }
+        }
+        if (main_ids.empty() && peer_ids.empty()) {
+            for (int s = 0; s < m.vram_slots; ++s) main_ids.push_back(slot_ids[(size_t)s]);
+            for (int s = 0; s < m.peer_vram_slots; ++s) peer_ids.push_back(slot_ids[(size_t)(m.vram_slots + s)]);
+        }
+
         // Fast engine: keep a full host copy for every MXFP4 expert so VRAM slots act as a cache
         // and decode misses are DMA-copied host->VRAM instead of computed on the CPU.
         // Legacy path keeps the old zero-duplication behaviour (skip host copy for pinned VRAM experts).
@@ -1205,14 +1242,14 @@ struct NcEngine::Impl {
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
         for (int s = 0; s < m.vram_slots; ++s) {
-            int e = slot_ids[(size_t)s];
+            int e = main_ids[(size_t)s];
             in_vram[(size_t)e] = true;
             m.expert_to_slot[(size_t)e] = s;
             m.slot_to_expert[(size_t)s] = e;
             m.slot_last_use[(size_t)s] = 1;
         }
         for (int s = 0; s < m.peer_vram_slots; ++s) {
-            int e = slot_ids[(size_t)(m.vram_slots + s)];
+            int e = peer_ids[(size_t)s];
             in_peer[(size_t)e] = true;
             m.peer_expert_to_slot[(size_t)e] = s;
             m.peer_slot_to_expert[(size_t)s] = e;
@@ -1321,7 +1358,7 @@ struct NcEngine::Impl {
             cudaSetDevice(g.dev_id);
             if (!skip_host_for_vram) {
                 for (int s = 0; s < m.vram_slots; ++s) {
-                    int e = slot_ids[(size_t)s];
+                    int e = main_ids[(size_t)s];
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base_n(s, slot_bytes), m.host_w1_p(e), slot_bytes, cudaMemcpyHostToDevice));
                 }
             } else {
@@ -1335,7 +1372,7 @@ struct NcEngine::Impl {
                     bths.reserve((size_t)cnt);
                     for (int j = 0; j < cnt; ++j) {
                         bths.emplace_back([&, j]() {
-                            int e = slot_ids[(size_t)(s0 + j)];
+                            int e = main_ids[(size_t)(s0 + j)];
                             uint8_t* dst = stage.data() + (size_t)j * eb.total();
                             std::string lerr;
                             if (is_gguf) {
@@ -1377,7 +1414,7 @@ struct NcEngine::Impl {
                 bths.reserve((size_t)cnt);
                 for (int j = 0; j < cnt; ++j) {
                     bths.emplace_back([&, j]() {
-                        int e = slot_ids[(size_t)(m.vram_slots + s0 + j)];
+                        int e = peer_ids[(size_t)(s0 + j)];
                         uint8_t* dst = stage.data() + (size_t)j * eb.total();
                         std::string lerr;
                         if (is_gguf) {
