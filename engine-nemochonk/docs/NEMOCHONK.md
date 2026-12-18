@@ -105,3 +105,47 @@ with a Scream-P100 architecture:
   tokenizer `~/.local/share/strata-nemochonk/tokenizer`; route profile
   `~/.local/share/strata-nemochonk/route-profile.txt`.
 - Box: i9-9820X 10C/20T, 109.7 GiB RAM, P100 #1 x8 `18:00.0`, P100 #2 x16 `65:00.0`, P2P OK.
+
+
+## Progress 2026-12-17 ~23:15 EST (live on :8082)
+
+**Live service:** new `strata-nemochonk-fast.service` (enabled) runs `engine-nemochonk/build/scream-nc`
+with config `~/.local/share/strata-nemochonk/strata-nemochonk-fast.json`:
+`--gpus 1 --peer-device 1 --ctx 32768 --promote 0 --mtp 1 --mtp-depth 2 --chunk 512
+--vram-reserve-gb 0.75 --cpu-threads 10`, env `STRATA_PEER_DIRECT_SIGNAL=1`,
+`NC_ROUTE_FILE=.../route-profile.txt`. Old `strata-nemochonk.service` disabled as rollback;
+`strata-qwen-scream-q5.service` still untouched fallback.
+
+**Completed so far**
+- P100 MXFP4 fast decode kernels (`nc_fast_kernels.cu`): shared half activations, 256-entry E2M1
+  half2 LUT, templated group count 1..4, sorted group dispatch; ~2.4x faster than old grouped.
+- P100 Q8_0 dense fast path: Q8_1 activation quantization + software DP4A, 4 rows/warp; ~1.8-2.2x
+  at M=4; supports output stride `ldc` for split lm_head.
+- AVX-512 CPU MXFP4 kernels with runtime dispatch; CPU pool defaults to physical cores (10) on AVX-512.
+- GDP recurrence rewritten warp-per-(head,2 dv rows), 4 dk/lane, no shared/sync.
+- Split lm_head across both P100s (half rows each) with P2P A copy and peer logits gather; main/peer
+  compute concurrently; `NC_NO_SPLIT_OUTPUT=1` fallback.
+- Peer mode: main CUDA device 0 (P100 x8) holds dense/router/GDP/DSA/output half, peer device 1
+  (P100 x16) holds expert tier + output half; expert tasks use both cards concurrently.
+- Detailed MTP profiling added (`[nc mtp prof]`).
+
+**Measured (2×P100, bench pp128/tg64 unless noted)**
+| | Strata baseline | Scream-NC now |
+|---|---:|---:|
+| decode bench tg64 (MTP3) | 49.8 tok/s | ~65–76 tok/s |
+| decode bench tg64 (MTP2) | — | **88.6 tok/s** |
+| live chat math (depth2) | ~49 tokens/s (historical) | **~112–115 tok/s** |
+| live streaming short reply | — | ~92 tok/s |
+| prefill pp128 | 190 tok/s | ~230 tok/s |
+| decode call profile (trunk verify) | 41.7 ms (moe_finish 23, mix_gdp 11.5) | ~21–25 ms (moe_finish ~11, mix_gdp ~6.8) |
+| step profile depth2 | — | 26.6 ms/step: verify_fwd 21.6, draft_mtp 1.3, draft_head 1.9, verify_head 1.2 |
+| live tool call / stream | working | working (`get_weather {"city":"Paris"}`, streaming) |
+
+**Remaining ideas**
+- Split GDP fused projection/recurrence and DSA/dense across both cards for another ~10–20%.
+- Tune/vary per-layer expert slot allocation and MTP layer cache; optimize CPU miss path further.
+- Prompt prefill: cold experts are CPU-bound (22 GiB experts not in 32 GiB VRAM); add faster CPU
+  kernels/staging or mixed CPU/GPU prefill (~230 tok/s now; theoretical PCIe/CPU bound ~2–4x lower
+  than Qwen4 which fits VRAM).
+- MTP depth tuning per prompt/task; prompt n-gram lookup drafting for edits.
+- Parity/quality validation on broader prompt set vs baseline; keep rollback service ready.
