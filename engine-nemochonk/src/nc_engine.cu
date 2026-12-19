@@ -3206,6 +3206,15 @@ void NcEngine::reset_state() {
             cudaMemsetAsync(gs.k_conv, 0, (size_t)cfg_.gdp_k_dim() * 3 * 2, g.stream);
             cudaMemsetAsync(gs.v_conv, 0, (size_t)cfg_.gdp_v_dim() * 3 * 2, g.stream);
             cudaMemsetAsync(gs.ssm, 0, (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float), g.stream);
+            if (gs.ssm_hist != nullptr) {
+                // Verify rollback reads this history and it outlives a reset: clear it so a rejection in one
+                // request cannot replay the previous request's final verify state into the trunk.
+                cudaMemsetAsync(gs.q_conv_hist, 0, (size_t)4 * cfg_.gdp_q_dim() * 3 * 2, g.stream);
+                cudaMemsetAsync(gs.k_conv_hist, 0, (size_t)4 * cfg_.gdp_k_dim() * 3 * 2, g.stream);
+                cudaMemsetAsync(gs.v_conv_hist, 0, (size_t)4 * cfg_.gdp_v_dim() * 3 * 2, g.stream);
+                cudaMemsetAsync(gs.ssm_hist, 0, (size_t)4 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim *
+                                                  cfg_.gdp_qk_head_dim * sizeof(float), g.stream);
+            }
         }
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
@@ -3497,7 +3506,11 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
-    if (!impl_->mtp.loaded || depth <= 0) {
+    // A rejected draft is rolled back from the recorded GDP history. If any GDP layer has no history
+    // buffer, verify cannot roll back safely; fall back to single-token decode.
+    const bool hist_ok = std::all_of(impl_->gdp_states.begin(), impl_->gdp_states.end(),
+                                     [](const GdpState& s) { return s.ssm_hist != nullptr; });
+    if (!hist_ok || !impl_->mtp.loaded || depth <= 0) {
         int nxt = 0;
         if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) return false;
         out_tokens.push_back(nxt);
