@@ -18,7 +18,7 @@ with the same options) write name that engine.
 
 | File | What it is |
 |---|---|
-| `ssd_patch.py` | `FNX_SSD_EXPERTS`: no routed expert gets a page-locked RAM copy; its host copy is its bytes in the model's files, read when a card needs it (by each card's copier while writing, `FNX_SSD_AHEAD` layers ahead while reading a prompt). Copies `ssd.hpp` from beside itself into `src/` |
+| `ssd_patch.py` | `FNX_SSD_EXPERTS`: no routed expert gets a page-locked RAM copy; its host copy is its bytes in the model's files, read when a card needs it (by each card's copier while writing, `FNX_SSD_AHEAD` layers ahead while reading a prompt). For Qwen3.8 IQ3_XXS, routed Q2_0 down experts stay in their source form and are losslessly repacked to Q4_0 as each expert is read, avoiding a full converted tensor in RAM. Copies `ssd.hpp` from beside itself into `src/` |
 | `ssd3_patch.py` | `FNX_SSD_RAM_GIB`: the RAM tier, page-locked, sized by need under that cap, exclusive with the cards' expert slots (an evicted expert is copied down into it before its slot is written), warmed at the load with the hottest experts the cards do not hold (the coldest in the slots CLOCK reaches first), read by the prompt path. Runs after `ssd_patch.py` |
 | `ssd3f_patch.py` | the K/V pool's borrowed arena slots: their experts go down into the RAM tier, and slots given back are filled from it. Runs after `ssd3_patch.py` |
 | `ssd3g_patch.py` | the copies down in two parts, every gate\|up part first and then every down part, each with its own event, so an expert's gate\|up part coming up waits only for its slot's gate\|up part going down. Runs after `ssd3f_patch.py` |
