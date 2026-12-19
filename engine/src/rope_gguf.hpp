@@ -25,11 +25,11 @@ struct ModelRope {
 // --rope-scaling none ignores scaling metadata only; the engine still requires the supported M-RoPE layout.
 inline ModelRope model_rope(const Gguf& g, const std::string& p, bool ignore_scaling = false) {
     ModelRope r;
+    const std::string sk = p + "rope.scaling.";
+    const std::string type = g.has_key(sk + "type") ? g.s(sk + "type") : "linear";
+    if (type != "none" && type != "linear" && type != "yarn")
+        throw std::runtime_error("fnx: the model's rope scaling is " + type + "; sFNX follows none, yarn, and linear only unscaled");
     if (!ignore_scaling) {
-        const std::string sk = p + "rope.scaling.";
-        const std::string type = g.has_key(sk + "type") ? g.s(sk + "type") : "linear";
-        if (type != "none" && type != "linear" && type != "yarn")
-            throw std::runtime_error("fnx: the model's rope scaling is " + type + "; sFNX follows none, yarn, and linear only unscaled");
         const std::string fk = g.has_key(sk + "factor") ? sk + "factor" : p + "rope.scale_linear";
         const double factor = type == "none" || !g.has_key(fk) ? 0.0 : g.num(fk);
         if (factor != 0.0 && factor < 1.0)
@@ -40,22 +40,23 @@ inline ModelRope model_rope(const Gguf& g, const std::string& p, bool ignore_sca
                                          (g.has_key(sk + "type") ? "" : ", no rope.scaling.type: llama.cpp takes that as linear") +
                                          "); sFNX follows yarn only");
             r.yarn_factor = factor;
-            if (g.has_key(sk + "original_context_length")) {
-                const int64_t n = g.i(sk + "original_context_length");
-                if (n <= 0 || n > INT32_MAX)
-                    throw std::runtime_error("fnx: " + sk + "original_context_length " + std::to_string(n) + " is not a context length");
-                r.yarn_orig = (int) n;
-            }
         }
-        const std::pair<const char*, double> fixed[] = {
-            {"rope.scaling.attn_factor", 1.0},     {"rope.scaling.yarn_log_multiplier", 0.0}, {"rope.scaling.yarn_ext_factor", 1.0},
-            {"rope.scaling.yarn_attn_factor", 1.0}, {"rope.scaling.yarn_beta_fast", 32.0},     {"rope.scaling.yarn_beta_slow", 1.0},
-            {"rope.scaling.alpha", 0.0}};
-        for (const auto& [k, want] : fixed)
-            if (g.has_key(p + k) && g.num(p + k) != want)
-                throw std::runtime_error("fnx: the model sets " + p + k + " " + std::to_string(g.num(p + k)) + "; sFNX's rotary follows only " +
-                                         std::to_string(want));
     }
+    // Even with scaling disabled the warning needs the length before YaRN extended it.
+    if ((r.yarn_factor > 1.0 || (ignore_scaling && type == "yarn")) && g.has_key(sk + "original_context_length")) {
+        const int64_t n = g.i(sk + "original_context_length");
+        if (n <= 0 || n > INT32_MAX)
+            throw std::runtime_error("fnx: " + sk + "original_context_length " + std::to_string(n) + " is not a context length");
+        r.yarn_orig = (int) n;
+    }
+    const std::pair<const char*, double> fixed[] = {
+        {"rope.scaling.attn_factor", 1.0},     {"rope.scaling.yarn_log_multiplier", 0.0}, {"rope.scaling.yarn_ext_factor", 1.0},
+        {"rope.scaling.yarn_attn_factor", 1.0}, {"rope.scaling.yarn_beta_fast", 32.0},     {"rope.scaling.yarn_beta_slow", 1.0},
+        {"rope.scaling.alpha", 0.0}};
+    for (const auto& [k, want] : fixed)
+        if (g.has_key(p + k) && g.num(p + k) != want)
+            throw std::runtime_error("fnx: the model sets " + p + k + " " + std::to_string(g.num(p + k)) + "; sFNX's rotary follows only " +
+                                     std::to_string(want));
     if (g.has_key(p + "rope.section_order") && g.s(p + "rope.section_order") != "tyxz")
         throw std::runtime_error("fnx: the model's rope.section_order is " + g.s(p + "rope.section_order") + "; sFNX's M-RoPE follows tyxz");
     if (g.find("rope_freqs.weight")) throw std::runtime_error("fnx: the model has rope_freqs.weight (per-pair rotary factors), which sFNX does not follow");

@@ -1551,7 +1551,7 @@ static void check_supported(const Gguf& g) {
     }
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image, bool force_rope_none) : g(path) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image, bool force_rope_none) : g(path), rope_none(force_rope_none) {
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1620,7 +1620,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // the model's own rotary scaling, which Engine runs by default (choose_rope); an explicit --rope-scaling none
     // overrides the scaling metadata but still validates the model's M-RoPE layout and per-pair frequency table.
     {
-        const ModelRope mr = model_rope(g, p, force_rope_none);
+        const ModelRope mr = model_rope(g, p, rope_none);
         yarn_factor = mr.yarn_factor;
         yarn_orig = mr.yarn_orig;
     }

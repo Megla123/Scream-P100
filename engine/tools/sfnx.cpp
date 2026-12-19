@@ -1,8 +1,8 @@
 // sFNX engine process for its front end (front/, Strata's line protocol): the engine half on stdin/stdout (token ids
 // only; the server tokenizes, applies the chat template, matches stop strings and parses tools).
 //
-//   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--rope-scaling none]
-//        [--rope-scale S] [--spec K] [--lookup K]
+//   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--rope-scaling none | --rope-scale S]
+//        [--spec K] [--lookup K]
 //        [--conversation-cache-mib M] [--batch SLOTS]
 //
 // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
@@ -123,8 +123,12 @@ Args parse_args(int argc, char** argv) {
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
-    if (!a.rope_none)
-        fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+    fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+    // --rope-scale sets FNX_ROPE_SCALE above, in either argument order.
+    if (a.rope_none && std::getenv("FNX_ROPE_SCALE"))
+        throw std::runtime_error("--rope-scaling none conflicts with --rope-scale or FNX_ROPE_SCALE");
+    if (a.rope_none && std::getenv("FNX_YARN_ORIG_CTX"))
+        throw std::runtime_error("--rope-scaling none conflicts with FNX_YARN_ORIG_CTX");
     return a;
 }
 
@@ -1165,7 +1169,7 @@ int main(int argc, char** argv) {
             fnx::vram_step("dflash2");
         }
 #endif
-        e.emplace(*m, a.max_ctx, a.batch, a.rope_none);
+        e.emplace(*m, a.max_ctx, a.batch);
         fnx::vram_step("pogon");
         e->mtp_attach(*mtp);
 #if FNX_Q35

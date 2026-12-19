@@ -298,6 +298,7 @@ struct Model {
     int64_t ple_eos = 0;
     int64_t ple_image = 0;   // what the PLE n-grams read for an image cell (the 27B: its image-pad token)
     float eps = 1e-6f, rope_base = 1e7f;
+    const bool rope_none;
     int ctx_train = 0;   // the GGUF's trained context_length and YaRN's default n_ctx_orig; --rope-scaling none may exceed it
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
