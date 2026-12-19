@@ -112,7 +112,7 @@ void Engine::load_cvec() {
                  dir.c_str(), first, last, steered);
 }
 
-Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+Engine::Engine(Model& m, int max_ctx, int lanes, bool force_rope_none) : m_(m), max_ctx_(max_ctx) {
     // FNX_DD_SYNC=1 (debugging, the Qwen4-35B port): windows run unrecorded with a sync of card 0 before every per-layer dump point
     // (dump_dev), the dumps themselves dropped: a kernel fault then names the stage and layer it came before
     if (env_flag("FNX_DD_SYNC")) dump = [](const std::string&, int, int, int, const std::vector<float>&) {};
@@ -122,29 +122,38 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_KV_PAGES", "FNX_KV_RESERVE_MIB"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is the 27B's: Flash-Next has nothing it sets");
     // the rotary's scaling (choose_rope, src/rope.hpp): the model's own YaRN, FNX_ROPE_SCALE / FNX_YARN_ORIG_CTX, or
-    // both when they agree; set once here, before any graph capture. Positions past what the rotary covers have angles
-    // the model never saw, so a context past that is refused here rather than served
+    // both when they agree; set once here, before any graph capture. By default a context past what the rotary covers
+    // is refused. --rope-scaling none explicitly keeps the GGUF's native frequencies and allows an over-trained context.
     rope_.base = m_.rope_base;
-    long long env_orig = 0;
-    if (std::getenv("FNX_YARN_ORIG_CTX")) {
-        env_orig = env_int("FNX_YARN_ORIG_CTX", 0);
-        if (env_orig <= 0 || env_orig > INT32_MAX)
-            throw std::runtime_error("FNX_YARN_ORIG_CTX: want a trained context length from 1 to " + std::to_string(INT32_MAX) + ", got " +
-                                     std::to_string(env_orig));
-    }
-    const RopeChoice rc = choose_rope(m_.yarn_factor, m_.yarn_orig, m_.ctx_train, std::getenv("FNX_ROPE_SCALE") ? rope_scale() : -1.0, env_orig);
-    if (max_ctx > rc.limit)
-        throw std::runtime_error("context " + std::to_string(max_ctx) + " is past the " + std::to_string(rc.limit) + " the rotary covers (" +
-                                 (rc.S ? "trained " + std::to_string(rc.orig) + " x YaRN " + std::to_string(rc.S)
-                                       : "the model's trained length; FNX_ROPE_SCALE=S (--rope-scale S) covers trained x S") +
-                                 ")");
-    if (rc.S) {
-        rope_ = yarn_rope(m_.rope_base, rc.orig, rc.S, NROT);
-        std::fprintf(stderr, "fnx: rope scaling YaRN x%.4f%s: n_ctx_orig %lld, pairs %.0f..%.0f of %d blended, mscale %.4f\n", rc.S,
-                     rc.from_model ? " (the model's own)" : "", rc.orig, rope_.c_low, rope_.c_high, NROT / 2, rope_.mscale);
-        if (!rc.from_model && max_ctx <= m_.ctx_train)
-            std::fprintf(stderr, "fnx: note: context %d is within the trained %d: the scaling changes every position's rotary "
-                         "and no length needs it\n", max_ctx, m_.ctx_train);
+    RopeChoice rc;
+    if (!force_rope_none) {
+        long long env_orig = 0;
+        if (std::getenv("FNX_YARN_ORIG_CTX")) {
+            env_orig = env_int("FNX_YARN_ORIG_CTX", 0);
+            if (env_orig <= 0 || env_orig > INT32_MAX)
+                throw std::runtime_error("FNX_YARN_ORIG_CTX: want a trained context length from 1 to " + std::to_string(INT32_MAX) + ", got " +
+                                         std::to_string(env_orig));
+        }
+        rc = choose_rope(m_.yarn_factor, m_.yarn_orig, m_.ctx_train, std::getenv("FNX_ROPE_SCALE") ? rope_scale() : -1.0, env_orig);
+        if (max_ctx > rc.limit)
+            throw std::runtime_error("context " + std::to_string(max_ctx) + " is past the " + std::to_string(rc.limit) + " the rotary covers (" +
+                                     (rc.S ? "trained " + std::to_string(rc.orig) + " x YaRN " + std::to_string(rc.S)
+                                           : "the model's trained length; FNX_ROPE_SCALE=S (--rope-scale S) covers trained x S") +
+                                     ")");
+        if (rc.S) {
+            rope_ = yarn_rope(m_.rope_base, rc.orig, rc.S, NROT);
+            std::fprintf(stderr, "fnx: rope scaling YaRN x%.4f%s: n_ctx_orig %lld, pairs %.0f..%.0f of %d blended, mscale %.4f\n", rc.S,
+                         rc.from_model ? " (the model's own)" : "", rc.orig, rope_.c_low, rope_.c_high, NROT / 2, rope_.mscale);
+            if (!rc.from_model && max_ctx <= m_.ctx_train)
+                std::fprintf(stderr, "fnx: note: context %d is within the trained %d: the scaling changes every position's rotary "
+                             "and no length needs it\n", max_ctx, m_.ctx_train);
+        }
+    } else {
+        std::fprintf(stderr, "fnx: rope scaling disabled (--rope-scaling none); using native frequencies and ignoring GGUF YaRN and rope-scale settings\n");
+        if (max_ctx > m_.ctx_train)
+            std::fprintf(stderr, "fnx: WARNING: max-context %d exceeds the trained %d; native RoPE continues without interpolation, "
+                                 "so positions past the trained range are out of distribution\n",
+                         max_ctx, m_.ctx_train);
     }
     const long long pf_rows = env_int("FNX_PF_ROWS", pf_c_);
     if (pf_rows < MAXT || pf_rows > 8192 || pf_rows % MAXT)
