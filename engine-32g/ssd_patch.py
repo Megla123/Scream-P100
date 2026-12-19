@@ -56,6 +56,9 @@ rep("model.cpp",
 rep("model.cpp",
     "                host_of[e] = dp + (size_t) kh++ * stride;\n",
     "                host_of[e] = h ? dp + (size_t) kh++ * stride : nullptr;   // ssd_patch.py: null, tagged by load_card\n")
+# Placement scores and pool sizes both use the expanded down matrix, while reads use the original file size.
+rep("model.cpp", 'g.t(b + "ffn_down_exps.weight").nbytes', 'ssd_down_bytes(g.t(b + "ffn_down_exps.weight"))', count=2)
+
 # expert_rows2: gate and up, the card's rows
 rep("model.cpp",
     "        const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;\n"
@@ -66,7 +69,7 @@ rep("model.cpp",
     "            std::vector<SsdLayer>& v = g_ssd_layers[c.dev & (SSD_DEVS - 1)];\n"
     "            if (v.size() != (size_t) NL) v.resize(NL);\n"
     "            SsdLayer& s = v.at((size_t) layer);\n"
-    "            ssd_set_source(s.fd_gate, s.mem_gate, s.gate0, t1), ssd_set_source(s.fd_up, s.mem_up, s.up0, t2);\n"
+    "            s.fd_gate = ssd_fd(t1), s.fd_up = ssd_fd(t2), s.gate0 = t1.offset, s.up0 = t2.offset;\n"
     "            s.gu_mat = src_mat, s.gu_skip = (size_t) r0 * w.row_bytes, s.gu_half = half;\n"
     "        }\n"
     "        experts(w, stride, (int) t1.ne[2], host_of, perm, perm_at, [&](int64_t e, uint8_t* dst) {\n")
@@ -108,7 +111,7 @@ rep("model.cpp",
     "                std::vector<SsdLayer>& v = g_ssd_layers[c.dev & (SSD_DEVS - 1)];\n"
     "                if (v.size() != (size_t) NL) v.resize(NL);\n"
     "                SsdLayer& s = v.at((size_t) layer);\n"
-    "                ssd_set_source(s.fd_down, s.mem_down, s.down0, t);\n"
+    "                s.fd_down = ssd_fd(t), s.down0 = t.offset;\n"
     "                s.dn_mat = src_mat, s.dn_row = src_row, s.dn_skip = (size_t) b0 * ti.bytes;\n"
     "                s.dn_take = w.row_bytes, s.dn_rows = w.n_out, s.dn_q2_0 = true;\n"
     "            }\n"
@@ -129,7 +132,7 @@ rep("model.cpp",
     "            std::vector<SsdLayer>& v = g_ssd_layers[c.dev & (SSD_DEVS - 1)];\n"
     "            if (v.size() != (size_t) NL) v.resize(NL);\n"
     "            SsdLayer& s = v.at((size_t) layer);\n"
-    "            ssd_set_source(s.fd_down, s.mem_down, s.down0, t), s.dn_mat = src_mat, s.dn_row = src_row;\n"
+    "            s.fd_down = ssd_fd(t), s.down0 = t.offset, s.dn_mat = src_mat, s.dn_row = src_row;\n"
     "            s.dn_skip = (size_t) b0 * ti.bytes, s.dn_take = w.row_bytes, s.dn_rows = w.n_out;\n"
     "        }\n"
     "        experts(w, stride, (int) t.ne[2], host_of, perm, perm_at, [&](int64_t e, uint8_t* dst) {\n"

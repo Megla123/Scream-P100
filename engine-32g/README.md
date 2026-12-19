@@ -25,8 +25,9 @@ with the same options) write name that engine.
 | `ssd.hpp` | the reads from the files, the slot fills, the switches' defaults |
 
 Every patch checks every edit it makes (the build stops if one does not match), and with `FNX_SSD_EXPERTS` unset the
-patched engine takes none of the new paths. They apply to `engine/`'s sources of 19 Nov 2026 (SHA-256 in
-[docs/PROVENANCE.md](../docs/PROVENANCE.md)); our build of the result, `3d1c17ba`, is what all three profiles were measured
-on (the fast 32 GB mode first on `4b5107bf`, with the first two patches as they were that afternoon; the Coder's on 21 Nov,
-nothing rebuilt). The switches are in [docs/SWITCHES.md, "The 32 GB mode"](../docs/SWITCHES.md#the-32-gb-mode), which
-covers all three.
+patched engine takes none of the new paths. Each `--32g` build uses the current checkout's `engine/` sources.
+The published profile measurements used build `3d1c17ba` (the first fast 32 GB run used `4b5107bf`).
+See [docs/SWITCHES.md, "The 32 GB mode"](../docs/SWITCHES.md#the-32-gb-mode) for all three profiles.
+
+With `FNX_SSD_EXPERTS=1`, placement counts Q2_0 down experts at their Q4_0 size on the cards, twice their file size.
+The engine rejects routed tensors converted at load because the loader releases their temporary storage before later cache misses.

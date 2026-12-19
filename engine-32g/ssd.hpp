@@ -45,6 +45,10 @@ inline bool ssd_on() {
     }();
     return on;
 }
+// Q2_0 down experts occupy two Q4_0 blocks per source block on the cards.
+inline size_t ssd_down_bytes(const Tensor& t) {
+    return t.type == T_Q2_0 && ssd_on() ? 2 * t.nbytes : t.nbytes;
+}
 // FNX_SSD_THREADS: the readers of a batch (a prompt layer's experts, a fill), default 8
 inline int ssd_threads() {
     static const int n = [] {
@@ -75,9 +79,6 @@ inline int ssd_ahead() {
 // the same rows of up; of down every row's bytes [dn_skip, dn_skip + dn_take). Experts follow each other at gu_mat / dn_mat
 struct SsdLayer {
     int fd_gate = -1, fd_up = -1, fd_down = -1;
-    const uint8_t* mem_gate = nullptr;
-    const uint8_t* mem_up = nullptr;
-    const uint8_t* mem_down = nullptr;
     uint64_t gate0 = 0, up0 = 0, down0 = 0;
     size_t gu_mat = 0, gu_skip = 0, gu_half = 0;
     size_t dn_mat = 0, dn_row = 0, dn_skip = 0, dn_take = 0;
@@ -108,19 +109,6 @@ inline int ssd_fd(const Tensor& t) {
         throw std::runtime_error("FNX_SSD_EXPERTS: " + t.name + " is not read from its file as it is there (converted at load)");
     return g_ssd_fd[(size_t) t.shard];
 }
-inline void ssd_set_source(int& fd, const uint8_t*& mem, uint64_t& base, const Tensor& t) {
-    if (t.shard >= 0) {
-        fd = ssd_fd(t);
-        mem = nullptr;
-        base = t.offset;
-    } else {
-        if (!t.data) throw std::runtime_error("FNX_SSD_EXPERTS: " + t.name + " has no load-time data");
-        fd = -1;
-        mem = t.data;
-        base = 0;
-    }
-}
-
 inline void ssd_pread(int fd, char* dst, size_t n, uint64_t off) {
     size_t got = 0;
     while (got < n) {
@@ -131,22 +119,12 @@ inline void ssd_pread(int fd, char* dst, size_t n, uint64_t off) {
         got += (size_t) k;
     }
 }
-inline bool ssd_copy(const uint8_t* mem, int fd, char* dst, size_t n, uint64_t off) {
-    if (mem) {
-        std::memcpy(dst, mem + off, n);
-        return false;
-    }
-    ssd_pread(fd, dst, n, off);
-    return true;
-}
 inline const SsdLayer& ssd_layer(int dev, int g) {
     const std::vector<SsdLayer>& v = g_ssd_layers[dev & (SSD_DEVS - 1)];
-    if ((size_t) (g / NEXP) >= v.size())
+    const size_t l = (size_t) (g / NEXP);
+    if (l >= v.size() || v[l].fd_gate < 0 || v[l].fd_up < 0 || v[l].fd_down < 0)
         throw std::runtime_error("FNX_SSD_EXPERTS: device " + std::to_string(dev) + " has no file places for expert " + std::to_string(g));
-    const SsdLayer& s = v[(size_t) (g / NEXP)];
-    if ((!s.mem_gate && s.fd_gate < 0) || (!s.mem_up && s.fd_up < 0) || (!s.mem_down && s.fd_down < 0))
-        throw std::runtime_error("FNX_SSD_EXPERTS: device " + std::to_string(dev) + " has no source for expert " + std::to_string(g));
-    return s;
+    return v[l];
 }
 inline void ssd_count(size_t bytes, std::chrono::steady_clock::time_point t0) {
     g_ssd_reads.fetch_add(1, std::memory_order_relaxed);
@@ -159,20 +137,17 @@ inline void ssd_read_gu(int dev, int g, char* dst) {
     const auto t0 = std::chrono::steady_clock::now();
     const SsdLayer& s = ssd_layer(dev, g);
     const uint64_t e = (uint64_t) (g % NEXP);
-    const bool gate_file = ssd_copy(s.mem_gate, s.fd_gate, dst, s.gu_half, e * s.gu_mat + s.gu_skip + (s.mem_gate ? 0 : s.gate0));
-    const bool up_file = ssd_copy(s.mem_up, s.fd_up, dst + s.gu_half, s.gu_half, e * s.gu_mat + s.gu_skip + (s.mem_up ? 0 : s.up0));
-    const size_t file_bytes = (gate_file ? s.gu_half : 0) + (up_file ? s.gu_half : 0);
-    if (file_bytes) ssd_count(file_bytes, t0);
+    ssd_pread(s.fd_gate, dst, s.gu_half, s.gate0 + e * s.gu_mat + s.gu_skip);
+    ssd_pread(s.fd_up, dst + s.gu_half, s.gu_half, s.up0 + e * s.gu_mat + s.gu_skip);
+    ssd_count(2 * s.gu_half, t0);
 }
 // its down part (dn_rows dn_take bytes): the whole matrix read into tmp, the card's columns of each row taken from it
 inline void ssd_read_dn(int dev, int g, char* dst, std::vector<char>& tmp, std::vector<char>& row) {
     const auto t0 = std::chrono::steady_clock::now();
     const SsdLayer& s = ssd_layer(dev, g);
-    const uint64_t eoff = (uint64_t) (g % NEXP) * s.dn_mat;
-    const uint64_t at = (s.mem_down ? 0 : s.down0) + eoff;
-    size_t file_bytes = 0;
+    const uint64_t at = s.down0 + (uint64_t) (g % NEXP) * s.dn_mat;
     if (s.dn_q2_0) {
-        if (s.mem_down || s.dn_skip + s.dn_take > 2 * s.dn_row)
+        if (s.dn_skip + s.dn_take > 2 * s.dn_row)
             throw std::runtime_error("FNX_SSD_EXPERTS: invalid Q2_0 down-expert slice");
         tmp.resize(s.dn_mat);
         ssd_pread(s.fd_down, tmp.data(), s.dn_mat, at);
@@ -181,21 +156,14 @@ inline void ssd_read_dn(int dev, int g, char* dst, std::vector<char>& tmp, std::
             conv::repack_q2_0_row_to_q4_0((const uint8_t*) tmp.data() + (size_t) r * s.dn_row, s.dn_row, (uint8_t*) row.data());
             std::memcpy(dst + (size_t) r * s.dn_take, row.data() + s.dn_skip, s.dn_take);
         }
-        file_bytes = s.dn_mat;
-    } else if (s.mem_down) {
-        for (int r = 0; r < s.dn_rows; ++r)
-            ssd_copy(s.mem_down, s.fd_down, dst + (size_t) r * s.dn_take, s.dn_take,
-                     eoff + (size_t) r * s.dn_row + s.dn_skip);
     } else if (s.dn_skip == 0 && s.dn_take == s.dn_row) {
-        ssd_copy(s.mem_down, s.fd_down, dst, s.dn_mat, at);
-        file_bytes = s.dn_mat;
+        ssd_pread(s.fd_down, dst, s.dn_mat, at);
     } else {
         tmp.resize(s.dn_mat);
-        ssd_copy(s.mem_down, s.fd_down, tmp.data(), s.dn_mat, at);
-        file_bytes = s.dn_mat;
+        ssd_pread(s.fd_down, tmp.data(), s.dn_mat, at);
         for (int r = 0; r < s.dn_rows; ++r) std::memcpy(dst + (size_t) r * s.dn_take, tmp.data() + (size_t) r * s.dn_row + s.dn_skip, s.dn_take);
     }
-    if (file_bytes) ssd_count(file_bytes, t0);
+    ssd_count(s.dn_mat, t0);
 }
 // Existing copier paths give each worker one reusable scratch vector; keep the Q2_0 conversion row buffer thread-local too.
 inline void ssd_read_dn(int dev, int g, char* dst, std::vector<char>& tmp) {
