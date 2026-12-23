@@ -203,7 +203,7 @@ int run_info(const std::string& model_dir) {
 int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d session_reuse=1\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
     std::printf("READY %d stop\n", opts.max_ctx);
@@ -275,18 +275,28 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
                 else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
                 else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
+                else if (tok.find('=') != std::string::npos) continue;  // unknown key=value: accepted and ignored
                 else tok_csv = tok;
             }
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
-            eng.reset_state();
+            const int prompt_n = (int)ids.size();
+            // Prefix reuse: a prompt that extends the resident tokens (the previous prompt plus what it
+            // generated, minus the last token that was never fed) continues from there; anything else
+            // resets (the recurrent GDP/conv state cannot be rewound).
+            const int reuse = eng.prepare_prompt(ids.data(), prompt_n);
+            if (reuse > 0) {
+                std::printf("RESUME %d\n", reuse);
+                std::fflush(stdout);
+            }
+            const uint64_t acc0 = eng.stats().mtp_accepted, dr0 = eng.stats().mtp_drafted;
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
             std::string err;
             auto t0 = std::chrono::steady_clock::now();
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
+            if (!eng.forward_tokens(ids.data() + reuse, prompt_n - reuse, temp > 0.0f,
                                     temp > 0.0f ? &logits : nullptr, &next_id, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
@@ -295,9 +305,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %zu %.1f %.1f\n", ids.size(), ids.size(), pp_ms,
-                        pp_ms > 0.0 ? (double)ids.size() * 1000.0 / pp_ms : 0.0);
+            std::printf("PP %d %d %.1f %.1f\n", prompt_n, prompt_n, pp_ms,
+                        pp_ms > 0.0 ? (double)(prompt_n - reuse) * 1000.0 / pp_ms : 0.0);
             std::fflush(stdout);
+            eng.save_checkpoint();
 
             int gen_cnt = 0;
             bool hit_eos = false, had_err = false, cancelled = false;
@@ -347,8 +358,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
             if (!had_err) {
                 const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
-                std::printf("DONE %d %zu %.1f %.1f %s 0 0 0 0 0\n",
-                            gen_cnt, ids.size(), pp_ms, tg_ms, finish);
+                const unsigned long long acc = (unsigned long long)(eng.stats().mtp_accepted - acc0);
+                const unsigned long long dr  = (unsigned long long)(eng.stats().mtp_drafted - dr0);
+                std::printf("DONE %d %d %.1f %.1f %s %llu %llu %d 0 0 0 0 0 %d\n",
+                            gen_cnt, prompt_n, pp_ms, tg_ms, finish, acc, dr, reuse, prompt_n - reuse);
                 std::fflush(stdout);
             }
         }

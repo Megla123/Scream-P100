@@ -498,6 +498,26 @@ struct NcEngine::Impl {
     }();
     std::vector<int> lookup_hist;
     std::unordered_map<uint64_t, int> lookup_map;
+    // Tokens committed in the engine state (trunk KV caches, GDP/conv state, MTP KV cache): size == cur_pos_.
+    // Used by prepare_prompt() to continue a conversation from the resident state across serve requests.
+    std::vector<int> held_tokens;
+    // Prompt-boundary checkpoint (GDP conv/ssm + last hidden + MTP pos) for prefix reuse when the new prompt
+    // diverges inside the last generated turn (e.g. its thinking is stripped from the history): rewind to the
+    // end of the previous prompt instead of resetting. Saved after the prompt read (save_checkpoint).
+    bool ckpt_valid = false;
+    int ckpt_pos = 0;
+    int ckpt_mtp_pos = 0;
+    std::vector<std::vector<__nv_bfloat16>> ckpt_last_h;  // per gpu
+    std::vector<std::vector<__nv_bfloat16>> ckpt_q_conv, ckpt_k_conv, ckpt_v_conv;  // per gdp layer
+    std::vector<std::vector<float>> ckpt_ssm;                                        // per gdp layer
+    void lookup_truncate(int n) {
+        if (!lookup_enabled() || (int)lookup_hist.size() <= n) return;
+        lookup_hist.resize((size_t)n);
+        lookup_map.clear();
+        const int w = lookup_n;
+        for (int i = w; i < n; ++i)
+            lookup_map[lookup_key(lookup_hist.data() + (size_t)(i - w), w)] = i;
+    }
 
     static bool lookup_enabled() {
         static const bool on = [] { const char* e = std::getenv("NC_LOOKUP"); return !(e && *e && std::string(e) == "0"); }();
@@ -654,6 +674,11 @@ struct NcEngine::Impl {
         return !off && g.sm_version < 75;
     }
 
+    static bool q8_dense_all_on() {
+        static const bool on = [] { const char* e = std::getenv("NC_Q8_DENSE_ALL"); return e && *e && std::string(e) != "0"; }();
+        return on;
+    }
+
     static bool gpu_expert_cache_on() {
         // M1 prototype is opt-in until DMA overlap + dual-card expert-parallel land;
         // default stays on the baseline CPU path for parity while developing.
@@ -689,13 +714,53 @@ struct NcEngine::Impl {
             }
         }
     }
+    // Read any GGUF tensor [nrows, K] as Q8_0 raw layout (2-byte fp16 d + 32 int8 per 32-block).
+    // Q8_0 tensors are copied as-is; other types are dequantized to f32 and re-quantized to Q8_0.
+    bool read_tensor_as_raw_q8(const std::string& name, int nrows, int K, uint8_t* dst, std::string& err) {
+        auto it = gguf.tensors.find(name);
+        if (it == gguf.tensors.end()) { err = "Missing GGUF tensor: " + name; return false; }
+        const size_t nblk = (size_t)K / 32;
+        const size_t row_bytes = nblk * 34;
+        if (it->second.type == GgmlType::Q8_0) {
+            return gguf.read_raw_slice(it->second, 0, (size_t)nrows * row_bytes, dst, err);
+        }
+        const size_t n_elems = (size_t)nrows * (size_t)K;
+        std::vector<float> f32(n_elems);
+        if (!gguf.read_f32(name, f32.data(), n_elems, err)) return false;
+        for (int r = 0; r < nrows; ++r) {
+            const float* row = f32.data() + (size_t)r * (size_t)K;
+            uint8_t* ob = dst + (size_t)r * row_bytes;
+            for (size_t b = 0; b < nblk; ++b) {
+                const float* x = row + b * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+                const float d = amax / 127.0f;
+                uint16_t dh = host_f32_to_f16_bits(d);
+                std::memcpy(ob + b * 34, &dh, 2);
+                int8_t* q = reinterpret_cast<int8_t*>(ob + b * 34 + 2);
+                if (d > 0.0f) {
+                    const float inv = 1.0f / d;
+                    for (int i = 0; i < 32; ++i) {
+                        int v = (int)std::lrint(x[i] * inv);
+                        if (v > 127) v = 127;
+                        if (v < -127) v = -127;
+                        q[i] = (int8_t)v;
+                    }
+                } else {
+                    std::memset(q, 0, 32);
+                }
+            }
+        }
+        return true;
+    }
+
     bool upload_gguf_q8_tensor(GpuCtx& g, const std::string& name, int N, int K,
                                uint8_t*& dst, std::string& err) {
         if ((K & 31) != 0) return false;
         const size_t nblk = (size_t)K / 32;
         const size_t raw_bytes = (size_t)N * nblk * 34;
         std::vector<uint8_t> raw(raw_bytes);
-        if (!gguf.read_raw(name, raw.data(), raw_bytes, err)) return false;
+        if (!read_tensor_as_raw_q8(name, N, K, raw.data(), err)) return false;
         const size_t packed_bytes = (size_t)N * q8_packed_row_bytes((size_t)K);
         std::vector<uint8_t> packed(packed_bytes);
         repack_q8_rows(raw.data(), N, K, packed.data());
@@ -727,13 +792,11 @@ struct NcEngine::Impl {
     // Unified BF16 OR FP8-E4M3 block-32 linear loader!
     bool load_output_split_gguf(GpuCtx& gl, PeerCtx& p, int vocab, int H, std::string& err) {
         auto it = gguf.tensors.find("output.weight");
-        if (it == gguf.tensors.end() || it->second.type != GgmlType::Q8_0) {
-            err = "split output head requires Q8_0 output.weight"; return false;
-        }
+        if (it == gguf.tensors.end()) { err = "missing output.weight"; return false; }
         const size_t raw_row = (size_t)(H / 32) * 34;
         const size_t total = (size_t)vocab * raw_row;
         std::vector<uint8_t> raw(total);
-        if (!gguf.read_raw("output.weight", raw.data(), total, err)) return false;
+        if (!read_tensor_as_raw_q8("output.weight", vocab, H, raw.data(), err)) return false;
         const int N0 = vocab / 2;
         const int N1 = vocab - N0;
         // main half
@@ -848,7 +911,7 @@ struct NcEngine::Impl {
         g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K));
         if (is_gguf) {
             out.is_fp8 = false;
-            if (p100_q8_dense_on(g) && gguf.is_q8_0(weight_name)) {
+            if (p100_q8_dense_on(g) && (gguf.is_q8_0(weight_name) || q8_dense_all_on())) {
                 if (!upload_gguf_q8_tensor(g, weight_name, N, K, out.q8w, err)) return false;
                 out.stored_q8_0 = true;
                 return true;
@@ -932,7 +995,7 @@ struct NcEngine::Impl {
             g.max_linear_io    = std::max(g.max_linear_io, (size_t)(total_N + K));
             if (p100_q8_dense_on(g)) {
                 bool all_q8 = (K & 31) == 0;
-                for (const auto& it : items) all_q8 = all_q8 && gguf.is_q8_0(it.first);
+                for (const auto& it : items) all_q8 = all_q8 && (gguf.is_q8_0(it.first) || q8_dense_all_on());
                 if (all_q8) {
                     const size_t raw_rb = (size_t)(K / 32) * 34;
                     const size_t map_rb = q8_packed_row_bytes((size_t)K);
@@ -941,9 +1004,7 @@ struct NcEngine::Impl {
                     std::vector<uint8_t> raw(raw_bytes);
                     size_t row_off = 0;
                     for (const auto& it : items) {
-                        size_t tbytes = (size_t)it.second * raw_rb;
-                        auto tit = gguf.tensors.find(it.first);
-                        if (tit == gguf.tensors.end() || !gguf.read_raw_slice(tit->second, 0, tbytes, raw.data() + row_off * raw_rb, err)) return false;
+                        if (!read_tensor_as_raw_q8(it.first, it.second, K, raw.data() + row_off * raw_rb, err)) return false;
                         row_off += (size_t)it.second;
                     }
                     std::vector<uint8_t> packed(map_bytes);
@@ -2660,27 +2721,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 {
                     const int total_N = cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim()
                                       + cfg_.gdp_o_dim() + nh + nh * hh;
-                    const bool gdp_q8 = impl_->p100_q8_dense_on(g) && impl_->gguf.is_q8_0(bp + ".attn_q.weight") &&
-                        impl_->gguf.is_q8_0(bp + ".attn_k.weight") && impl_->gguf.is_q8_0(bp + ".attn_v.weight") &&
-                        impl_->gguf.is_q8_0(bp + ".attn_gate.weight") && impl_->gguf.is_q8_0(bp + ".ssm_alpha.weight") &&
-                        impl_->gguf.is_q8_0(bp + ".ssm_beta.weight");
+                    const bool gdp_all = Impl::q8_dense_all_on() ||
+                        (impl_->gguf.is_q8_0(bp + ".attn_q.weight") &&
+                         impl_->gguf.is_q8_0(bp + ".attn_k.weight") && impl_->gguf.is_q8_0(bp + ".attn_v.weight") &&
+                         impl_->gguf.is_q8_0(bp + ".attn_gate.weight") && impl_->gguf.is_q8_0(bp + ".ssm_alpha.weight") &&
+                         impl_->gguf.is_q8_0(bp + ".ssm_beta.weight"));
+                    const bool gdp_q8 = impl_->p100_q8_dense_on(g) && gdp_all;
                     if (gdp_q8) {
                         const size_t row_bytes = (size_t)(H / 32) * 34;
                         std::vector<uint8_t> raw_all((size_t)total_N * row_bytes);
                         size_t row_off = 0;
                         auto load_raw_rows = [&](const std::string& tname, int nrows) -> bool {
-                            auto tit = impl_->gguf.tensors.find(tname);
-                            if (tit == impl_->gguf.tensors.end()) { err = "missing " + tname; return false; }
-                            size_t nb = (size_t)nrows * row_bytes;
-                            if (!impl_->gguf.read_raw_slice(tit->second, 0, nb, raw_all.data() + row_off * row_bytes, err)) return false;
+                            if (!impl_->read_tensor_as_raw_q8(tname, nrows, H, raw_all.data() + row_off * row_bytes, err)) return false;
                             row_off += (size_t)nrows;
                             return true;
                         };
                         auto load_unperm_q8 = [&](const std::string& tname, int nrows, int n_h, int d_per_h) -> bool {
-                            auto tit = impl_->gguf.tensors.find(tname);
-                            if (tit == impl_->gguf.tensors.end()) { err = "missing " + tname; return false; }
                             std::vector<uint8_t> raw_u((size_t)nrows * row_bytes);
-                            if (!impl_->gguf.read_raw_slice(tit->second, 0, (size_t)nrows * row_bytes, raw_u.data(), err)) return false;
+                            if (!impl_->read_tensor_as_raw_q8(tname, nrows, H, raw_u.data(), err)) return false;
                             const size_t block_bytes = (size_t)d_per_h * row_bytes;
                             for (int h = 0; h < n_h; ++h)
                                 for (int u = 0; u < hh; ++u) {
@@ -2905,7 +2963,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         static const bool no_split_out = [] { const char* e = std::getenv("NC_NO_SPLIT_OUTPUT"); return e && *e && std::string(e) != "0"; }();
         const bool want_split_output = opts.peer_device >= 0 && impl_->is_gguf && !no_split_out &&
-            impl_->gguf.is_q8_0("output.weight") && impl_->p100_q8_dense_on(gl);
+            (impl_->gguf.is_q8_0("output.weight") || Impl::q8_dense_all_on()) && impl_->p100_q8_dense_on(gl);
         impl_->defer_output_split = want_split_output;
         if (!want_split_output) {
             if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err)) return false;
@@ -3196,6 +3254,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 void NcEngine::reset_state() {
     cur_pos_ = 0;
     impl_->lookup_reset();
+    impl_->held_tokens.clear();
+    impl_->ckpt_valid = false;
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
@@ -3237,6 +3297,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
     }
 
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
+    const int start_pos = cur_pos_;
     int done = 0;
     while (done < T) {
         int chunk = std::min(T - done, opts_.max_chunk);
@@ -3408,9 +3469,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                              chunk, H, R, cfg_.norm_eps, gl.stream);
 
         // If MTP is loaded and this is a multi-token prefill, populate MTP KV cache in ONE batched pass
-        // including the boundary pair (token[done], prev_chunk_last_h) when done > 0!
+        // including the boundary pair (token[done], prev hidden) when continuing a chunk or a reused prefix!
         if (impl_->mtp.loaded && T > 1) {
-            if (done > 0 && impl_->mtp.pos < opts_.max_ctx) {
+            if ((done > 0 || start_pos > 0) && impl_->mtp.pos < opts_.max_ctx) {
                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
                                     nullptr, opts_.shortcut_overlap, 0, stats_);
             }
@@ -3419,6 +3480,11 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                 impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1, gl.d_final_h,
                                      mtp_batch, nullptr, opts_.shortcut_overlap, 0, stats_);
             }
+        } else if (impl_->mtp.loaded && T == 1 && start_pos > 0 && impl_->mtp.pos < opts_.max_ctx) {
+            // Single token continuing a cached prefix (sampled decode / one-token suffix): write the boundary
+            // MTP KV pair (prev hidden, this token) so the MTP cache stays aligned (m.pos == cur_pos_ - 1).
+            impl_->run_mtp_step(gl, cfg_, token_ids[0], gl.d_saved_last_h,
+                                nullptr, opts_.shortcut_overlap, 0, stats_);
         }
 
         // Always save last trunk hidden state of this chunk (for next chunk MTP boundary + next decode step)
@@ -3498,10 +3564,110 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         }
     }
     g_ncprof_gate = false;
+    impl_->held_tokens.insert(impl_->held_tokens.end(), token_ids, token_ids + T);
     if (!impl_->suppress_history && impl_->lookup_enabled()) {
         for (int i = 0; i < T; ++i) impl_->lookup_append(token_ids[i]);
     }
     return true;
+}
+
+void NcEngine::save_checkpoint() {
+    if (!impl_) return;
+    auto& im = *impl_;
+    const size_t ng = im.gdp_states.size();
+    im.ckpt_q_conv.resize(ng);
+    im.ckpt_k_conv.resize(ng);
+    im.ckpt_v_conv.resize(ng);
+    im.ckpt_ssm.resize(ng);
+    const size_t q_n = (size_t)cfg_.gdp_q_dim() * 3, k_n = (size_t)cfg_.gdp_k_dim() * 3, v_n = (size_t)cfg_.gdp_v_dim() * 3;
+    const size_t s_n = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
+    for (int b = 0; b < (int)im.blocks.size(); ++b) {
+        const auto& bw = im.blocks[(size_t)b];
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        const size_t idx = (size_t)bw.spec.gdp_idx;
+        auto& gs = im.gdp_states[idx];
+        auto& g = im.gpus[(size_t)bw.gpu_slot];
+        cudaSetDevice(g.dev_id);
+        cudaStreamSynchronize(g.stream);
+        im.ckpt_q_conv[idx].resize(q_n);
+        im.ckpt_k_conv[idx].resize(k_n);
+        im.ckpt_v_conv[idx].resize(v_n);
+        im.ckpt_ssm[idx].resize(s_n);
+        cudaMemcpy(im.ckpt_q_conv[idx].data(), gs.q_conv, q_n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(im.ckpt_k_conv[idx].data(), gs.k_conv, k_n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(im.ckpt_v_conv[idx].data(), gs.v_conv, v_n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(im.ckpt_ssm[idx].data(), gs.ssm, s_n * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    im.ckpt_last_h.resize(im.gpus.size());
+    for (size_t gi = 0; gi < im.gpus.size(); ++gi) {
+        auto& g = im.gpus[gi];
+        cudaSetDevice(g.dev_id);
+        cudaStreamSynchronize(g.stream);
+        im.ckpt_last_h[gi].resize((size_t)cfg_.dim);
+        cudaMemcpy(im.ckpt_last_h[gi].data(), g.d_saved_last_h, (size_t)cfg_.dim * 2, cudaMemcpyDeviceToHost);
+    }
+    im.ckpt_pos = cur_pos_;
+    im.ckpt_mtp_pos = im.mtp.loaded ? im.mtp.pos : 0;
+    im.ckpt_valid = true;
+}
+
+void NcEngine::restore_checkpoint() {
+    auto& im = *impl_;
+    const size_t q_n = (size_t)cfg_.gdp_q_dim() * 3, k_n = (size_t)cfg_.gdp_k_dim() * 3, v_n = (size_t)cfg_.gdp_v_dim() * 3;
+    const size_t s_n = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
+    for (int b = 0; b < (int)im.blocks.size(); ++b) {
+        const auto& bw = im.blocks[(size_t)b];
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        const size_t idx = (size_t)bw.spec.gdp_idx;
+        auto& gs = im.gdp_states[idx];
+        auto& g = im.gpus[(size_t)bw.gpu_slot];
+        cudaSetDevice(g.dev_id);
+        cudaMemcpyAsync(gs.q_conv, im.ckpt_q_conv[idx].data(), q_n * 2, cudaMemcpyHostToDevice, g.stream);
+        cudaMemcpyAsync(gs.k_conv, im.ckpt_k_conv[idx].data(), k_n * 2, cudaMemcpyHostToDevice, g.stream);
+        cudaMemcpyAsync(gs.v_conv, im.ckpt_v_conv[idx].data(), v_n * 2, cudaMemcpyHostToDevice, g.stream);
+        cudaMemcpyAsync(gs.ssm, im.ckpt_ssm[idx].data(), s_n * sizeof(float), cudaMemcpyHostToDevice, g.stream);
+        if (gs.ssm_hist != nullptr) {
+            cudaMemsetAsync(gs.q_conv_hist, 0, (size_t)4 * q_n * 2, g.stream);
+            cudaMemsetAsync(gs.k_conv_hist, 0, (size_t)4 * k_n * 2, g.stream);
+            cudaMemsetAsync(gs.v_conv_hist, 0, (size_t)4 * v_n * 2, g.stream);
+            cudaMemsetAsync(gs.ssm_hist, 0, (size_t)4 * s_n * sizeof(float), g.stream);
+        }
+    }
+    for (size_t gi = 0; gi < im.gpus.size() && gi < im.ckpt_last_h.size(); ++gi) {
+        auto& g = im.gpus[gi];
+        cudaSetDevice(g.dev_id);
+        cudaMemcpyAsync(g.d_saved_last_h, im.ckpt_last_h[gi].data(), (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, g.stream);
+    }
+    for (auto& g : im.gpus) {
+        cudaSetDevice(g.dev_id);
+        cudaStreamSynchronize(g.stream);
+    }
+    cur_pos_ = im.ckpt_pos;
+    im.held_tokens.resize((size_t)cur_pos_);
+    im.lookup_truncate(cur_pos_);
+    if (im.mtp.loaded) im.mtp.pos = im.ckpt_mtp_pos;
+}
+
+int NcEngine::prepare_prompt(const int* ids, int n) {
+    auto& im = *impl_;
+    const int pos = cur_pos_;
+    int lcp = 0;
+    if ((int)im.held_tokens.size() == pos) {
+        const int m = std::min(pos, n);
+        while (lcp < m && ids[lcp] == im.held_tokens[(size_t)lcp]) ++lcp;
+    }
+    // The resident state is a strict prefix of the prompt (previous prompt + what it generated, minus the
+    // last token that was never fed): continue from there.
+    if (pos > 0 && lcp >= pos && n > pos) return pos;
+    // The prompt diverges inside the previous turn but extends the previous prompt boundary: rewind to the
+    // checkpoint saved there (the recurrent state cannot rewind to an arbitrary token).
+    if (im.ckpt_valid && im.ckpt_pos > 0 && lcp >= im.ckpt_pos && n > im.ckpt_pos) {
+        restore_checkpoint();
+        return cur_pos_;
+    }
+    // Anything else: reset (the KV/GDP state cannot be rewound further).
+    reset_state();
+    return 0;
 }
 
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
@@ -3645,6 +3811,7 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
             cudaMemcpyAsync(gs.ssm,    gs.ssm_hist    + (size_t)accepted * s_sz, s_sz * 4, cudaMemcpyDeviceToDevice, g.stream);
         }
         cur_pos_ = saved_pos + accepted + 1;
+        impl_->held_tokens.resize((size_t)cur_pos_);
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
         m.pos = saved_mtp_pos + accepted + 1;

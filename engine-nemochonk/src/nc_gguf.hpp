@@ -20,7 +20,9 @@ enum class GgmlType : uint32_t {
     F32   = 0,
     F16   = 1,
     Q8_0  = 8,
+    Q3_K  = 11,
     Q4_K  = 12,
+    Q5_K  = 13,
     Q6_K  = 14,
     BF16  = 30,
     MXFP4 = 39,
@@ -60,7 +62,9 @@ public:
             case GgmlType::F16:   return 1;
             case GgmlType::BF16:  return 1;
             case GgmlType::Q8_0:  return 32;
+            case GgmlType::Q3_K:  return 256;
             case GgmlType::Q4_K:  return 256;
+            case GgmlType::Q5_K:  return 256;
             case GgmlType::Q6_K:  return 256;
             case GgmlType::MXFP4: return 32;
             default: return 0;
@@ -73,7 +77,9 @@ public:
             case GgmlType::F16:   return 2;
             case GgmlType::BF16:  return 2;
             case GgmlType::Q8_0:  return 34;   // 2B fp16 d + 32B qs
+            case GgmlType::Q3_K:  return 110;  // 32B hmask + 64B qs + 12B scales + 2B d
             case GgmlType::Q4_K:  return 144;  // 2B d + 2B dmin + 12B scales + 128B qs
+            case GgmlType::Q5_K:  return 176;  // 2B d + 2B dmin + 12B scales + 32B qh + 128B qs
             case GgmlType::Q6_K:  return 210;  // 128B ql + 64B qh + 16B scales + 2B d
             case GgmlType::MXFP4: return 17;   // 1B e8m0 + 16B qs
             default: return 0;
@@ -482,6 +488,84 @@ public:
                     uint8_t byte = p[1 + j];
                     dst[b * 32 + j]      = kE2M1[byte & 0x0F] * sc;
                     dst[b * 32 + j + 16] = kE2M1[byte >> 4] * sc;
+                }
+            }
+            return;
+        }
+        if (type == GgmlType::Q3_K) {
+            const int64_t nb = n_elems / 256;
+            const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* p = src + b * 110;
+                const uint8_t* hm = p;         // hmask[32]
+                const uint8_t* q  = p + 32;    // qs[64]
+                const uint8_t* sc = p + 96;    // scales[12]
+                uint16_t dh; std::memcpy(&dh, p + 108, 2);
+                const float d_all = fp16_to_f32(dh);
+                uint32_t aux[4];
+                std::memcpy(aux, sc, 12);
+                const uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+                aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+                float* y = dst + b * 256;
+                int is = 0;
+                uint8_t m = 1;
+                const uint8_t* qq = q;
+                for (int n = 0; n < 256; n += 128) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        float dl = d_all * (float)(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l)
+                            *y++ = dl * (float)((int8_t)((qq[l + 0] >> shift) & 3) - ((hm[l + 0] & m) ? 0 : 4));
+                        dl = d_all * (float)(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l)
+                            *y++ = dl * (float)((int8_t)((qq[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                        shift += 2;
+                        m <<= 1;
+                    }
+                    qq += 32;
+                }
+            }
+            return;
+        }
+        if (type == GgmlType::Q5_K) {
+            const int64_t nb = n_elems / 256;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* p = src + b * 176;
+                uint16_t dh, dminh;
+                std::memcpy(&dh, p, 2);
+                std::memcpy(&dminh, p + 2, 2);
+                const float d = fp16_to_f32(dh);
+                const float dmin = fp16_to_f32(dminh);
+                const uint8_t* sc = p + 4;    // 12
+                const uint8_t* qh = p + 16;   // 32
+                const uint8_t* ql = p + 48;   // 128
+                float* y = dst + b * 256;
+                auto get_sm = [&](int idx, uint8_t& s_out, uint8_t& m_out) {
+                    if (idx < 4) {
+                        s_out = sc[idx] & 63;
+                        m_out = sc[idx + 4] & 63;
+                    } else {
+                        s_out = (sc[idx + 4] & 0xF) | ((sc[idx - 4] >> 6) << 4);
+                        m_out = (sc[idx + 4] >> 4)  | ((sc[idx]     >> 6) << 4);
+                    }
+                };
+                int is = 0;
+                uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc1, m1, sc2, m2;
+                    get_sm(is + 0, sc1, m1);
+                    get_sm(is + 1, sc2, m2);
+                    const float d1 = d * sc1, mm1 = dmin * m1;
+                    const float d2 = d * sc2, mm2 = dmin * m2;
+                    for (int l = 0; l < 32; ++l) *y++ = d1 * (float)((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - mm1;
+                    for (int l = 0; l < 32; ++l) *y++ = d2 * (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - mm2;
+                    ql += 32;
+                    is += 2;
+                    u1 <<= 2; u2 <<= 2;
                 }
             }
             return;

@@ -98,6 +98,29 @@ with a Scream-P100 architecture:
      lookup and copies block compute. Next: dual-card expert split (both PCIe links + HBM) and
      copy/compute overlap, then cache/prefetch tuning; flip it on by default once it wins.
 
+
+## Serve prefix reuse (implemented 2026-12-19)
+
+`scream-nc --serve` now reuses the resident context between requests (the Strata server's `RESUME` / `DONE ... reused` protocol):
+
+- **Extension** — a prompt that extends the resident tokens (previous prompt + what it generated, minus the
+  last token that was never fed) continues from there; no re-read of the shared prefix.
+- **Prompt-boundary rewind** — a checkpoint of the GDP conv/ssm states, last hidden state and MTP pos is
+  saved right after each prompt read (`save_checkpoint`). If the next prompt diverges inside the last generated
+  turn but extends the previous prompt (e.g. a client that strips the model's thinking from the assistant
+  message, or an edited last turn), the state rewinds to that checkpoint and only the new suffix is read.
+  Anything sharing less than the previous prompt resets (the recurrent state cannot be rewound further).
+- MTP KV cache stays aligned across continuations (`m.pos == cur_pos_ - 1`): boundary pair written for
+  multi-token continuations and for single-token continuations (sampled decode / one-token suffix).
+- `GEN` protocol: prints `RESUME <n>` before `PP`; `PP <total> <total> <ms> <tok/s>` (tok/s on the tokens
+  actually read); `DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <accepted> <offered> <reused> 0 0 0 0 0 <prompt_read>`;
+  `INFO ... session_reuse=1`. Unknown `key=value` GEN keys are ignored.
+
+Test (`bench/test_serve_reuse.py`, needs the GPUs): fresh determinism, extension both turns, rewind, sampled
+decode, 2790-token prompt prefill 11.94 s → 0.18 s (~65×), cancel — all PASS, outputs match fresh runs.
+Live via the server: 4440-token conversation — fresh prompt read 15.9 s, follow-up turns 190 ms / 178 ms
+(`reused` 4440 / 4452, `cached_tokens` in usage), total turn 1.0–1.2 s. `nc_unit_test` ALL PASS.
+
 ## Notes
 - Current live service stays `strata-nemochonk.service` on :8082; rollback
   `strata-qwen-scream-q5.service` untouched.

@@ -87,6 +87,18 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
+    // Prepare the engine state for a serve request's prompt: the tokens committed in the resident state are
+    // held (size == cur_pos_). If the prompt strictly extends the resident state, it continues from there;
+    // if it diverges after the prompt boundary saved by save_checkpoint(), the state is rewound to there;
+    // otherwise the state is reset. Returns the number of prompt tokens that need not be read again
+    // (0 = state was reset). Continue with forward_tokens(ids + result, n - result, ...).
+    int prepare_prompt(const int* ids, int n);
+
+    // Save the prompt-boundary checkpoint (GDP conv/ssm state, last hidden state, MTP pos): call right after
+    // the prompt read (before decoding) so a later prompt that diverges inside this turn can rewind here.
+    void save_checkpoint();
+    void restore_checkpoint();
+
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
     // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.
