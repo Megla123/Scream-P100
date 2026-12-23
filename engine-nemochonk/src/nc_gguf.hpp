@@ -427,6 +427,11 @@ public:
         return it != tensors.end() && it->second.type == GgmlType::Q8_0;
     }
 
+    bool is_bf16(const std::string& name) const {
+        auto it = tensors.find(name);
+        return it != tensors.end() && it->second.type == GgmlType::BF16;
+    }
+
     bool read_raw(const std::string& name, void* dst, size_t nbytes, std::string& err) const {
         auto it = tensors.find(name);
         if (it == tensors.end()) { err = "Missing GGUF tensor: " + name; return false; }

@@ -141,6 +141,7 @@ void print_usage() {
         "  --mtp-depth K          MTP draft depth 1..3 (default: 3)\n"
         "                        (works for GGUF: the draft head is the blk.N nextn block)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+        "  --dump-ids FILE        Write the generated greedy token IDs (comma-separated) for parity checks\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
@@ -374,7 +375,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv, dump_ids_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -424,6 +425,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--dump-ids") dump_ids_path = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -662,6 +664,11 @@ int main(int argc, char** argv) {
     }
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
+    if (!dump_ids_path.empty()) {
+        std::ofstream ofs(dump_ids_path);
+        for (size_t i = 0; i < gen_ids.size(); ++i) ofs << (i ? "," : "") << gen_ids[i];
+        ofs << "\n";
+    }
 
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0

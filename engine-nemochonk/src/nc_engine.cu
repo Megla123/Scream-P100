@@ -674,6 +674,16 @@ struct NcEngine::Impl {
         return !off && g.sm_version < 75;
     }
 
+    // The supported file is the MXFP4_MOE GGUF with Q8_0 dense weights
+    // (foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF). The ggml-org "MXFP4"
+    // preview file ships BF16 dense weights; on sm_60 they can only be rounded to
+    // FP16 (lossy) and the reviewer measured different greedy output from it.
+    // Refuse it unless the user explicitly asks for the lossy fallback.
+    static bool allow_bf16_dense() {
+        static const bool on = [] { const char* e = std::getenv("NC_ALLOW_BF16_DENSE"); return e && *e && std::string(e) != "0"; }();
+        return on;
+    }
+
     static bool q8_dense_all_on() {
         static const bool on = [] { const char* e = std::getenv("NC_Q8_DENSE_ALL"); return e && *e && std::string(e) != "0"; }();
         return on;
@@ -915,6 +925,13 @@ struct NcEngine::Impl {
                 if (!upload_gguf_q8_tensor(g, weight_name, N, K, out.q8w, err)) return false;
                 out.stored_q8_0 = true;
                 return true;
+            }
+            if (gguf.is_bf16(weight_name) && !allow_bf16_dense()) {
+                err = "unsupported BF16 dense weight '" + weight_name + "': engine-nemochonk targets the "
+                      "MXFP4_MOE GGUF with Q8_0 dense weights (e.g. foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF "
+                      "*-MXFP4_MOE-*.gguf). The ggml-org BF16-dense file is not supported: on sm_60 it can only run as "
+                      "lossy FP16 and does not guarantee llama.cpp parity. Set NC_ALLOW_BF16_DENSE=1 to force it.";
+                return false;
             }
             if (!p100_fp16_dense_on(g)) return upload_bf16(g, weight_name, (size_t)N * K, out.bf16, err);
             std::vector<uint16_t> buf((size_t)N * (size_t)K);

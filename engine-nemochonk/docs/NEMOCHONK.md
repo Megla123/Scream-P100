@@ -121,6 +121,24 @@ decode, 2790-token prompt prefill 11.94 s → 0.18 s (~65×), cancel — all PAS
 Live via the server: 4440-token conversation — fresh prompt read 15.9 s, follow-up turns 190 ms / 178 ms
 (`reused` 4440 / 4452, `cached_tokens` in usage), total turn 1.0–1.2 s. `nc_unit_test` ALL PASS.
 
+## Supported GGUF and parity (2026-12-22 review follow-up)
+
+- **Target file:** the MXFP4_MOE GGUF with Q8_0 dense weights
+  (`foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF`, `*-MXFP4_MOE-*.gguf`).
+  The `ggml-org` preview file has **BF16 dense** weights; on sm_60 they are rounded to
+  FP16, which is lossy. `upload_linear` now refuses a BF16-dense GGUF with an explicit
+  message (`NC_ALLOW_BF16_DENSE=1` forces the lossy fallback for experiments).
+- **Build:** `build.sh` has no hard-coded CUDA path, compiler or Ninja requirement; it
+  auto-detects `nvcc`/host compiler/generator and accepts `CUDA`, `CUDACXX`, `CXX_`,
+  `CUDAHOSTCXX`, `CMAKE_GENERATOR`, `ARCH`, `BUILD`, `JOBS`.
+- **Parity harness:** `bench/parity_check.py` checks determinism, greedy `--mtp 0` vs
+  `--mtp 1` token-id equality (with and without `NC_LOOKUP`), and optional llama.cpp
+  reference logits (top-1/top-16, symmetric KL). `--dump-ids FILE` and the existing
+  `--dump-taps DIR` provide the inputs.
+- **Hardware note:** these code changes were built/checked on a box without P100s
+  (only a GTX 1070 was installed at the time), so the full parity run on 2×P100 still
+  needs to be executed on the P100 box with the supported Q8_0-dense GGUF.
+
 ## Notes
 - Current live service stays `strata-nemochonk.service` on :8082; rollback
   `strata-qwen-scream-q5.service` untouched.
