@@ -69,6 +69,7 @@ Each row ran the same kinds of test:
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ²<br>**99.3** on its own prompts | 170.6 / 167.6 | 796 ²<br>**1,031** on a 4k prompt | 256k / 512k | small: the model is in VRAM | exact |
 | 🆕 **`mg`**, our own engine<br>`engine-mg/` | [**Muse Glimmer 1.5**](engine-mg/README.md) · Q4_K (INT4)<br>Meta, 30B **dense** | **88** ⁹<br>52 without drafts | 162 ⁹ | **433** ⁹<br>401 on a 32.7k prompt<br>486 / 455 with `MG_READ_POWER=185` | **1M** | small: the model is in VRAM | KL 0.0009-0.003 against llama.cpp |
 | **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | **101** ⁶ | 108 ⁶ | **1,490** ⁶<br>1,100 on a 4.2k prompt<br>990 / 810 with `M5N_PF_HALF=0` (FP32) | 128k / 256k / 512k | ~52 GB free | KL 0.0003-0.0022 against llama.cpp, read in FP16 or FP32 (Q8_0 upload; 0.0001-0.0016 on BF16) |
+| 🧪 **`engine-nemochonk`** (branch `feat/nemochonk`)<br>`bash engine-nemochonk/build.sh` | [**Mistral 5 Nano**](docs/NEMOCHONK.md) · MXFP4_MOE<br>Mistral, 95.2B MoE, 6.7B active | **108.9** ¹⁰<br>(tg64 bench) | — | **276.6** ¹⁰<br>(pp128 prefill) | 256k | 110 GB | exact |
 | **`strata-split-2`**<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
 | | Qwen3.8-Flash-Next 125B · UD-Q4_K_XL<br>Unsloth | 55.5 | 67.6 / 71.5 | 958 | 512k | 96 GB, or 64 GB | exact |
 | | ⚠️ Qwen3.8-Flash-Next 125B · **fast** UD-Q4_K_XL<br>the Coder's experts, for code and English | 73.9 | 125.1 / 126.4 | 1,007 | 512k | 96 GB, or 32 GB | lossy |
@@ -120,6 +121,7 @@ level, not bit for bit ([docs/Q4E.md](docs/Q4E.md#two-tesla-m40-24-gb-sm_52)).<b
 ⁹ On its own prompts at 125 W, not the shared tests above: writing with Meta's DFlash 2 drafter, the average of 20 prompts (code up to
 130; 52 one token at a time, the same replies), and a 3,635-token prompt read in chunks of 1024 (401 at 32.7k). With the opt-in
 `MG_READ_POWER=185`, through the server: 4,043 tokens at 486, 30,543 at 455. The edit: a Python file rewritten with a function renamed and an argument added. The model is dense, so every token runs all 30B weights and reading is compute-bound. ([Muse Glimmer 1.5](#-muse-glimmer-15-an-engine-of-its-own))
+¹⁰ Mistral 5 Nano on `engine-nemochonk`, the engine's own bench (pp128 / tg64, MTP depth 2, 256k context): 108.9 tok/s decode, 276.6 tok/s prefill. Alternate P100 engine on branch `feat/nemochonk`; needs ~110 GB RAM and the MXFP4_MOE GGUF only ([docs/NEMOCHONK.md](docs/NEMOCHONK.md)).
 
 The engines come from these places:
 
@@ -130,6 +132,7 @@ The engines come from these places:
 | **`ink2`** (`engine-inkling2/`) | **Not a Strata fork.** We wrote it from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. It uses llama.cpp only as a library, for the tokenizer and the picture encoder (mtmd, on the CPU). |
 | **`m5n`** (`engine-m5n/`) | **Not a Strata fork.** We wrote it from scratch for Mistral 5 Nano (NemoChonk-Nano-95B-A7B): every layer on both cards, the MXFP4 experts in page-locked RAM with a VRAM cache, its own kernels, prompt read in chunks, verify windows and the MTP head, served by its own OpenAI-compatible server. The model's math follows llama.cpp's `src/models/nemochonk.cpp`, written from its description. |
 | **`mg`** (`engine-mg/`) | **Not a Strata fork.** We wrote it from scratch for Meta's Muse Glimmer 1.5, a dense 30B. Every layer runs on both cards, with f16 mat-vec kernels for windows of 1 to 8 tokens, Meta's DFlash 2 drafter on the cards, an f16 GEMM that grew out of q4e's and a FlashAttention-style kernel for reading, and a K/V ring on the sliding-window layers, so the full 1M context fits on the cards. It has its own OpenAI-compatible server that reads only what a turn adds. The model's math follows llama.cpp's `src/models/muse-glimmer.cpp`. |
+| **`engine-nemochonk`** (`engine-nemochonk/`, branch `feat/nemochonk`) | **Alternate P100 engine for Mistral 5 Nano, not a Strata fork from main.** Ours: CUDA kernels, peer expert-parallel path, split output head, AVX-512 CPU experts, lookup/MTP drafting; its NemoChonk model math, GGUF reader, Tekken tokenizer, MTP loader and serve protocol come from our phase-1 Strata NemoChonk fork (`RubenTorney/Strata` branch `feat/nemochonk-nano-95b`, MIT), adapted for the P100. Standalone project: [github.com/blackttc55/scream-nc](https://github.com/blackttc55/scream-nc). Prefer `engine-m5n` for Mistral 5 Nano on two P100s. |
 | **`engine-hy4`** (branch `hy4-test`) | Also written from scratch, for Hy4's Engram tables, indexed sparse attention and latent experts, on the split engine's idea. |
 
 **Which one?**
@@ -155,6 +158,9 @@ The engines come from these places:
   - A 95B MoE: its experts wait in RAM, and a cache in VRAM holds the ones in use.
   - It writes 101 tok/s and reads a 33.6k prompt at 1,490 (990 in FP32, a switch), at 125 W.
   - Up to 512k of context, and it reads pictures.
+- 🧪 **`engine-nemochonk`** (branch `feat/nemochonk`) is an alternate, experimental P100 engine for Mistral 5 Nano.
+  - Standalone project: [github.com/blackttc55/scream-nc](https://github.com/blackttc55/scream-nc) · [guide](docs/NEMOCHONK.md).
+  - 108.9 tok/s decode / 276.6 prefill on its own bench; exact MXFP4; 256k context, ~110 GB RAM.
 
 ## 🚀 Quick start
 
@@ -192,6 +198,17 @@ bash engine-m5n/serve/run_server.sh --model /data/NemoChonk-Nano-95B-A7B-Preview
 bash engine-mg/build.sh
 engine-mg/serve/run_server.sh --model /data/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --drafter /data/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --alias muse-glimmer-1.5 --port 8080 -c 262144      # up to 1048576
+```
+
+🧪 **`engine-nemochonk`** (branch `feat/nemochonk`) is an alternate P100 engine for Mistral 5 Nano
+([guide](docs/NEMOCHONK.md); ~110 GB of RAM, MXFP4_MOE shards only, BF16-dense files are refused):
+
+```bash
+bash engine-nemochonk/build.sh                   # -> engine-nemochonk/build/scream-nc (sm_60)
+engine-nemochonk/build/scream-nc \
+  --model /data/nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf \
+  --gpu-ids 0 --peer-device 1 --ctx 262144 --promote 0 --mtp 1 --mtp-depth 2 \
+  --chunk 512 --vram-reserve-gb 0.35 --cpu-threads 15 --chat "What is 17*23?" --gen 32
 ```
 
 🧠 **Qwen3.8-Flash-Next 125B** (IQ3_S) needs 96 GB of RAM and about 95 GB free. The other files and modes are under
@@ -718,6 +735,7 @@ the expert cache settles (q4e takes up to four at once). What has and has not be
 | [docs/INKLING2.md](docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~99 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
 | [engine-mg/README.md](engine-mg/README.md) | 🆕 Meta's **Muse Glimmer 1.5** (dense 30B) on `mg`, our own engine, measured on one machine only: 88 tok/s writing with Meta's DFlash 2 drafter (52 without), 433 tok/s reading (486 with the opt-in 185 W while reading), the full 1M context on the cards, an OpenAI-compatible server that reads only what a turn adds, tool calls |
 | [engine-m5n/README.md](engine-m5n/README.md) | Mistral AI's **Mistral 5 Nano** (preview) on `m5n`, our own engine, measured on one machine only: 101 tok/s writing, 1,490 tok/s reading a 33.6k prompt from a cold expert cache (1,100 at 4.2k; 990 / 810 in FP32, a switch), up to 512k of context, the experts in page-locked RAM with a VRAM cache, its own OpenAI-compatible server with pictures |
+| [docs/NEMOCHONK.md](docs/NEMOCHONK.md) | 🧪 **Alternate P100 engine for Mistral 5 Nano** (`engine-nemochonk/`, branch `feat/nemochonk`): MXFP4_MOE GGUF only, peer expert-parallel + AVX-512 CPU experts, 108.9 tok/s decode / 276.6 prefill on its engine bench, 256k context, ~110 GB RAM; standalone [scream-nc](https://github.com/blackttc55/scream-nc) |
 | [docs/KEPLER.md](docs/KEPLER.md) | q4e on two Quadro K6000 12 GB (Kepler, CUDA 11.8), a contributor's runs: 55.8 tok/s writing, 134.6 reading |
 | [docs/INKLING2-P5000.md](docs/INKLING2-P5000.md) | Inkling 2 Mini on one and two Quadro P5000 16 GB, a contributor's runs |
 | [Branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md) | ⚠️ **Test build** for Tencent Hy4 flash on the same two P100, an engine of its own, measured on one machine only: IQ3_XXS, 64k, 96 GB of RAM, 337 / 442 tok/s reading (`engine-hy4/`) |
@@ -740,6 +758,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 | 20 Dec 2026 | 🌀 **Mistral 5 Nano** takes a **128k, 256k or 512k** context, reads pictures, reads prompts layer by layer (717 tok/s on 4,198 tokens) and writes 70-71 tok/s ([more](engine-m5n/README.md#context-sizes)) |
 | 20 Dec 2026 | 🔆 **Muse Glimmer 1.5** on `mg`, an engine of its own, two days after the model came out: Meta's dense 30B at 48 tok/s writing and 345 reading, the full 1M context on the cards, a server that reads only what a turn adds ([more](#-muse-glimmer-15-an-engine-of-its-own)) |
 | 19 Dec 2026 | 🌀 **Mistral 5 Nano** on `m5n`, an engine of its own: 57-61 tok/s writing, 530 reading; later that night, with the same bits, 57-65 writing (2x at a 33k depth) and 665 reading with a warm expert cache ([more](#-mistral-5-nano-an-engine-of-its-own)) |
+| 19 Dec 2026 | 🧪 **Mistral 5 Nano on `engine-nemochonk`** (branch `feat/nemochonk`, alternate P100 engine): 108.9 tok/s decode / 276.6 prefill on its own bench, exact MXFP4, 256k context, 110 GB RAM ([guide](docs/NEMOCHONK.md)) |
 | 19 Dec 2026 | 🧪 **q4e on two Tesla M40 24 GB** (`ARCH=sm_52`): Qwen4-35B-A3B at 89.7 tok/s writing, 787 reading ([more](#two-tesla-m40-24-gb)) |
 | 19 Dec 2026 | 🤝 **Quadro P5000 builds** of `strata-split-2`, q4e and `ink2` (mdh-technics, #57); `FNX_ROWS_K2560`, a faster decode kernel for Flash-Next's UD-Q4_K_XL, the same sums (Leachman-p100, #69); `--rope-scaling none` (ggppdk, #67) |
 | 18 Dec 2026 | 🤝 **q4e on two Tesla P40 24 GB** with a 384k profile, 117.9 tok/s (spamferkel, #61) ([more](#two-tesla-p40-24-gb)); more GGUFs load (ggppdk, #65) |
