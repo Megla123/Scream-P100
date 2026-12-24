@@ -13,6 +13,22 @@
 #pragma once
 #include "q4e_win.cuh"
 
+// the build's SM (q4e.cu / build.sh: -DQ4E_ARCH=61 for Quadro P5000, 60 otherwise); Q4E_F16=1: the P100's f16 prompt path on
+// sm_61, the comparison build (q4e.cu). Direct includers get the defaults.
+#ifndef Q4E_ARCH
+#define Q4E_ARCH 60
+#endif
+#ifndef Q4E_F16
+#define Q4E_F16 0
+#endif
+#ifndef Q4E_F32
+#if defined(Q4E_TITAN)
+#define Q4E_F32 0   // Titan Xp has its own f32 prompt path (k_gemm32 under Q4E_TITAN)
+#else
+#define Q4E_F32 (Q4E_ARCH >= 61 && !Q4E_F16)
+#endif
+#endif
+
 // x staged a quarter turn on in k_gemm (fewer register bank clashes, the same bits); -DQ4E_PF_ROT=0: as it was
 #ifndef Q4E_PF_ROT
 #define Q4E_PF_ROT 1
@@ -236,6 +252,93 @@ __device__ __forceinline__ void kq_dec(const Raw& r, int k0, int h, uint4* out) 
         out[3] = make_uint4(cv(vb[2], a1, 0x4140u), cv(vb[2], a1, 0x4342u), cv(vb[3], a1, 0x4140u), cv(vb[3], a1, 0x4342u));
     }
 }
+
+#if Q4E_F32
+// ---------------------------------------------------------------- f32 units (sm_61)
+// On GP104 (Quadro P5000) FP16 runs at 1/64 of the f32 rate: the decoders below produce f32 values, and k_gemm32 multiplies
+// them in f32. Same weights, activations and sums as the f16 path, rounded differently (f32, not f16): the P100 release's
+// answers at rounding level, as the M40 port's were. A byte becomes a float with a permute into 2^23's mantissa and one add
+// (I2F is quarter rate); the bias and scale fold into one FMA a value.
+__device__ __forceinline__ float b2f(uint32_t w, int i) {
+    return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7440u | i)) - 8388608.0f;
+}
+__device__ __forceinline__ float h2f(uint32_t u) { return __half2float(__ushort_as_half((unsigned short) u)); }
+// Q8_0 values: q d, q the signed byte (the sign bit flipped like q8_dec, then -128), exact, one rounding of the product
+__device__ __forceinline__ void q8_dec32(const Raw& r, float (&o)[32]) {
+    const float d0 = h2f(r.s & 0xFFFFu), d1 = h2f(r.s >> 16);
+    const float c0 = -128.0f * d0, c1 = -128.0f * d1;
+    const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w}, wb[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            o[4 * k + i] = fmaf(b2f(wa[k] ^ 0x80808080u, i), d0, c0);
+            o[16 + 4 * k + i] = fmaf(b2f(wb[k] ^ 0x80808080u, i), d1, c1);
+        }
+}
+// K-quant values: d sc q - dmin m (Q4_K, Q5_K) or d sc (q - 32) (Q6_K), q exact
+template <int TY>
+__device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float (&o)[32]) {
+    const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // UD-Q3_K_XL's experts: the f16 units as floats (exact)
+        uint4 u[4];
+        iq_dec<TY>(r, (k0 >> 6) & 3, h, u);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t uw[4] = {u[q].x, u[q].y, u[q].z, u[q].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(u2h(uw[k]));
+                o[8 * q + 2 * k] = f.x, o[8 * q + 2 * k + 1] = f.y;
+            }
+        }
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+        const int j = (k0 >> 6) & 3;
+        int sc0, m0, sc1, m1;
+        kq_scale_min(r.c, 2 * j, sc0, m0);
+        kq_scale_min(r.c, 2 * j + 1, sc1, m1);
+        const float d = h2f(r.c.x & 0xFFFFu), dm = h2f(r.c.x >> 16);
+        const float a0 = d * (float) sc0, b0 = -dm * (float) m0, a1 = d * (float) sc1, b1 = -dm * (float) m1;
+        uint32_t lo[4], hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            lo[k] = wa[k] & 0x0F0F0F0Fu;
+            hi[k] = (wa[k] >> 4) & 0x0F0F0F0Fu;
+            if constexpr (TY == T_Q5_K) {
+                const uint32_t qh = k == 0 ? r.b.x : (k == 1 ? r.b.y : (k == 2 ? r.b.z : r.b.w));
+                lo[k] |= ((qh >> (2 * j)) & 0x01010101u) << 4;
+                hi[k] |= ((qh >> (2 * j + 1)) & 0x01010101u) << 4;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o[4 * k + i] = fmaf(b2f(lo[k], i), a0, b0);
+                o[16 + 4 * k + i] = fmaf(b2f(hi[k], i), a1, b1);
+            }
+    } else {
+        const int o4 = 4 * ((k0 >> 6) & 1);
+        const float d = h2f(r.s & 0xFFFFu);
+        const float a0 = d * (float) (int8_t) ((r.s >> 16) & 0xFFu), a1 = d * (float) (int8_t) (r.s >> 24);
+        const float b0 = -32.0f * a0, b1 = -32.0f * a1;
+        const uint32_t wb[4] = {r.b.x, r.b.y, r.b.z, r.b.w}, wc[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+        uint32_t va[4], vb[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            va[k] = ((wa[k] >> o4) & 0x0F0F0F0Fu) | (((wc[k] >> o4) & 0x03030303u) << 4);
+            vb[k] = ((wb[k] >> o4) & 0x0F0F0F0Fu) | (((wc[k] >> (o4 + 2)) & 0x03030303u) << 4);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o[4 * k + i] = fmaf(b2f(va[k], i), a0, b0);
+                o[16 + 4 * k + i] = fmaf(b2f(vb[k], i), a1, b1);
+            }
+    }
+}
+#endif  // Q4E_F32
 
 // ---------------------------------------------------------------- the product
 // FOLD: 0 the f16 sums go to f32 every 64 columns, 1 every 32, 2 every 64 with a lane's two rows' halves added in f16 first
@@ -522,6 +625,92 @@ __global__ void __launch_bounds__(NT) k_gemm32(const P p) {
 }
 
 #endif  // Q4E_TITAN
+
+#if Q4E_F32
+// The same product in f32 (sm_61): NT threads, RG row groups of RL rows (BM = RG RL weight rows) x NT / RG token groups of TL
+// tokens. A k-step decodes BM x 64 weights and stages BT x 64 f32 activations; a lane owns TL tokens x RL rows of sums and walks
+// the k-step's sixteen 4-value runs, one run a weight and x float4 a row and token. The shared rows are padded to 68 floats: a
+// lane's float4 then meets a bank no other lane of its quarter-warp uses (the runs a lane starts on are its tid & 15 and wrap).
+// 128 rows x 32 tokens is 43.5 KB: two blocks an SM.
+template <class P, int NT, int RG, int RL, int TL>
+__global__ void __launch_bounds__(NT, 2) k_gemm32(const P p) {
+    constexpr int BM = RG * RL, BT = (NT / RG) * TL, UPT = 2 * BM / NT, XPT = BT * 8 / NT;
+    static_assert(NT % RG == 0 && (2 * BM) % NT == 0 && (BT * 8) % NT == 0 && RG >= 8, "q4e_pf: f32 tile shape");
+    static_assert((BM + BT) * (KS + 4) * 4 <= 48 * 1024, "q4e_pf: f32 tiles over the 48 KB of static shared memory");
+    __shared__ __align__(16) float sw[BM][KS + 4];
+    __shared__ __align__(16) float sx[BT][KS + 4];
+    typename P::Tile c;
+    if (!p.template setup<BM, BT>(c)) return;
+    const int tid = threadIdx.x, ni = tid % RG, ti = tid / RG;
+    const uint4* xp[XPT];
+#pragma unroll
+    for (int j = 0; j < XPT; ++j) xp[j] = p.xrow(c, (tid + j * NT) >> 3);
+    Raw raw[UPT];
+    uint4 xv[XPT];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT;
+            p.wload(c, u >> 1, u & 1, k0, raw[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) xv[j] = xp[j] ? __ldg(xp[j] + (k0 >> 3) + ((tid + j * NT) & 7)) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    float s[TL][RL];
+#pragma unroll
+    for (int i = 0; i < TL; ++i)
+#pragma unroll
+        for (int r = 0; r < RL; ++r) s[i][r] = 0.f;
+    fetch(0);
+    for (int k0 = 0; k0 < p.K; k0 += KS) {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT, lr = u >> 1, h = u & 1;
+            float o[32];
+            p.wdec32(c, raw[j], k0, h, o);
+            // the unit's first 16 values are columns 16 h .. 16 h + 15, its second 16 are 32 + 16 h ..
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                *(float4*) &sw[lr][16 * h + 4 * k] = make_float4(o[4 * k], o[4 * k + 1], o[4 * k + 2], o[4 * k + 3]);
+                *(float4*) &sw[lr][32 + 16 * h + 4 * k] = make_float4(o[16 + 4 * k], o[16 + 4 * k + 1], o[16 + 4 * k + 2], o[16 + 4 * k + 3]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) {
+            const int v = tid + j * NT, row = v >> 3, ch = v & 7;
+            const uint32_t u[4] = {xv[j].x, xv[j].y, xv[j].z, xv[j].w};
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u[h]));
+                *reinterpret_cast<float2*>(&sx[row][8 * ch + 2 * h]) = f;
+            }
+        }
+        if (k0 + KS < p.K) fetch(k0 + KS);
+        __syncthreads();
+        int cc = tid & 15;
+#pragma unroll
+        for (int st = 0; st < 16; ++st) {
+            float4 wr[RL], xr[TL];
+#pragma unroll
+            for (int r = 0; r < RL; ++r) wr[r] = *reinterpret_cast<const float4*>(&sw[ni * RL + r][4 * cc]);
+#pragma unroll
+            for (int i = 0; i < TL; ++i) xr[i] = *reinterpret_cast<const float4*>(&sx[ti * TL + i][4 * cc]);
+#pragma unroll
+            for (int i = 0; i < TL; ++i)
+#pragma unroll
+                for (int r = 0; r < RL; ++r) {
+                    s[i][r] = fmaf(wr[r].x, xr[i].x, s[i][r]);
+                    s[i][r] = fmaf(wr[r].y, xr[i].y, s[i][r]);
+                    s[i][r] = fmaf(wr[r].z, xr[i].z, s[i][r]);
+                    s[i][r] = fmaf(wr[r].w, xr[i].w, s[i][r]);
+                }
+            cc = (cc + 1) & 15;
+        }
+    }
+    p.epi(c, ti * TL, ni * RL, s);
+}
+#endif  // Q4E_F32
 // Y[t][r] (+)= g_t scale W[r] . X[t] for Q8_0 rows, g_t = sigmoid(gs[t gstride]) or 1; blocks (row tiles, token tiles, splits):
 // split z takes columns z K .. z K + K - 1 of the rows (ldw long) and of X, and writes Y + z ysplit
 struct Dense8 {
@@ -553,6 +742,9 @@ struct Dense8 {
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int, int, float* o) const { q8_dec32(r, o); }
+#endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int, int, float (&o)[32]) const { q8_dec32(r, o); }
 #endif
     __device__ const uint4* xrow(const Tile& c, int tl) const {
         return tl < c.nt ? (const uint4*) (X + (size_t) (c.t0 + tl) * ldx + (size_t) c.z * K) : nullptr;
@@ -603,6 +795,9 @@ struct HcUp {
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int, int, float* o) const { q8_dec32(r, o); }
+#endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int, int, float (&o)[32]) const { q8_dec32(r, o); }
 #endif
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (lo + (size_t) (c.t0 + tl) * LR) : nullptr; }
     template <int TL, int RL>
@@ -672,6 +867,9 @@ struct MoeGU {
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float* o) const { kq_dec32<TY>(r, k0, h_, o); }
 #endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float (&o)[32]) const { kq_dec32<TY>(r, k0, h_, o); }
+#endif
     __device__ const uint4* xrow(const Tile& c, int tl) const {
         return tl < c.nt ? (const uint4*) (x + (size_t) (mt.list[c.t0 + tl] >> 3) * N) : nullptr;
     }
@@ -719,6 +917,9 @@ struct MoeDown {
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float* o) const { kq_dec32<TY>(r, k0, h_, o); }
+#endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float (&o)[32]) const { kq_dec32<TY>(r, k0, h_, o); }
 #endif
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (h + (size_t) mt.list[c.t0 + tl] * FFH) : nullptr; }
     template <int TL, int RL>
@@ -1293,7 +1494,8 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
             for (int e = tid; e < NB * 8; e += 256) {
                 const int row = e >> 3, c4 = e & 7;
                 const int j = min(j0 + row, nvt - 1);
-                ks[row][c4] = ldh4(Kpool + (size_t) j * IDX_D + d0 + 4 * c4);
+                const float4 v = ldh4(Kpool + (size_t) j * IDX_D + d0 + 4 * c4);
+                ks[row][c4] = make_float4(v.y, v.z, v.w, v.x);   // a quarter turn: q's and k's value of a dim in different register banks
             }
             __syncthreads();
 #pragma unroll
@@ -1306,7 +1508,7 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
 #pragma unroll
-                    for (int j = 0; j < JB; ++j) acc[i][j] += qq[i].x * kk[j].x + qq[i].y * kk[j].y + qq[i].z * kk[j].z + qq[i].w * kk[j].w;
+                    for (int j = 0; j < JB; ++j) acc[i][j] += qq[i].x * kk[j].w + qq[i].y * kk[j].x + qq[i].z * kk[j].y + qq[i].w * kk[j].z;
             }
         }
 #pragma unroll
@@ -1687,6 +1889,247 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
     for (int h = 0; h < 8; ++h) pp[h * 258 + 2 + d] = acc[h];
     if (lane == 0) pp[w * 258] = m, pp[w * 258 + 1] = l;
 }
+// k_pf_qsa2 (16 Dec, Q4E_PF_QSA2=1): k_pf_qsa's parts bit for bit with fewer instructions and shared-memory reads a product (after
+// JahadTK/Project-Neo attnc.cu (MIT), k_qsa_attend_c: q in registers, 4 heads x 2 keys of scores and 8 heads x 4 dims of sums a
+// thread, the next rows loaded while a step is used). A block is 64 threads (two warps) for block g of G of token t and takes
+// k_pf_qsa's tiles (segments, every G-th tile of 32 list entries) in k_pf_qsa's order, a tile in steps of 8 rows: its K steps, the
+// softmax, its V steps.
+// - a step's 8 rows go through shared memory as f32: warp w loads rows 4 w .. 4 w + 3 whole (16 bytes a lane, a row a load, where
+//   k_pf_qsa's K loads take 8 bytes of 32 rows), converts every value once and stores dims 32 ds + 4 i of a row at
+//   buf[row][8 ds + ((i + ds) & 7)] (no bank conflicts); the next step's rows are loaded while this one is used. Lane j resolves
+//   tile entry j's row (list, block table or staging map) once a tile, while the tile before is used; a step's loads take the rows
+//   from it by shuffle (16 Dec, sm_75: 10.0 -> 8.0 us a token at ~36k against the list read before each step's loads)
+// - scores: thread (ds, kp) = (tid & 7, tid >> 3 & 3) of warp w keeps q of heads 4 w .. 4 w + 3, dims 32 ds .. 32 ds + 31 in 128
+//   registers and makes keys 2 kp, 2 kp + 1 of the step: k_pf_qsa's slice-ds sums (0, then + q_d k_d for d = 32 ds .. 32 ds + 31 in
+//   order), into P[key][slice ds, heads 4 w ..] (slot (2 ds + (w ^ ds >> 2)) ^ (key & 7): no bank conflicts)
+// - after a tile's K steps warp w does k_pf_qsa's softmax of heads 4 w .. 4 w + 3 (lane: key): 0 + P0 + .. + P7 in slice order, the
+//   scale and mask, the max and sum butterflies, m and l; e and fo into P's slots this thread has read (e of key j: P[j][w ^ (j & 7)],
+//   fo: P[0][2 + w])
+// - sums: thread tid keeps dims 4 tid .. 4 tid + 3 of all 8 heads, times fo once a tile, then + e_j v_j over the tile's keys in order
+// Only the work's split, the loads and the staging differ: every product, sum, max, exp and their order are k_pf_qsa's (its PTX: fma
+// chains from 0, add.f32 of the slices from 0, mul / selp / sub / ex2 a head, l = fma(l, fo, lt fc), acc *= fo, acc = fma(e, v, acc)),
+// so the parts are the same bits (bench/mb_qsa2.cu: one tier, two tiers through kt, staged segments whole and gathered, G 1-4).
+// 16 KB of shared memory and <= 255 registers (sm_60: 252, no spills): four blocks an SM
+__global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
+                                                   const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
+                                                   float* __restrict__ part, KvTier kt = KvTier{}, int seg0 = 0, int seg1 = 1 << 20,
+                                                   const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
+                                                   const int* __restrict__ smap = nullptr) {
+    const int t = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int n = pln[t], G = gridDim.x, g = blockIdx.x;
+    const int* plist = pl + (size_t) t * plstride;
+    float* pp = part + ((size_t) t * G + g) * 8 * 258;
+    __shared__ float4 buf[8][64];   // a step's 8 rows of K or V as f32
+    __shared__ float4 P[32][16];    // the tile's slice sums, then e and fo
+    const int ds = tid & 7, kp = (tid >> 3) & 3;
+    float4 qr[4][8];   // q of heads 4 w + h, dims 32 ds + 4 i ..
+    {
+        const float* qt = qkv + (size_t) t * 4608 + 32 * ds;
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qr[h][i] = *(const float4*) (qt + (4 * w + h) * 512 + 4 * i);
+    }
+    float acc[8][4], m[4], l[4];   // acc: dims 4 tid .. of head h; m, l: heads 4 w .. (the warp's lanes alike)
+    if (seg0 == 0) {
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[h][c] = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) m[h] = -INFINITY, l[h] = 0.f;
+    } else {
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            const float2 a0 = *(const float2*) (pp + h * 258 + 2 + 4 * tid), a1 = *(const float2*) (pp + h * 258 + 4 + 4 * tid);
+            acc[h][0] = a0.x, acc[h][1] = a0.y, acc[h][2] = a1.x, acc[h][3] = a1.y;
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) m[h] = pp[(4 * w + h) * 258], l[h] = pp[(4 * w + h) * 258 + 1];
+    }
+    // this block's tiles in k_pf_qsa's order (as k_pf_qsap walks them): segment s, its entries [a, b), its tiles from tb, the tile
+    int s = 0, a = 0, b = 0, tb = 0, nt = 0, tile = 0;
+    auto seg_end = [&](int s_) {   // the first entry at or past segment s_'s end
+        int lo = a, hi = n;
+        const int lim = (s_ + 1) * QSA_SEG;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (plist[mid] < lim) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    };
+    auto settle = [&]() {   // to the first tile of this block at or after the current state's segment (false: none left)
+        for (;;) {
+            if (s >= seg1 || a >= n) return false;
+            if (s >= seg0 && tile < tb + nt) return true;
+            tb += nt, a = b, ++s;
+            if (s >= seg1 || a >= n) return false;
+            b = seg_end(s), nt = (b - a + 31) / 32;
+            tile = tb + ((g - tb % G) % G + G) % G;
+        }
+    };
+    b = seg_end(0), nt = (b - a + 31) / 32, tile = ((g % G) + G) % G;
+    // a tile's rows: lane's entry j0 + lane resolved once a tile, a phase ahead (>= 0: a row of the card's K / V, or of the staging
+    // with Ks; < 0: ~position in host memory); past the tile's end the segment's first position's row, as k_pf_qsa
+    auto rows = [&](int j0, int jn, int sg) {
+        const int pos = lane < jn ? plist[j0 + lane] : sg * QSA_SEG;
+        Q4E_ASSERT(!Ks || (pos >= sg * QSA_SEG && pos < (sg + 1) * QSA_SEG), "q4e chk: k_pf_qsa2 token %d entry %d of %d position %d segment %d\n",
+                   t, j0 + lane, n, pos, sg);
+        Q4E_ASSERT(pos >= 0 && pos < (1 << 21), "q4e chk: k_pf_qsa2 position %d\n", pos);
+        if (Ks) return (int) seg_row(smap, pos, sg);
+        if (!kt.bt) return pos;
+        const int sl = kt.bt[pos >> 2];
+        return sl >= 0 ? sl * 4 + (pos & 3) : ~pos;
+    };
+    // a step's rows of K (v false) or V: tile entries 8 k + 4 w + r (r < 4) of the tile whose rows rr has
+    uint4 raw[4];
+    auto load = [&](int rr, int k, bool v) {
+        const __half* stg = v ? Vs : Ks;
+        const __half *cd = v ? V : K, *hs = v ? kt.Vh : kt.Kh;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int x = __shfl_sync(0xffffffffu, rr, 8 * k + 4 * w + r);
+            const __half* rp = (stg ? stg : x >= 0 ? cd : hs) + (size_t) (x >= 0 ? x : ~x) * 256;
+            raw[r] = *(const uint4*) (rp + 8 * lane);
+        }
+    };
+    // a quarter turn (23 Dec): a 128-bit load puts .x .. .w in register banks 0 .. 3, so q's and a key's value of one dim would share a
+    // bank (Pascal: a cycle more a product). buf holds dims 4 i + 1, 2, 3, 0 in .x .. .w
+    auto turn = [](const float4& v) { return make_float4(v.y, v.z, v.w, v.x); };
+    auto store = [&]() {   // lane: dims 8 lane .. 8 lane + 7 = slice lane / 4, its float4s 2 (lane & 3) and + 1
+        const int d0 = lane >> 2, i0 = 2 * (lane & 3);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = turn(h4f(make_uint2(raw[r].x, raw[r].y)));
+            buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = turn(h4f(make_uint2(raw[r].z, raw[r].w)));
+        }
+    };
+    const int vq = 8 * (tid >> 3) + (((tid & 7) + (tid >> 3)) & 7);   // dims 4 tid .. 4 tid + 3 in a row of buf
+    bool have = settle();
+    int cjn = 0, rc = 0;   // the tile: its entries' count, its rows
+    if (have) {
+        const int cj0 = a + (tile - tb) * 32;
+        cjn = min(32, b - cj0), rc = rows(cj0, cjn, s);
+        load(rc, 0, false);
+    }
+    while (have) {
+        const int nst = (cjn + 7) >> 3;   // the tile's steps of K (and of V)
+        for (int k = 0; k < nst; ++k) {   // scores: keys 8 k + 2 kp + e (e < 2) of heads 4 w .., slice ds
+            __syncthreads();   // the last step's rows are read
+            store();
+            __syncthreads();
+            load(rc, k + 1 < nst ? k + 1 : 0, k + 1 == nst);   // the next step's: K, after the last V's first
+            float sc[2][4];
+#pragma unroll
+            for (int e = 0; e < 2; ++e)
+#pragma unroll
+                for (int h = 0; h < 4; ++h) sc[e][h] = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 k0 = buf[2 * kp][8 * ds + ((i + ds) & 7)], k1 = buf[2 * kp + 1][8 * ds + ((i + ds) & 7)];
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float4 q4 = qr[h][i];
+                    sc[0][h] += q4.x * k0.w;
+                    sc[0][h] += q4.y * k0.x;
+                    sc[0][h] += q4.z * k0.y;
+                    sc[0][h] += q4.w * k0.z;
+                    sc[1][h] += q4.x * k1.w;
+                    sc[1][h] += q4.y * k1.x;
+                    sc[1][h] += q4.z * k1.y;
+                    sc[1][h] += q4.w * k1.z;
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int key = 8 * k + 2 * kp + e;
+                P[key][(2 * ds + (w ^ (ds >> 2))) ^ (key & 7)] = make_float4(sc[e][0], sc[e][1], sc[e][2], sc[e][3]);
+            }
+        }
+        // the next tile and its rows (read while this one's softmax and sums are made)
+        tile += G;
+        const bool more = settle();
+        int njn = cjn, rn = rc;
+        if (more) {
+            const int nj0 = a + (tile - tb) * 32;
+            njn = min(32, b - nj0), rn = rows(nj0, njn, s);
+        }
+        __syncthreads();   // the tile's slice sums
+        {
+            const int jn = cjn;
+            float sv[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int s8 = 0; s8 < 8; ++s8) {
+                const float4 p = P[lane][(2 * s8 + (w ^ (s8 >> 2))) ^ (lane & 7)];
+                sv[0] += p.x, sv[1] += p.y, sv[2] += p.z, sv[3] += p.w;
+            }
+            float ef[4], fof[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {   // k_pf_qsa's softmax of head 4 w + h
+                const float sh = lane < jn ? sv[h] * scale : -INFINITY;
+                float mt = sh;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
+                const float ev = lane < jn ? __expf(sh - mt) : 0.f;
+                float lt = ev;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) lt += __shfl_xor_sync(0xffffffffu, lt, o);
+                const float nm = fmaxf(m[h], mt), fo = __expf(m[h] - nm), fc = __expf(mt - nm);
+                l[h] = __fmaf_rn(l[h], fo, __fmul_rn(lt, fc));   // k_pf_qsa's l * fo + lt * fc as nvcc contracts it there
+                m[h] = nm;
+                ef[h] = ev * fc;
+                fof[h] = fo;
+            }
+            P[lane][w ^ (lane & 7)] = make_float4(ef[0], ef[1], ef[2], ef[3]);
+            if (lane == 0) P[0][2 + w] = make_float4(fof[0], fof[1], fof[2], fof[3]);
+        }
+        for (int k = 0; k < nst; ++k) {   // sums: keys 8 k + j (j < 8) of the tile, in order
+            __syncthreads();   // the last step's rows are read (and the softmax's e and fo written)
+            store();
+            __syncthreads();
+            const bool last = k + 1 == nst;
+            load(last ? rn : rc, last ? 0 : k + 1, !last);   // the next step's: V, after the last the next tile's first K (or rows read)
+            if (k == 0) {
+                const float4 f0 = P[0][2], f1 = P[0][3];
+                const float f[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+#pragma unroll
+                for (int h = 0; h < 8; ++h)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) acc[h][c] *= f[h];
+            }
+            auto add = [&](int j) {
+                const int key = 8 * k + j;
+                const float4 v = buf[j][vq], e0 = P[key][j], e1 = P[key][1 ^ j];
+                const float e[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    acc[h][0] += e[h] * v.w;
+                    acc[h][1] += e[h] * v.x;
+                    acc[h][2] += e[h] * v.y;
+                    acc[h][3] += e[h] * v.z;
+                }
+            };
+            if (8 * k + 8 <= cjn) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) add(j);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (8 * k + j < cjn) add(j);
+            }
+        }
+        cjn = njn, rc = rn, have = more;
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        *(float2*) (pp + h * 258 + 2 + 4 * tid) = make_float2(acc[h][0], acc[h][1]);
+        *(float2*) (pp + h * 258 + 4 + 4 * tid) = make_float2(acc[h][2], acc[h][3]);
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < 4; ++h) pp[(4 * w + h) * 258] = m[h], pp[(4 * w + h) * 258 + 1] = l[h];
+}
 // Q4E_PF_TIMING's coverage: the blocks of 4 positions any of T tokens' QSA lists hold, as bits (block b: bit b & 31 of word b >> 5)
 __global__ void k_pf_cover(const int* __restrict__ pl, const int* __restrict__ pln, int plstride, unsigned* __restrict__ bits) {
     const int t = blockIdx.x, n = pln[t];
@@ -1709,8 +2152,16 @@ inline bool qsa_pf() {   // k_pf_qsap unless Q4E_PF_QSAP=0 (8 Dec: the same bits
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSAP"); return !(e && std::string(e) == "0"); }();
     return v;
 }
+inline bool qsa2_on() {   // k_pf_qsa2 with Q4E_PF_QSA2=1, before Q4E_PF_QSAP (16 Dec: the parts of k_pf_qsa and k_pf_qsap bit for bit; bench/mb_qsa2.cu)
+    static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSA2"); return e && std::string(e) == "1"; }();
+    return v;
+}
 template <class... A>
 inline void pf_qsa(dim3 grid, cudaStream_t st, A... a) {
+    if (qsa2_on()) {
+        k_pf_qsa2<<<grid, 64, 0, st>>>(a...);
+        return;
+    }
     if (qsa_pf()) {
         if (qsa_vh()) k_pf_qsap<true><<<grid, 256, 0, st>>>(a...);
         else k_pf_qsap<false><<<grid, 256, 0, st>>>(a...);
@@ -1757,6 +2208,12 @@ __global__ void k_pf_mtp_in(const float* __restrict__ e, const float* __restrict
             for (int c = 0; c < HC; ++c) x[((size_t) c * T + t) * 2 * N + i] = v;
         }
     }
+}
+
+// Q4E_PF_EH5 (21 Dec): y[t][s N + i] += e[t][i] for the HC streams s: the next token's part of the MTP layer's input projection
+__global__ void k_pf_eh_add(const float* __restrict__ e, float* __restrict__ y) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i < D) y[(size_t) t * D + i] += e[(size_t) t * N + (i & (N - 1))];
 }
 
 }  // namespace pf
