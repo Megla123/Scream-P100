@@ -80,10 +80,11 @@ public:
     // have had their say; 0: none). The INFO line prints it, so what the banner says is what the engine holds
     virtual long conversation_cache_mib() const { return 0; }
     // pin=N on a GEN (Strata): the first n ids are a shared read-only prefix (a long document short queries branch from).
-    // The ONE parked entry that holds the prefix (the document's conversation; the checkpoint at the boundary, in Strata's
-    // terms) is kept out of the eviction; the branches off it go out by age like any other conversation. With only pinned and
-    // kept ones left a new park is refused rather than evicting one. 0: this request pins nothing. A later pin= with another
-    // prefix moves the keep
+    // The read that passes the boundary checkpoints there, and the prefix is parked as an entry of its own (rows 0..n and
+    // the recurrent states at n) — that entry is the ONE kept out of the eviction, and park_find gives it to every branch
+    // off the prefix, after any conversation has used the engine's slot 0 in between: a branch reads only its question.
+    // The branches go out by age like any other conversation; with only pinned and kept ones left a new park is refused
+    // rather than evicting one. 0: this request pins nothing. A later pin= with another prefix moves the keep
     virtual void set_pin_prefix(const int* ids, int n) { (void) ids; (void) n; }
 
     // ---- images (GENI, --vision): the image-pad token a prompt's picture runs are made of (-1: no images), and the

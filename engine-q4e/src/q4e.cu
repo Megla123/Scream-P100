@@ -3439,12 +3439,15 @@ struct Engine {
         return best_whole >= 0 ? best_whole : best_prompt;
     }
     // pin=N (a request's hint, Strata's semantics): the first N tokens are a shared read-only prefix (a long document many
-    // short queries branch from). Strata's checkpoint at the boundary is what is kept, not every conversation that holds the
-    // prefix: exactly ONE parked entry is kept and the branches off it go out by age like any other conversation. The keep is
-    // taken at either of two moments — here, when pin= arrives and an entry already holds the prefix (park_keep_target), or
-    // in park_slot, when the first WHOLE conversation holding the prefix is parked and none is kept (the usual order: pin=
-    // arrives with the first branch, whose request is what parks the document's conversation). A later pin= with another
-    // prefix moves the keep to that prefix's entry; the same prefix again (the next branch) leaves it be
+    // short queries branch from). What makes the branches cheap is the prefix itself, in two parts: the read that passes the
+    // boundary checkpoints there (pin_boundary: the chunk ends at N and save_hckpt), so a branch from this conversation reads
+    // only its question (rewind's best_ckpt finds N); and the prefix is parked as an entry of its own (park_pin_prefix: the
+    // rows 0..N and the states at N), which park_find gives every branch off it even after another conversation has used
+    // slot 0 (its read overwrites the rows, its rewind drops the host checkpoint). The keep is that entry's — exactly ONE
+    // parked entry is kept, the branches go out by age. The keep is taken here, when pin= arrives and an entry already holds
+    // the prefix (park_keep_target), in park_slot's hstate mode when the prefix entry parks, or — when no chunked read ever
+    // crossed the boundary — by the first WHOLE conversation holding the prefix. A later pin= with another prefix moves the
+    // keep to that prefix's entry; the same prefix again (the next branch) leaves it be
     std::vector<int> pin_prefix;
     void set_pin_prefix(const int* ids, int n) {
         const std::vector<int> want(ids, ids + n);
@@ -3453,6 +3456,16 @@ struct Engine {
         for (Parked& p : park) p.keep = false;   // (keep is set only here and in park_slot, so clearing every one moves it, not read_through_slot0's pins)
         const int t = park_keep_target();
         if (t >= 0) park[(size_t) t].keep = true;
+    }
+    // the absolute position of pin='s prefix end when the read of ids[0..n) at pos0 passes it: the read starts at the
+    // conversation's beginning (pos0 0 — a branch rewinds to the boundary itself or to none), the prompt starts with the
+    // prefix, and the boundary lies inside the read. The chunk that would cross it ends there and a host checkpoint is
+    // taken there (Strata's checkpoint at the boundary: a branch from this conversation then reads only its question,
+    // best_ckpt finds N). -1: this read does not pass the boundary (no pin=, another prompt, the prefix already read)
+    int pin_boundary(const int* ids, int n, int pos0) const {
+        const int np = (int) pin_prefix.size();
+        if (pos0 != 0 || np == 0 || np > n || !std::equal(pin_prefix.begin(), pin_prefix.end(), ids)) return -1;
+        return np;
     }
     static size_t park_cap() {
         static const size_t v = [] {
@@ -3509,12 +3522,16 @@ struct Engine {
     // stderr).
     // at_ckpt (slot 0): as it was at its checkpoint (ck_pos: a prompt read's last token but one; its rows up to there and the
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
-    void park_slot(int s, bool at_ckpt = false) {
+    // hstate (pin='s prefix as an entry of its own, park_pin_prefix): slot 0's first upto tokens with the recurrent states
+    // at upto taken from that host checkpoint (the read went on past it; the rows have not moved)
+    void park_slot(int s, bool at_ckpt = false, const HostCkpt* hstate = nullptr, int upto = -1) {
         const long guard = park_guard;   // (one park_slot only, whatever it does)
         park_guard = -1;
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
         if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
-        const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
+        if (hstate && (s != 0 || upto <= 0 || upto > (int) hist.size() || hstate->pos != upto)) return;
+        const int cut = hstate ? upto : (at_ckpt ? ck_pos : (int) slot_hist(s).size());
+        const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + cut);
         const int npos = (int) h.size();
         if (npos < pmin || !park_cap()) return;
         for (Parked& p : park)
@@ -3587,24 +3604,33 @@ struct Engine {
         }
         Parked p;
         p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt;
-        // The keep (pin='s prefix, Strata): the FIRST WHOLE conversation parked that holds the prefix takes it, when none is
-        // kept — the checkpoint at the boundary is pinned, the branches off it are not. pin= usually arrives before the
-        // document's conversation is parked (the first branch's request is what parks it), and set_pin_prefix then finds
-        // nothing to keep: this is where that conversation is kept. A prompt parked as read (at_ckpt) never claims it — the
-        // whole conversation is the durable artifact, and the prompt form parks moments before it. A branch parked later
-        // holds the prefix too but finds the keep taken.
-        if (!at_ckpt && !pin_prefix.empty() && h.size() >= pin_prefix.size() &&
-            std::equal(pin_prefix.begin(), pin_prefix.end(), h.begin()) &&
-            std::none_of(park.begin(), park.end(), [](const Parked& q) { return q.keep; }))
+        // The keep (pin='s prefix, Strata). The usual keep is the prefix entry itself (park_pin_prefix's hstate mode, the
+        // else below). This is the fallback for when it never parked (no chunked read crossed the boundary): the FIRST WHOLE
+        // conversation parked that holds the prefix takes it, when none is kept. pin= usually arrives before the document's
+        // conversation is parked (the first branch's request is what parks it), and set_pin_prefix then finds nothing to
+        // keep: this is where that conversation is kept. A prompt parked as read (at_ckpt) never claims it — the whole
+        // conversation is the durable artifact, and the prompt form parks moments before it. A branch parked later holds the
+        // prefix too but finds the keep taken.
+        if (!hstate) {
+            if (!at_ckpt && !pin_prefix.empty() && h.size() >= pin_prefix.size() &&
+                std::equal(pin_prefix.begin(), pin_prefix.end(), h.begin()) &&
+                std::none_of(park.begin(), park.end(), [](const Parked& q) { return q.keep; }))
+                p.keep = true;
+        } else {
+            // the keep is this entry's (pin='s prefix as an entry of its own): park_find gives it to every branch off the
+            // prefix. A whole conversation that held the keep stays findable, only no longer kept (the prefix entry is the
+            // shorter, more useful one for branches); the clearing happens here, once the entry has its room
+            for (Parked& q : park) q.keep = false;
             p.keep = true;
+        }
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             p.h[kc.c] = park_pool[kc.c] + off;
-            std::map<const void*, size_t> cko;   // at_ckpt: each state's place in the checkpoint
-            if (at_ckpt) each_state(kc, [&](float* st, size_t o, size_t) { cko[st] = o; });
+            std::map<const void*, size_t> cko;   // at_ckpt / hstate: each state's place in the checkpoint (the same layout)
+            if (at_ckpt || hstate) each_state(kc, [&](float* st, size_t o, size_t) { cko[st] = o; });
             size_t o = 0;
             each_slot_buf(kc, s, npos, [&](void* src, size_t n, bool state, bool host) {
-                const void* from = state && at_ckpt ? (const void*) (kc.ck + cko.at(src)) : src;
+                const void* from = state && (at_ckpt || hstate) ? (const void*) ((hstate ? hstate->h[kc.c] : kc.ck) + cko.at(src)) : src;
                 if (host) std::memcpy(p.h[kc.c] + o, from, n);   // the cards' writes to it are done (sync above)
                 else CK(cudaMemcpyAsync(p.h[kc.c] + o, from, n, cudaMemcpyDeviceToHost, kc.st));
                 o += n;
@@ -3616,8 +3642,24 @@ struct Engine {
         char cmp[48] = "";
         if (cms >= 0) std::snprintf(cmp, sizeof cmp, " (the pool compacted: %.0f ms)", cms);
         std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens%s, %.1f MB a card) parked in %.1f ms%s; %zu parked, %.2f GB\n", s, npos,
-                     at_ckpt ? ", its prompt" : "", bytes / 1e6,
+                     at_ckpt ? ", its prompt" : (hstate ? ", pin='s prefix" : ""), bytes / 1e6,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(), cmp, park.size(), park_used / 1e9);
+    }
+    // pin='s prefix as an entry of its own (Strata, the reviewer's second): the rows of the first N positions as they were
+    // read and the recurrent states at N — the host checkpoint the read's chunk at the boundary took (pin_boundary). park_find
+    // then finds it as the start of EVERY branch off the prefix, after any conversation has used slot 0 in between (whose
+    // read overwrites the rows and whose rewind drops the host checkpoint — this entry holds both), and the branch reads only
+    // its question. The keep is this entry's (park_slot's hstate mode). Called after a read that may have passed the
+    // boundary; does nothing without a checkpoint at N (no pin=, a short prompt read in windows, the boundary not crossed)
+    void park_pin_prefix() {
+        const int npos = (int) pin_prefix.size();
+        if (npos == 0 || npos > (int) hist.size()) return;
+        if (!std::equal(pin_prefix.begin(), pin_prefix.end(), hist.begin())) return;
+        const HostCkpt* hc = nullptr;
+        for (const auto& c : hck)
+            if (c.pos == npos) hc = &c;
+        if (!hc) return;
+        park_slot(0, false, hc, npos);
     }
     // the parked conversations moved to the pools' start in their order, so the gaps between them are one at the end (host
     // memory: memmove, a thread a card; the cards' copies to and from the pools are done, park_slot and unpark sync)
@@ -4436,6 +4478,11 @@ class Served : public ServeEngine {
             }
             start = n - 1;
         }
+        // pin='s prefix as an entry of its own (Strata): the checkpoint the read's chunk at the boundary took (pin_boundary)
+        // becomes a parked entry — rows 0..N and the states at N — that park_find gives every branch off the prefix, kept
+        // out of the eviction. Does nothing without pin= or without a checkpoint at the boundary (a short prompt read in
+        // windows has none); the entry is then the whole conversation's keep, as before
+        en.park_pin_prefix();
         // windows of TMAX up to the last token, a checkpoint, then the last token alone (the same bits as any split). The last token
         // read alone (the rest kept: a parked prompt back, the same prompt again) checkpoints too when there is none just before it:
         // Strata's server cuts a reply at its thinking budget and sends the prompt again with the thinking, which goes back there
