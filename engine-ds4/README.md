@@ -226,6 +226,7 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_SLOTS` / `DS4_VRAM_KEEP_MIB` | what fits / 150 | expert slots a card; VRAM left free |
 | `DS4_Q5` | 1, `sm_60` builds: 0 | matrices that are Q5_K in the file stay at 6 bits a weight instead of Q8_0's 8.5; the memory goes to expert slots |
 | `DS4_P2P`, `DS4_OUT4`, `DS4_FUSE` | 1 | 0: through host memory; the output in 8 bits; separate join kernels |
+| `DS4_READ_POWER` / `_BASE` / `_CMD` | off / 125 / `sudo -n nvidia-smi -pl` | `W[:MIN]`: raise the cards' power limit to `W` while a prompt read of `MIN`+ tokens (default 4096) runs, back 2 s after (shared marker with the other engines) |
 | `DS4_XWORDS` | 1 | how two cards exchange a window's sums: words that the kernels themselves store and wait for, card to card or, without P2P, through page-locked RAM; 0: copies by the driver |
 | `DS4_EFFORT`, `DS4_TEMP`, `DS4_TOP_P` | high, 0.6, 0.95 | the server's defaults (ours, not DeepSeek's recommendation) |
 
