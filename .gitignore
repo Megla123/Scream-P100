@@ -18,4 +18,6 @@ __pycache__/
 /engine-mg/*.log
 /engine-mg/serve/mg_vis
 /engine-mg/serve/mg_vis-gpu
+/engine-nh/nh
+/engine-nh/nh.new
 /*.log
