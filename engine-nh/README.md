@@ -1,5 +1,7 @@
 # engine-nh: Nemotron Labs Cascade 3 30B-A3B on two Tesla P100
 
+Written with AI: Claude (Anthropic's Opus 5.5, in Claude Code) wrote the code, tests and docs; superslor directed the work, made the design calls (tensor split, 512k by default) and tested it on his two P100s.
+
 `nh` runs NVIDIA's Nemotron Labs Cascade 3 30B-A3B, a Nemotron-H hybrid (Mamba-2, mixture of experts and a few attention
 layers), from its Q8_0 GGUF on two Tesla P100 16 GB, with every block split over both cards. **Not a Strata fork.** It was
 written from scratch for this model, on pieces of this repository and ideas from Strata and sFNX: the card-to-card exchange
