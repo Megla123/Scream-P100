@@ -11,7 +11,7 @@ is the one that conversation gets alone, bit for bit. For one conversation it wr
 `strata-split-2`, reads faster, and writes a little slower right after a long read (below). As a test build it also runs on
 two Quadro P5000 16 GB ([below](#two-quadro-p5000-16-gb)).
 
-It holds no Strata code. Strata's server (v0.2.9, taught Qwen4 by `engine-q35/serve_qwen4.py`) runs it over Strata's engine
+q4e is our own engine, and it runs on **Strata's server** (v0.2.9, taught Qwen4 by `engine-q35/serve_qwen4.py`) over Strata's engine
 line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasoning efforts and pictures are the same as with
 `strata-split-2`.
 

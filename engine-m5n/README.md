@@ -2,7 +2,7 @@
 
 Our own engine for Mistral AI's **Mistral 5 Nano** preview (`NemoChonk-Nano-95B-A7B-Preview`: 95.2B parameters, 6.7B active,
 512 experts a MoE layer in MXFP4, gated-delta-product and MQA layers, three hyper-connection streams, a multi-token-prediction
-head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork; the model's math follows llama.cpp's
+head), written from scratch for two Tesla P100 16 GB (sm_60). The model's math follows llama.cpp's
 `src/models/nemochonk.cpp`, written from its description.
 
 ## Speed (22 Dec 2026, two P100 at 125 W)
