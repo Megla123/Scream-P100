@@ -212,7 +212,12 @@ struct Parker {
         for (size_t i = 0; i < snaps.size();)
             if (snaps[i].pos >= pos) drop(snaps[i]), snaps.erase(snaps.begin() + (long) i);
             else ++i;
-        while ((int) snaps.size() >= keep) drop(snaps[0]), snaps.erase(snaps.begin());
+        // full: the oldest goes, but the first one stays (30 Dec): a conversation's first prompt ends where others with the same instructions
+        // can go on from
+        while ((int) snaps.size() >= keep) {
+            const int o = keep >= 3 && snaps.size() > 1 ? 1 : 0;
+            drop(snaps[(size_t) o]), snaps.erase(snaps.begin() + o);
+        }
         Snap s;
         s.pos = pos, s.hi = hi;
         if (dr) s.d_lo = dr->inj_lo, s.d_hi = dr->inj_hi, s.d_top = dr->top;
@@ -225,8 +230,9 @@ struct Parker {
         rings(s, false);
         if (dr) dr->inj_lo = s.d_lo, dr->inj_hi = s.d_hi, dr->top = s.d_top, dr->pend = 0;
     }
-    // the global layers' rows [0, n) of a conversation
-    void global_kv(Conv& v, int n, bool save) {
+    // the global layers' rows [0, n) of a conversation (have: the rows v holds of each, when it is more than n)
+    void global_kv(Conv& v, int n, bool save, int have = 0) {
+        const size_t skip = have > n ? (size_t) (have - n) * HD * 2 : 0;
         size_t bytes = 0;
         for (auto& L : M.cards[0].L)
             if (!L.swa) bytes += (size_t) n * HD * 4;
@@ -238,7 +244,7 @@ struct Parker {
             Card& K = M.cards[c];
             Copier cp{pool, v.kv[c], save, K.st};
             for (auto& L : K.L)
-                if (!L.swa) cp(L.K, (size_t) n * HD * 2), cp(L.V, (size_t) n * HD * 2);
+                if (!L.swa) cp(L.K, (size_t) n * HD * 2), cp.at += skip, cp(L.V, (size_t) n * HD * 2), cp.at += skip;
             CK(cudaStreamSynchronize(K.st));
         });
     }

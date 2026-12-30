@@ -256,6 +256,16 @@ The drafter's kernels, and the host side of a round.
   ring's spare rows (1,024), the whole conversation had to be read again. Now it goes back to the snapshot in ~10 ms.
 - **Parked conversations:** a whole conversation moves to page-locked RAM while another one uses the cards (`MG_PARK_MIB`, 8 GiB,
   13 KB a token). Coming back to a 4k-token chat takes 0.03 s instead of 11.
+- **The same instructions, another conversation (30 Dec 2026):** agents start every conversation with one long system message. When a
+  prompt is read whose first message is 2,048 tokens or longer (`MG_SNAP_START`), the engine takes a snapshot at the end of that message
+  and keeps it for as long as the conversation (~0.2 GiB of page-locked RAM). A new conversation that shares only this beginning goes on
+  from there, also when more than the ring's 1,024 spare rows follow it, where everything had to be read again before.
+  - When the other conversation would lose more than half or 16,384 tokens (`MG_PARK_LOST`), it stays parked whole and the cards get a
+    copy of its first rows. When it would lose less, only its instructions are kept, and its own rest is read again when it goes on.
+  - Two P100s, 16,384 tokens of instructions and 3,000 others after them, time to the first token: 53.4 -> 8.2 s, after an unrelated
+    conversation between 53.8 -> 8.7 s. The first conversation as before (50.4 and 49.0 s). The same replies as without it.
+  - `tools/test_share.py`: seven requests (another conversation with the same instructions, both going on, an unrelated one between, an
+    edited message, a stopped read) against the same prompts read whole: 7 of 7 replies the same tokens, each with the reuse it should have.
 - **On disk (`MG_PARK_DIR`, 28 Dec 2026):** a conversation RAM cannot hold (over `MG_PARK_MIB`, or RAM's longest unused when it fills)
   goes to a file instead of being dropped, and comes back when a prompt shares more with it than with anything else. The files outlive
   the engine: a restarted engine finds the ones of its model, drafter and layout (a fingerprint in each). A file holds what RAM would,
@@ -485,7 +495,9 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_FA` | sm_60: 3; sm_61: 0 | reading's attention: 3 `k_fa2`, 2 the same without the one-head blocks, 1 `k_fa`, 0 the f32 kernels (`k_attn_part<2>` + `k_attn_comb`, the sm_61 default) |
 | `MG_LASTKV`, `MG_REST` | 1, 1 | reading: only K and V in the last layer where no logits are needed; small tiles for a chunk's rest. The same bits |
 | `MG_SHORT` | 16 | a read of up to this many tokens goes through windows |
-| `MG_SNAPS` | 3 | snapshots a conversation keeps (0: none) |
+| `MG_SNAPS` | 3 | snapshots a conversation keeps (0: none); from 3 on, its first one stays and the oldest of the others goes |
+| `MG_SNAP_START` | 2048 | a snapshot also at the end of the first message when it is this long, for other conversations with the same instructions (0: off) |
+| `MG_PARK_LOST` | 16384 | a conversation is parked before a request writes over this many tokens of it |
 | `MG_PARK_MIB` | 8192 | page-locked RAM for parked conversations, by default at most a quarter of the free RAM (0: none, on disk neither) |
 | `MG_PARK_DIR` | off | a folder: conversations RAM cannot hold are parked on disk there and outlive restarts (`mg_park.cuh`) |
 | `MG_PARK_DISK_GIB` | 64 | the most the disk tier's files take; the longest unused go first |
