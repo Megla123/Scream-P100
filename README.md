@@ -147,13 +147,13 @@ Scream P100 began with **[Strata](https://github.com/Niko1221/Strata)** by Niko1
 both cards working on every layer at once comes from, and every engine here still works that way.
 
 Later we wrote engines of our own, from scratch, for models that needed something different. Strata is still part of the project:
-its server runs `strata-split-2` and `q4e`, its picture encoder reads their pictures, and most of our newer engines speak its line protocol.
+its server runs `strata-split-2` and `q4e`, its picture encoder reads their pictures (q4e's where the cards cannot), and most of our newer engines speak its line protocol.
 **Thank you to Niko1221, John Fink and everyone who works on Strata and sFNX.** Without them there would be no Scream P100.
 
 | Engine | Where it comes from | What it uses from Strata |
 |---|---|---|
 | **`strata-split-2`** (`engine/`) | **Strata's engine, ported to the P100 by us.** Strata's all-cards split engine (from sFNX) with our P100 kernels and changes. One source, two builds: Flash-Next's (`bash build.sh`) and Qwen4-35B-A3B's (`MODEL=q35 bash build.sh`). What is ours and what is Strata's, file by file: [docs/PROVENANCE.md](docs/PROVENANCE.md). | **The engine itself**, its server (v0.2.9), tools and picture encoder |
-| **`q4e`** (`engine-q4e/`) | **Our own engine**, written from scratch for Qwen4-35B-A3B, for one conversation or several at once, with its own CUDA kernels and GGUF reader. Its writing kernels are since 30 Dec 2026 those of **Junk GPU Lab**'s [404 Engine](https://github.com/junkgpulab/404-engine) (MIT), themselves made from q4e. Qwen4-35B-A3B's default engine since 8 Dec 2026. | **Its server** (v0.2.9), which gives q4e its API, tool calls and streaming; its line protocol and picture encoder |
+| **`q4e`** (`engine-q4e/`) | **Our own engine**, written from scratch for Qwen4-35B-A3B, for one conversation or several at once, with its own CUDA kernels and GGUF reader. Its writing kernels are since 30 Dec 2026 those of **Junk GPU Lab**'s [404 Engine](https://github.com/junkgpulab/404-engine) (MIT), themselves made from q4e. Qwen4-35B-A3B's default engine since 8 Dec 2026. | **Its server** (v0.2.9), which gives q4e its API, tool calls and streaming; its line protocol, and its picture encoder where the cards cannot encode |
 | **`ink2`** (`engine-inkling2/`) | **Our own engine**, written from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. It uses llama.cpp only as a library, for the tokenizer and the picture encoder (mtmd, on the CPU). | The idea of its split engine: both cards on every layer |
 | **`m5n`** (`engine-m5n/`) | **Our own engine**, written from scratch for Mistral 5 Nano (NemoChonk-Nano-95B-A7B): every layer on both cards, the MXFP4 experts in page-locked RAM with a VRAM cache, its own kernels, prompt read in chunks, verify windows and the MTP head, served by its own OpenAI-compatible server. Its writing kernels learned from Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine). The model's math follows llama.cpp's `src/models/nemochonk.cpp`, written from its description. | Its line protocol, between our server and the engine |
 | **`mg`** (`engine-mg/`) | **Our own engine**, written from scratch for Meta's Muse Glimmer 1.5, a dense 30B. Every layer runs on both cards, with f16 mat-vec kernels for windows of 1 to 8 tokens (since 30 Dec after ideas of Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine)), Meta's DFlash 2 drafter on the cards, an f16 GEMM that grew out of q4e's and a FlashAttention-style kernel for reading, and a K/V ring on the sliding-window layers, so the full 1M context fits on the cards. It has its own OpenAI-compatible server that reads only what a turn adds. The model's math follows llama.cpp's `src/models/muse-glimmer.cpp`. | Its line protocol, and the speed graphs of its monitor page |
@@ -168,7 +168,7 @@ its server runs `strata-split-2` and `q4e`, its picture encoder reads their pict
   - **one chat at a time** (`profile-one.json`): reads fastest, 2,067 tok/s on a 36k prompt at 125 W (2,406 with the opt-in `Q4E_READ_POWER=185` ¹);
   - **four chats at once** (`profile.json`): a chat app and a coding agent together, each with its own drafts, every answer
     the one it gets alone.
-  - Both read pictures. `strata-split-2`'s build for it is still here (`--engine split`).
+  - Both read pictures, a screenshot in 0.9 s. `strata-split-2`'s build for it is still here (`--engine split`).
   - q4e also builds for two Tesla M40, Tesla P40, Quadro P5000 or Quadro K6000 ([Other cards](#-other-cards-p40-p5000-m40)).
 - **Flash-Next 125B** and **Edge0-145B** run on `strata-split-2`. Their experts stream from RAM over PCIe; Flash-Next also runs in 64 or 32 GB of RAM, and it reads pictures.
 - **Inkling 2 Mini** runs on our own engine.
@@ -424,6 +424,10 @@ more: 8 Dec. q4e before: 8-23 Dec. `strata-split-2`: 5-7 Dec ([docs/Q4E.md](docs
 | 2 / 4 chats at once: code edits | | **326 / 333** | 249 / 285 | 244 / 227 (`--batch 4`) |
 | The same answers as alone | | all | all | fresh none of 6, edits 4 of 6 |
 
+**Since 31 Dec** a prompt that differs from the last one only near its end is no longer read again whole, and the instructions that several
+conversations share are read once: an assistant's next step at 41,000-43,000 tokens begins after **0.31-0.34 s** instead of 17-18, a new
+conversation behind 22,500 tokens of instructions after **0.19 s** instead of 9-10 ([docs/Q4E.md](docs/Q4E.md#a-prompt-that-goes-back-31-dec-2026)).
+
 **Since 30 Dec** agents that take turns wait less, too: a conversation that goes on is parked in 3-5 ms and one of 41k tokens is back in 67 (143 before). Three agents
 with conversations of 55-76k tokens, ~1,000 new tokens read and 600 written a step: **3.9 s a step** instead of 6.9
 ([docs/Q4E.md](docs/Q4E.md#shared-pieces-30-dec-2026)).
@@ -462,7 +466,8 @@ every answer the same bit for bit ([docs/Q4E.md](docs/Q4E.md#a-higher-power-limi
   as without them, and are on by default; [docs/Q4E.md](docs/Q4E.md#settings) lists them.
 - **Two-socket boards:** `run.sh` starts the server under `numactl --interleave=all` when the machine has more than one NUMA
   node ([why](docs/Q4E.md#two-socket-boards)).
-- **Pictures:** read as on `strata-split-2` (the same encoder; [details](docs/Q4E.md#pictures)).
+- **Pictures:** since 31 Dec the two cards encode them: a 640 × 480 picture in 0.21 s, a screenshot of 1280 × 800 in 0.9 (5.1 and 24 s on our
+  CPUs). They take no VRAM from the context, and a picture does not wait for another chat's reply ([details](docs/Q4E.md#pictures)).
 - **Limits:** in the four-chat config one conversation can be 768k long, the others 32,768, 8,192 and 8,192 tokens on 16 GB
   cards (two conversations longer than 32k take turns; a short prompt that comes while a longer one is writing can be read
   by the windows, which can change its first tokens a little). The kernels of 30 Dec are for one conversation on two P100 with UD-Q4_K_XL:
@@ -867,6 +872,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 31 Dec 2026 | ⚡ **Qwen4-35B-A3B stops reading the same prompt again, and looks at pictures with the cards.** The engine can go back in a conversation only to a place where it saved the model's recurrent states, and a prompt had one such place, at its very end. A program that changed the last few tokens (the time, an opened reply) had everything read again. Now there are many, and instructions that conversations share are read once: an assistant's next step at 41k tokens begins after **0.3 s** instead of 17, a new chat behind 22k tokens of instructions after **0.2** instead of 9. The two P100 now encode **pictures**, too: a 1280 × 800 screenshot in **0.9 s** instead of 24 on our CPUs, a 640 × 480 picture in **0.2** instead of 5. Pull, rebuild and run `setup.sh` again; a config from before needs [a few lines](docs/Q4E.md#pictures) ([more](docs/Q4E.md#a-prompt-that-goes-back-31-dec-2026)) |
 | 31 Dec 2026 | 🐧 **Hy4.1 flash writes up to 10 % faster**, at the same 125 W: a file edited 68 -> **75 tok/s**, a maths task 59 -> **63**, a web page 58.6 -> **61.5**, prose 43 -> **44**; code stays at **48**. A layer takes fewer launches, after an idea of **Junk GPU Lab**'s [404 Engine](https://github.com/junkgpulab/404-engine) 🙏. The processors read the experts a layer will probably pick into their caches while its attention runs, and a thread that Linux takes away no longer holds a whole window up. Reading is as fast as before, and the logits are as close to the NumPy reference as they were. The speeds are with a [learned guess](engine-hy41/README.md#a-better-guess-optional), an optional file that you make yourself in about ten minutes. Pull and rebuild ([more](engine-hy41/README.md#how-it-works)) |
 | 31 Dec 2026 | 🌀 **Mistral 5 Nano writes another 14 % faster**, at the same 125 W: new code 153 -> **170 tok/s**, a file edited 180 -> **215**, prose 119-133 -> **136-149**, after a 224k-token document 107 -> **125**. About half of its experts do not fit in VRAM, and the cards used to wait while the missing ones came over PCIe. Now the two **processors** compute them from the RAM they lie in, with the cards' own bits (AVX-512, eight cores a card; without them everything stays as it was). A window's attention takes one launch for all its tokens, and launches are joined. We also found out why the same processor was three times as slow after some starts: Linux clears the "accessed" marks of locked pages, too. Every greedy reply is the same to the last character. Pull and rebuild ([more](engine-m5n/README.md#how-it-works)) |
 | 31 Dec 2026 | 🤝 **Two contributions are merged.** **q4e with 64 GB of RAM or less**: the kernel used to move part of the token table into swap while the model loaded, without a word. `setup.sh` now has it page-locked there: on two P100 with 48 GB the first long prompt goes from 817 to **1,266 tok/s** and a story from 187 to **218** (willtejeda, #134; a config from before needs [one line](docs/Q4E.md#parked-conversations)). And the builds of Mistral, Glimmer, Hy4.1, DeepSeek and Inkling get around the clash between CUDA and **glibc 2.41** (Debian 13), as q4e's already did (guylain-lavoie, #136; [more](docs/HISTORY.md#older-news)) |

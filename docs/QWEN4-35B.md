@@ -238,7 +238,17 @@ The guard breaks a loop, it does not keep the model from starting one.
 Strata's own `"reasoning_loop_recovery"` stays off. It looks for passages of 12 words that come back anywhere in the last 2,000
 words, and a long normal thinking about code has those.
 
-**To get these on an installed q4e**, pull and run the patch again on the Strata folder, then restart the server. No rebuild:
+### Two parts for q4e only
+
+(31 Dec 2026) They sit behind config keys of their own, and [q4e](Q4E.md) has to be rebuilt for them:
+
+- `"auto_pin": true`: the server marks the system prompt with its tools, from 1,024 tokens on, as the shared prefix of every request without
+  pictures that names none itself (`pin=N`; [what q4e does with it](Q4E.md#a-prompt-that-goes-back-31-dec-2026)).
+- `"engine": true` and `"prep"` in the `vision` part: q4e encodes the pictures on the cards, and `strata-vision` is started only for one that the
+  cards cannot take ([more](Q4E.md#pictures)).
+
+**To get the parser rules and the loop guard on an installed q4e**, pull and run the patch again on the Strata folder, then restart the server.
+No rebuild:
 
 ```bash
 git pull

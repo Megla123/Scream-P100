@@ -375,13 +375,15 @@ fi
 # "family": "qwen4", so the same checkout still serves Flash-Next as before), its tool calls and think ends in the parser,
 # its pre-tokenizer in the picture encoder, logit_bias in q4e's batch slots, and a batch read refused for room waits
 # instead of a 503 (since 10 Dec a second at a try, the control lines given back: "a try a" marks it), and the loop guard
-# (31 Dec: serve/loops.py, written after everything before it); a checkout taught earlier is upgraded
+# (31 Dec: serve/loops.py), the shared start and the pictures on q4e's cards (31 Dec, written after everything before them); a
+# checkout taught earlier is upgraded
 if [ "$MODEL" = qwen4_35b ]; then
   if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs _QWEN4_PARSER "$STRATA/serve/frontend.py" &&
      grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h" &&
      grep -qs 'get("engine") != "q4e"' "$STRATA/serve/logit_bias.py" &&
      grep -qs "instead of a 503 after 6 tries: a try a" "$STRATA/serve/server.py" &&
      grep -qs "loop guard: the thinking repeated" "$STRATA/serve/server.py" &&
+     grep -qs "svc.auto_pin = " "$STRATA/serve/server.py" && grep -qs "pictures = EnginePictures" "$STRATA/serve/server.py" &&
      cmp -s "$HERE/engine-q35/serve_extra/loops.py" "$STRATA/serve/loops.py"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
@@ -554,10 +556,16 @@ if [ -f "$CFG" ]; then
   ok "run config $CFG (kept; delete it to write it again)"
   had=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("gpu", ""))' "$CFG" 2>/dev/null || true)
   [ -z "$GPU" ] || [ "$GPU" = "$had" ] || say "WARNING: the kept run config names cards $had, not $GPU (--gpu); set \"gpu\" in it or delete it"
+  if [ "$ENGINE" = q4e ] && [ "$P5000" = 0 ] && ! grep -qs '"auto_pin"' "$CFG"; then
+    say "$CFG is from before 31 Dec 2026: its pictures are encoded on the CPU, and each new conversation reads its instructions again. For two P100 delete it and profile-one.json and run this again, or add the lines of docs/Q4E.md, \"Pictures\""
+  fi
 elif [ "$CHECK" = 1 ]; then
   todo "the run config $CFG"
 else
   mkdir -p "$DATA/logs"
+  if [ "$ENGINE" = q4e ] && [ "$PICTURES" = 1 ] && [ "$P5000" = 0 ] && [ ! -x "$(dirname "$EXE")/q4e_vis" ]; then
+    die "no $(dirname "$EXE")/q4e_vis (it prepares pictures for the engine, since 31 Dec 2026): run '$BUILD_CMD' again"
+  fi
   vis=()
   [ "$PICTURES" = 1 ] && vis=(--vision-exe "$VISION")
   p5=()

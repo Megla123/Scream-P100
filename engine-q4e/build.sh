@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# engine-q4e/build.sh [--p5000]: q4e, our own engine for Qwen4-35B-A3B on two Tesla P100s. Two CUDA files (src/q4e.cu with its
-# headers, src/q4e_d2.cu) and two plain C++ files; no CMake, no third-party code.
+# engine-q4e/build.sh [--p5000]: q4e, our own engine for Qwen4-35B-A3B on two Tesla P100s. CUDA files (src/q4e.cu with its headers, and
+# smaller ones) and plain C++ files; no CMake, no third-party code in the engine. Beside it build/q4e_vis, the small program that decodes
+# pictures for the engine's encoder (with third_party/stb/stb_image.h, public domain).
 #
 #   bash engine-q4e/build.sh                          # nvcc from PATH, host compiler according to the toolkit
 #   CUDA=/usr/local/cuda-12.4 bash engine-q4e/build.sh
@@ -159,6 +160,10 @@ P4=$!
 P5=$!
 "${NVC[@]}" -c -o "$B/q4e_head.o" "$HERE/src/q4e_head.cu" &
 P6=$!
+"${NVC[@]}" -c -o "$B/q4e_vit.o" "$HERE/src/q4e_vit.cu" &
+P7=$!
+"$HOSTCXX" -O3 -std=c++17 -pthread -I "$HERE/third_party" -o "$B/q4e_vis" "$HERE/src/q4e_vis.cpp" &
+P8=$!
 FIX="$ROOT/engine-mg/tools/sassfix.py"
 if [ "$ARCH" = sm_60 ] && [ "${Q4E_SASSFIX:-1}" != 0 ] && [ -f "$FIX" ] && command -v python3 > /dev/null; then
   say "compiling src/q4e.cu, then its registers (12-20 minutes the first time)"
@@ -185,11 +190,13 @@ wait "$P3" || die "src/q4e_d2.cu did not compile"
 wait "$P4" || die "src/q4e_leap.cu did not compile"
 wait "$P5" || die "src/q4e_long.cu did not compile"
 wait "$P6" || die "src/q4e_head.cu did not compile"
-"${NVC[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "$B/q4e_leap.o" "$B/q4e_long.o" "$B/q4e_head.o" "${LIBS[@]}"
-say "done: $B/q4e"
+wait "$P7" || die "src/q4e_vit.cu did not compile"
+wait "$P8" || die "src/q4e_vis.cpp did not compile"
+"${NVC[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "$B/q4e_leap.o" "$B/q4e_long.o" "$B/q4e_head.o" "$B/q4e_vit.o" "${LIBS[@]}"
+say "done: $B/q4e, $B/q4e_vis"
 
 if [ "${BENCH:-0}" = 1 ]; then
   say "compiling bench/pf_bench.cu (the chunked read against the windows; MAXPOS 40960 for its 36k read)"
-  nice -n 5 "${NVC[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "$B/q4e_leap.o" "$B/q4e_long.o" "$B/q4e_head.o" "${LIBS[@]}"
+  nice -n 5 "${NVC[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "$B/q4e_leap.o" "$B/q4e_long.o" "$B/q4e_head.o" "$B/q4e_vit.o" "${LIBS[@]}"
   say "done: $B/pf_bench"
 fi

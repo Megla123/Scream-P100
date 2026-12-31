@@ -151,6 +151,15 @@ def writing_before_30_dec(cfg, one_chat):
         cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "1870"
 
 
+def pictures_on_the_cpu(cfg):
+    """q4e's own picture encoder (docs/Q4E.md, "Pictures") has run on two P100 only: other cards get strata-vision on the CPU, as before 31 Dec 2026
+    (to try it there, put the three keys into the written config). So does UD-Q5_K_XL: the encoder works in the memory of the read's chunk, and
+    a chunk of 1,024 tokens has too little for a screenshot."""
+    for k in ("engine", "prep"):
+        cfg.get("vision", {}).pop(k, None)
+    cfg["env"].pop("Q4E_VIT", None)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", required=True)
@@ -253,7 +262,8 @@ def main():
     values = {"{{RELEASE}}": str(RELEASE), "{{EXE}}": str(Path(a.exe).resolve()),
               "{{MODELS}}": str(Path(a.models).resolve()), "{{MTP}}": str(Path(a.mtp).resolve()),
               "{{TOKENIZER}}": str(Path(a.tokenizer).resolve()), "{{LOGS}}": str(Path(a.logs).resolve()),
-              "{{VISION_EXE}}": str(Path(a.vision_exe).resolve()) if a.vision_exe else "", "{{ROUTE_PRIOR}}": a.route_prior}
+              "{{VISION_EXE}}": str(Path(a.vision_exe).resolve()) if a.vision_exe else "", "{{ROUTE_PRIOR}}": a.route_prior,
+              "{{Q4E_VIS}}": str(Path(a.exe).resolve().parent / "q4e_vis")}   # beside q4e: engine-q4e/build.sh makes both
 
     def fill(x):
         if isinstance(x, str):
@@ -274,6 +284,8 @@ def main():
             if others and not a.p5000:
                 print(f"fill_profile: {', '.join(sorted(set(others)))}: written with the settings from before 30 Dec 2026 "
                       "(the new writing kernels are checked on two Tesla P100 only)", file=sys.stderr)
+        if a.p5000 or others or a.quant == "q5_k_xl":
+            pictures_on_the_cpu(cfg)
     if a.engine == "q4e" and a.quant != "q4_k_xl":
         name, cfg["model_name"] = QWEN4_QUANTS[a.quant]
         files = [name.format(i) for i in (1, 2)]
@@ -326,6 +338,7 @@ def main():
         cfg["args"][cfg["args"].index("--draft-vocab") + 1] = str(Path(a.draft_vocab).resolve())
     if not a.vision_exe:
         cfg.pop("vision", None)
+        cfg["env"].pop("Q4E_VIT", None)
         if "--vision" in cfg["args"]:
             cfg["args"].remove("--vision")
     if a.pictures_gpu:
@@ -411,7 +424,7 @@ def main():
     if mtp != "nextn":   # Qwen4-35B-A3B's draft layer is the GGUF's own: no runtime folder
         need += [mtp + "/dense.bin", mtp + ("/experts-q4_0.bin" if cfg["env"].get("FNX_MTP_EXPERTS") == "q4_0" else "/experts.bin")]
     if "vision" in cfg:
-        need += [cfg["vision"]["exe"], cfg["vision"]["mmproj"]]
+        need += [cfg["vision"][k] for k in ("exe", "mmproj", "prep") if k in cfg["vision"]]
     if "FNX_EXPERT_MASK" in cfg["env"]:
         need.append(cfg["env"]["FNX_EXPERT_MASK"])
     if "FNX_LATENT_PLE" in cfg["env"]:
