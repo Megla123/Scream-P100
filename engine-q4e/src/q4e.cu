@@ -3281,7 +3281,7 @@ struct Engine {
     // Q4E_ON=leap (28 Dec, q4e_leap.cuh; with joint): the step behind a mixer in the mixer's launch (leapin: the recurrence's and the attention's input matrix, leaprt: the router),
     // the recurrence with its output matrix (leapout, with gdns and its log; leapput: that matrix's rows straight into the other card's slot). leapflow: these launches without meetings
     // (q4e_flow.cuh; not part of "leap"). leapatt, with leapflow: the attention's parts added up and its output matrix in one launch
-    static bool leap(const char* what) { return on("leap") || on(what); }
+    static bool leap(const char* what) { return on(what) || (on("leap") && !off(what)); }   // (Q4E_OFF=leapmoe: "leap" without that one)
     static bool flow() { return on("leapflow"); }
     // Q4E_ON=solo (28 Dec, with mix5): the mixers without an exchange in front of them (the first layer's, the one behind PLE, the draft layer's first) and the two in front of a head in
     // k_w_mix5 as well, and the draft layer's last exchange in its mixer's launch
