@@ -1,7 +1,7 @@
 // m5n_cpu.hpp (29 Dec 2026): a written window's experts that are not in VRAM, computed by the processor next to the card that owns their half,
 // straight from the RAM they wait in: the card's own bits (the same FMA chains, the same tree of sums, the same tanh), so nobody can tell where an
 // expert ran. Before, their weights went over PCIe first: ~120 us an expert, and a window of three tokens waited a quarter of its time for them.
-// AVX-512 (F, BW, DQ, VL), in 256-bit steps: a Xeon Bronze 3106 falls to 0.8 GHz under 512-bit products and holds 1.3 GHz under 256-bit ones
+// AVX-512 (F, BW, DQ, VL) or, built with -DM5N_AVX2, AVX2 with FMA and BMI2. In 256-bit steps: a Xeon Bronze 3106 falls to 0.8 GHz under 512-bit products and holds 1.3 GHz under 256-bit ones
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -35,6 +35,7 @@ public:
     void finish();   // the caller helps with what is left, back when every row is out; nothing to do: at once
     void run(const CpuJob* jobs, int n, const float* lat, int T, float* out) { start(jobs, n, lat, T, out), finish(); }
     static bool supported();
+    static const char* wants();   // what a processor lacks that is not
     static void none(float* p, size_t n, uint32_t word);         // p[0 .. n) = word (n a multiple of 8)
     static bool wait(const float* p, size_t n, uint32_t word);   // until none of p[0 .. n) is word any more; false: not within ~2 s
     double busy_us = 0;      // start() to the last row, summed over the batches finish() has seen
