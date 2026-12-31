@@ -3,7 +3,7 @@
 serve/server.py) and its pre-tokenizer in the picture encoder (tools/vision/gguf_meta.h).
 
 The server's changes are behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a
-config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Eight changes:
+config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Nine changes:
   - the reasoning-effort words: Qwen4's template takes off / low / high (its default) / xhigh. A client's "medium" reads as high,
     "high" as high, "max" as xhigh, "none" turns thinking off (the template's empty <think></think>).
   - transformers' {% generation %} / {% endgeneration %} tags (the assistant-token mask) are dropped before Jinja compiles the
@@ -25,6 +25,8 @@ config without it runs as before, so one Strata checkout serves Flash-Next and Q
   - a tool call written inside the thinking, right behind the text, is the reply's call when the reply ends there (31 Dec;
     Strata #10174, QwenLM/Qwen4 #26: v0.2.9 left it in the reasoning and an agent stood still); an earlier turn's thinking
     sent back as "reasoning" is read like "reasoning_content".
+  - loops ("loop_guard", serve/loops.py, 31 Dec): an agent that runs the same calls again and again with the same results gets a
+    note, and a reply that repeats the same block for long is ended. On for Qwen4; "loop_guard": false turns it off.
 Idempotent: a file that has the change already is left alone. Run by setup.sh --model qwen4_35b.
 """
 import re
@@ -495,5 +497,98 @@ sub(D / "server.py", '''                            continue
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
+''')
+# Loops ("loop_guard", on for "family": "qwen4", false in the config turns it off).  serve/loops.py finds them, a function of the
+# text alone; a conversation and a reply without a loop are served as before, token for token.
+#   - an agent's turn that got the same results from the same calls 3 times in a row (or went round the same 2-5 steps twice) has a
+#     note after those results: what repeats, and to do something else.  When the model repeats the call all the same, it sees
+#     only the first copy and the note from then on.  Both depend on the messages alone, so the conversation's next request has
+#     the same prompt and the engine's cache holds;
+#   - a thinking that writes the same block again and again is closed like one over its budget, and the model answers;
+#   - an answer or a call's arguments that do so for long end the reply ("length"), instead of running to the context's end.
+guard = (Path(__file__).resolve().parent / "serve_extra" / "loops.py").read_text(encoding="utf-8")
+if not (D / "loops.py").is_file() or (D / "loops.py").read_text(encoding="utf-8") != guard:
+    (D / "loops.py").write_text(guard, encoding="utf-8")
+    done += 1
+sv = D / "server.py"
+sub(sv, '''from serve import lifeline  # noqa: E402
+''', '''from serve import lifeline  # noqa: E402
+from serve import loops  # noqa: E402
+''')
+sub(sv, '''REASONING_WRAP_UP = "\\n\\nI have thought about this long enough; time to give my answer.\\n</think>\\n\\n"
+''', '''REASONING_WRAP_UP = "\\n\\nI have thought about this long enough; time to give my answer.\\n</think>\\n\\n"
+LOOP_WRAP_UP = "\\n\\nI am repeating myself. I stop thinking here and go on with what I have.\\n</think>\\n\\n"   # "loop_guard"
+''')
+sub(sv, '''        self.reasoning_loop_recovery = False
+        self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
+''', '''        self.reasoning_loop_recovery = False
+        self.loop_guard = False                          # serve/loops.py: the config's "loop_guard" (Qwen4: on)
+        self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
+''')
+sub(sv, '''    svc.reasoning_loop_recovery = recovery
+    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
+''', '''    svc.reasoning_loop_recovery = recovery
+    if not isinstance(cfg.get("loop_guard", False), bool):
+        raise SystemExit(f"[strata] config \\"loop_guard\\" must be true or false, not {cfg['loop_guard']!r}")
+    svc.loop_guard = cfg.get("loop_guard", svc.family == "qwen4")
+    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
+''')
+sub(sv, '''        # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
+        for message in messages:
+            for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
+''', '''        if self.loop_guard and tools:
+            messages, loop = loops.guarded(messages)
+            if loop is not None:
+                print(f"[strata] loop guard: {', '.join(dict.fromkeys(n for n, _ in loop.calls))}: {loop.n} times the same result "
+                      f"({loop.kind}): the model gets a note{', the repeats are left out' if loops.folded(loop) else ''}", file=sys.stderr, flush=True)
+        # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
+        for message in messages:
+            for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
+''')
+sub(sv, '''        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+''', '''        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        watch, loop_hit = loops.Watch() if self.loop_guard else None, None   # "loop_guard": the reply repeats a block
+''')
+sub(sv, '''                                if stops is not None and stops.hit is not None:
+                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    break
+''', '''                                if stops is not None and stops.hit is not None:
+                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    break
+                                if watch is not None:
+                                    hit = watch.feed({"reasoning": "think", "content": "text"}.get(parser.state, "call"), piece)
+                                    loop_hit = hit or loop_hit
+                                    if loop_hit and loop_hit[0] != "think":
+                                        break               # an answer or a call that repeats itself: "length"
+                                    if loop_hit and parser.state != "reasoning":
+                                        loop_hit = None     # the thinking ended by itself
+                                    elif loop_hit and not force and parser.clean and not detok.pending():
+                                        wrap = True         # closed below, as a thinking over its budget
+                                        break
+''')
+sub(sv, '''                            text = REASONING_WRAP_UP + (force or "")
+''', '''                            text = (LOOP_WRAP_UP if loop_hit else REASONING_WRAP_UP) + (force or "")
+''')
+sub(sv, '''                        if wrap:
+                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                  flush=True)
+''', '''                        if wrap and loop_hit:
+                            print(f"[strata] loop guard: the thinking repeated a block of {loop_hit[2]} characters {loop_hit[1]:.1f} "
+                                  f"times ({n} tokens): closed, the model answers", file=sys.stderr, flush=True)
+                            loop_hit = None
+                        elif wrap:
+                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                  flush=True)
+''')
+sub(sv, '''                    if cancel.is_set():
+                        finish = "cancel"
+                    elif looped:
+''', '''                    if cancel.is_set():
+                        finish = "cancel"
+                    elif loop_hit and loop_hit[0] != "think":
+                        print(f"[strata] loop guard: the {'answer' if loop_hit[0] == 'text' else 'tool call'} repeated a block of "
+                              f"{loop_hit[2]} characters {loop_hit[1]:.1f} times ({n} tokens): ended as \\"length\\" (\\"loop_guard\\": "
+                              "false in strata-<model>.json turns this off)", file=sys.stderr, flush=True)
+                    elif looped:
 ''')
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")
