@@ -29,7 +29,7 @@ __host__ __device__ inline int xp_inv(int T) { return (65536 + T - 1) / T; }
 __device__ __forceinline__ float2 xp_h2(uint32_t v) { return __half22float2(*(const __half2*) &v); }
 // the same with bias's low half added first (0x8020: -32, 0x8080: -128), exact: an f16 add that ptxas can put into the widening HADD2.F32 (as q4e_g3.cuh's)
 __device__ __forceinline__ float2 xp_h2b(uint32_t v, uint32_t bias) {
-#if defined(Q4E_TITAN) || defined(Q4E_P5000)   // 31 Dec (#131): GP102 and GP104 run f16 arithmetic at 1/64 of the f32 rate, and Q6_K's down has one such sum a weight. There the f32 sum, as exact
+#if defined(Q4E_TITAN) || (defined(Q4E_P5000) && Q4E_P5000)   // 31 Dec (#131): GP102 and GP104 run f16 arithmetic at 1/64 of the f32 rate, and Q6_K's down has one such sum a weight. There the f32 sum, as exact
     const float2 w = xp_h2(v);
     const float c = xp_h2(bias).x;
     return make_float2(w.x + c, w.y + c);
