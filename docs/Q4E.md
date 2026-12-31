@@ -868,7 +868,9 @@ the 30k reads.
 | 12 texts of 3k-9k tokens (docs, Go, Python, Svelte): median / mean | 0.0025 / 0.0041 | 0.0024 / 0.0043 |
 | 40 codes hidden in a 113.6k document, found (greedy, no thinking) | 33 | 35 |
 
-Off, the logits of 24 texts are `main`'s to the bit. On two x16 links it has not been measured; there the read hardly waits, so expect little.
+Off, the logits of 24 texts are `main`'s to the bit. On two x16 links expect nothing: on two P40 without peer access
+(spamferkel, [#131](https://github.com/Megla123/Scream-P100/issues/131)) the cards wait for each other during 2 % of the read, and prompts of 35k and 184k tokens are read at 1,172 and 1,134-1,135 tok/s with it and without. Two P100 on x16, which read
+faster, have not been measured.
 
 ## Parked conversations
 
@@ -907,7 +909,8 @@ Three things the knobs do not say:
   ([#131](https://github.com/Megla123/Scream-P100/issues/131): with 48 GB and a pool of 2 x 2000 MiB, 2.5 GB of q4e were in swap after the
   start; pinned, the first long read ran at 1,477 instead of 1,066-1,071 tok/s, and a story was written at 228-231 instead of 162-181. With
   the profile `setup.sh` writes, a pool of 2 x 4000 MiB: 5.9 GB of q4e in swap against 0.5, the first 20k-token read at 817 against 1,266).
-  A config from before keeps its settings: add `"Q4E_TABLES_PIN": "1"` to its `env`.
+  A config from before keeps its settings: add `"Q4E_TABLES_PIN": "1"` to its `env`. (This is for the 10.7 GB table of the file that `setup.sh` downloads. A Q8_0 table takes 21.8 GB: with less than 64 GB of RAM leave that
+  one in its file, `Q4E_TABLES_RAM=0`, and the pin does nothing.)
 - **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
   entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
   tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them
@@ -1132,6 +1135,12 @@ functions** (37 of the 41 in English; missed `mediana`, `rotacija`, `tabela`, `s
 the four open prompts clean. 41,303 tokens in the two runs, 115.3 and 162.9 tok/s. These are not comparable to
 docs/GUIDE.md's 41/41 and 15/15 — that is `strata-split-2` on P100 cards — but they are the same tasks and the same
 runner, and they are the first `bench/coding` numbers we have seen for q4e.
+
+**404 Engine's writing kernels without peer access** (spamferkel, 30 Dec 2026, [#131](https://github.com/Megla123/Scream-P100/issues/131)): `Q4E_ON=joint,kdense,khead,moetg,rt1` writes 5 % faster at every depth, 113.0 → 118.7 tok/s in a short
+conversation and 100.9 → 105.8 after 29,693 tokens, with the same bits. (`joint` needs cards that reach each other and stays off here.) `leap`, which the Titan Xp's line above has as well, cost 17 % on this pair. It brings
+one launch for the experts' three matrices (`leapmoe`), and that one took the offset off Q6_K's weights with an f16 addition for each of them, which GP102 does at 1/64 of the f32 rate. This profile keeps Q6_K
+(`Q4E_KEEP_Q6K=1`); the Titan Xp's makes Q5_K of it, which has no such addition. Since 31 Dec these builds add in f32, to the same bits. **Nobody has measured that on a card yet**, so leave `leap` out, or try it and tell
+us. `Q4E_OFF=leapmoe` now takes that one launch out of `leap`.
 
 Two things worth knowing before running one for a week:
 

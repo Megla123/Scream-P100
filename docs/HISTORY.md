@@ -106,6 +106,17 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **31 Dec 2026:** 🤝 **Two contributions merged, and reports from other cards.**
+  - **q4e with 64 GB of RAM or less** (willtejeda, [#134](https://github.com/Megla123/Scream-P100/pull/134)): while the weights are read, the kernel moved part of the token table into swap, and nothing said so. `setup.sh` now has the table page-locked on such machines.
+    Two P100 with 48 GB: q4e had 5.9 GB in swap and now 0.5, the first 20k prompt after a start 817 -> 1,266 tok/s, a story 187 -> 218. The same bits. A config from before needs the line by hand
+    ([how](Q4E.md#parked-conversations)).
+  - **Newer Linux** (guylain-lavoie, [#136](https://github.com/Megla123/Scream-P100/pull/136)): with glibc 2.41 (Debian 13) CUDA 12.8 does not compile. q4e's build has had a way around that since 27 Dec; now the builds of Mistral, Glimmer, Hy4.1, DeepSeek and Inkling
+    have it, too. Where the compiler works without it, nothing changes. We compiled the sources of all five with the new flags on Ubuntu 24.04; on Debian 13 the contributor ran the check and the host files, and nobody has
+    reported a whole build there yet. Flash-Next's own build (`build.sh`) and the picture encoders do not have it.
+  - **404 Engine's launch for the experts on P40, Titan Xp and P5000** (from spamferkel's numbers, [#131](https://github.com/Megla123/Scream-P100/issues/131)): it added in f16 for every weight of a Q6_K matrix, which these cards do at 1/64 of the f32 rate. Now it adds in f32
+    there, to the same bits; the P100's code is the one from before. Not measured on a card yet ([more](Q4E.md#tesla-p40-sm_61-24-gb-cards)).
+  - **Reports:** Mistral 5 Nano's build of 31 Dec on two Titan Xp (dexmac221) and on two P40 (spamferkel; both [#81](https://github.com/Megla123/Scream-P100/issues/81), [numbers](../engine-m5n/README.md#other-cards)), q4e's new switches on two P40 without peer access (spamferkel), and two forks that run
+    q4e and m5n on V100 ([#135](https://github.com/Megla123/Scream-P100/issues/135), [#137](https://github.com/Megla123/Scream-P100/issues/137)).
 - **30 Dec 2026 (afternoon and evening):** 🤝 **Seven contributions merged.**
   - **q4e without P2P** (spamferkel, [#129](https://github.com/Megla123/Scream-P100/pull/129)): the 4-bit head that came with 404 Engine's kernels wrote into the other card's memory, so where the cards cannot reach each other the engine ended at its first token
     ([#128](https://github.com/Megla123/Scream-P100/issues/128)). It stays off there now. With the exchange through host memory our two cards wrote the same 23 texts as card to card.
