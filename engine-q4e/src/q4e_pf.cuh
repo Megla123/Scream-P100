@@ -1927,9 +1927,11 @@ __device__ __forceinline__ size_t seg_row(const int* smap, int p, int s) {
     return smap ? (size_t) max(smap[r >> 2], 0) * 4 + (r & 3) : (size_t) r;
 }
 // Q4E_PF_GATHER: segment s's blocks any list holds (bits from k_pf_cover) in block order: map[j] their place or -1, list[i] the
-// block (global), cnt[0] how many. One block of 1024 threads, half a word of bits a thread (QSA_SEG / 4 blocks: 512 words)
+// block (global), cnt[0] how many. One block of QSA_SEG / 64 threads (256 with QSA_SEG 16384, 1024 with 65536; every launch
+// site passes QSA_SEG / 64), half a word of bits a thread (QSA_SEG / 4 blocks: QSA_SEG / 128 words)
 __global__ void __launch_bounds__(1024) k_seg_list(const unsigned* __restrict__ need, int s, int* __restrict__ map, int* __restrict__ list,
                                                    int* __restrict__ cnt) {
+    Q4E_ASSERT((int) blockDim.x == QSA_SEG / 64, "q4e chk: k_seg_list %d threads (QSA_SEG / 64 = %d)\n", (int) blockDim.x, QSA_SEG / 64);
     __shared__ int ws[32];
     const int tid = threadIdx.x, w0 = s * (QSA_SEG / 128), word = tid >> 1, half = tid & 1;
     const unsigned bits = (need[w0 + word] >> (16 * half)) & 0xFFFFu;
@@ -1943,7 +1945,7 @@ __global__ void __launch_bounds__(1024) k_seg_list(const unsigned* __restrict__ 
     if ((tid & 31) == 31) ws[tid >> 5] = x;
     __syncthreads();
     if (tid < 32) {
-        int v = ws[tid];
+        int v = tid < ((int) blockDim.x >> 5) ? ws[tid] : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
             const int y = __shfl_up_sync(0xffffffffu, v, o);
@@ -1961,11 +1963,7 @@ __global__ void __launch_bounds__(1024) k_seg_list(const unsigned* __restrict__ 
             ++k;
         } else map[j] = -1;
     }
-#ifdef Q4E_TITAN
     if (tid == (int) blockDim.x - 1) cnt[0] = k;   // QSA_SEG / 64 threads
-#else
-    if (tid == 1023) cnt[0] = k;
-#endif
 }
 // the listed blocks' 4 rows of K and V from host memory into the staging, in list order: a warp a block, 16-byte loads
 __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ Kh, const __half* __restrict__ Vh, const int* __restrict__ list,
@@ -2317,9 +2315,13 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
 // Only the work's split, the loads and the staging differ: every product, sum, max, exp and their order are k_pf_qsa's (its PTX: fma
 // chains from 0, add.f32 of the slices from 0, mul / selp / sub / ex2 a head, l = fma(l, fo, lt fc), acc *= fo, acc = fma(e, v, acc)),
 // so the parts are the same bits (bench/mb_qsa2.cu: one tier, two tiers through kt, staged segments whole and gathered, G 1-4).
-// 16 KB of shared memory and <= 255 registers (sm_60: 252, no spills): four blocks an SM
+// 16 KB of shared memory and <= 255 registers (f16 sm_60: 252, no spills): four blocks an SM; int8 sm_61 test build (-O2,
+// QSA_SEG 16384): 246, no spills, 4 blocks an SM (tests/test_qsa2_int8.cu asserts 0 local bytes and >= 4 blocks without
+// -DQ4E_CHK; 16 KB is the static_assert above, registers printed)
 // RT (1 Jan 2027, k_pf_miss): kt.bt is the piece's own table, a block's slot in the card's cache or -1 - its place among the blocks staged
 // from host memory at kt.Kh / kt.Vh
+// Int8 build (Q4E_KV_INT8=1, 18 Dec): rows are 272 bytes (256 int8, then 8 f16 scales), the values dequantized by kv_deq8 (the
+// same products as kv_ld4/kv_up) and turned like the f16 values; the f16 build keeps the f16 path unchanged.
 template <bool RT = false>
 __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                    const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
@@ -2327,14 +2329,12 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
                                                    const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
                                                    const int* __restrict__ smap = nullptr) {
     const int t = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-#if Q4E_KV_INT8
-    Q4E_CHECK(false, "q4e chk: k_pf_qsa2 with int8 K/V (Q4E_PF_QSA2 is disabled with Q4E_KV_INT8; this path is f16 only)\n");
-#endif
     const int n = pln[t], G = gridDim.x, g = blockIdx.x;
     const int* plist = pl + (size_t) t * plstride;
     float* pp = part + ((size_t) t * G + g) * 8 * 258;
     __shared__ float4 buf[8][64];   // a step's 8 rows of K or V as f32
     __shared__ float4 P[32][16];    // the tile's slice sums, then e and fo
+    static_assert(sizeof(buf) + sizeof(P) <= 48 * 1024, "k_pf_qsa2: more than 48 KB of shared memory");
     const int ds = tid & 7, kp = (tid >> 3) & 3;
     float4 qr[4][8];   // q of heads 4 w + h, dims 32 ds + 4 i ..
     {
@@ -2402,6 +2402,9 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
         return sl >= 0 ? sl * 4 + (pos & 3) : ~pos;
     };
     // a step's rows of K (v false) or V: tile entries 8 k + 4 w + r (r < 4) of the tile whose rows rr has
+#if Q4E_KV_INT8
+    // int8 rows: x, y the lane's 8 int8 values (dims 8 lane .. 8 lane + 7), z the float bits of the row's block scale
+#endif
     uint4 raw[4];
     auto load = [&](int rr, int k, bool v) {
         const __half* stg = v ? Vs : Ks;
@@ -2409,8 +2412,16 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int x = __shfl_sync(0xffffffffu, rr, 8 * k + 4 * w + r);
+#if Q4E_KV_INT8
+            const size_t row = (size_t) (x >= 0 ? x : ~x);
+            const uint8_t* rp = kv_row(stg ? stg : x >= 0 ? cd : hs, row);
+            raw[r].x = *(const uint32_t*) (rp + 8 * lane);
+            raw[r].y = *(const uint32_t*) (rp + 8 * lane + 4);
+            raw[r].z = __float_as_uint(kv_scale<false>(rp, lane >> 2));
+#else
             const __half* rp = (stg ? stg : x >= 0 ? cd : hs) + (size_t) (x >= 0 ? x : ~x) * 256;
             raw[r] = *(const uint4*) (rp + 8 * lane);
+#endif
         }
     };
     // a quarter turn (23 Dec): a 128-bit load puts .x .. .w in register banks 0 .. 3, so q's and a key's value of one dim would share a
@@ -2420,8 +2431,14 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
         const int d0 = lane >> 2, i0 = 2 * (lane & 3);
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
+#if Q4E_KV_INT8
+            const float s = __uint_as_float(raw[r].z);
+            buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = turn(kv_deq8(raw[r].x, s));
+            buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = turn(kv_deq8(raw[r].y, s));
+#else
             buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = turn(h4f(make_uint2(raw[r].x, raw[r].y)));
             buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = turn(h4f(make_uint2(raw[r].z, raw[r].w)));
+#endif
         }
     };
     const int vq = 8 * (tid >> 3) + (((tid & 7) + (tid >> 3)) & 7);   // dims 4 tid .. 4 tid + 3 in a row of buf
@@ -2575,13 +2592,9 @@ inline bool qsa_pf() {   // k_pf_qsap unless Q4E_PF_QSAP=0 (8 Dec: the same bits
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSAP"); return !(e && std::string(e) == "0"); }();
     return v;
 }
-inline bool qsa2_on() {   // k_pf_qsa2 with Q4E_PF_QSA2=1, before Q4E_PF_QSAP (16 Dec: the parts of k_pf_qsa and k_pf_qsap bit for bit; bench/mb_qsa2.cu)
-#if Q4E_KV_INT8
-    return false;   // k_pf_qsa2 is f16 K/V only; int8 K/V runs k_pf_qsap (or k_pf_qsa with Q4E_PF_QSAP=0)
-#else
+inline bool qsa2_on() {   // k_pf_qsa2 with Q4E_PF_QSA2=1, before Q4E_PF_QSAP (16 Dec: the parts of k_pf_qsa and k_pf_qsap bit for bit; bench/mb_qsa2.cu; int8: tests/test_qsa2_int8.cu)
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSA2"); return e && std::string(e) == "1"; }();
     return v;
-#endif
 }
 template <class... A>
 inline void pf_qsa(dim3 grid, cudaStream_t st, A... a) {

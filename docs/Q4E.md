@@ -423,20 +423,26 @@ either layer; only how many drafts stand changes.
   and 8 f16 scales, 272 bytes a row instead of 512, K and V 544 bytes a position a layer a card instead of 1024. The default
   build compiles the f16 K/V kernels unchanged; the int8 code is under `#if Q4E_KV_INT8` and there is no runtime switch.
   The QSA indexer's raw and pooled keys stay f16. K/V values are dequantized to f32 and staged as f32 in the attention kernels
-  (the f16 staging paths `Q4E_ATT_KH` / `Q4E_PF_QSAH`, `Q4E_PF_QSA2` and the f16 K/V-only `Q4E_ON=att1` / `lqsa` / `a3f` / `lline`
-  kernels are off in the int8 build).
+  (the f16 staging paths `Q4E_ATT_KH` / `Q4E_PF_QSAH` and the f16 K/V-only `Q4E_ON=att1` / `lqsa` / `a3f` / `lline` kernels
+  are off in the int8 build; `Q4E_PF_QSA2=1` reads the int8 rows in `k_pf_qsa2`, dequantizing through `kv_deq8`, with the same
+  parts as `k_pf_qsa<false>` / `k_pf_qsap<false>`, and the RD_MISS path `k_pf_qsa2<true>` reads the int8 rows the same; that
+  path exists only in P100 builds (`Q4E_G3`): the sm_60 int8 build compiles it, not yet run on a P100).
   Measured by its author, guylain-lavoie ([#117](https://github.com/Megla123/Scream-P100/pull/117)), on two GTX 1080 Ti with UD-Q3_K_XL and 32k of context: after a 30,200-token
   prompt the first token's probabilities differ from the f16 build's by a KL of 0.0083 nats, with the same first choice. It writes at
   125.9 tok/s instead of 128.1, reads at 387.8 instead of 389.9 and leaves 576 MB free a card instead of 438. On two P100 it has not run
-  yet: it compiles, and its test program passes on our GTX 1660. The kernels of 1 Jan 2027 for long conversations (`a3f`, `lline`) are off
+  yet: it compiles, and its tests pass on other cards (`test_kv_int8` on a GTX 1660, `test_qsa2_int8` on a GTX 1080 Ti). The kernels of 1 Jan 2027 for long conversations (`a3f`, `lline`) are off
   in it, so take it where memory is short, not for speed. `--v100` refuses it, because nobody has tried the two together.
   Non-finite K/V values: a +inf or -inf lane gives its 32-value block scale 0 and stores 0 in all 32 lanes; a NaN lane is
   ignored by the block's amax reduction (finite siblings keep their scale and values) and stores 0 in its own lane.
   `engine-q4e/tests/test_kv_int8.cu` (built with `-DQ4E_KV_INT8=1`) checks the block scale (zero, tiny, rounding, NaN / +inf),
   the store and load helpers (including mixed non-finite lanes), the two-tier copy kernels (including the default `k_kv_fill` ->
   `k_kv_copy` chain and the `kvrows` list), the attention and prep consumers (two-tier reads, MS rows, staged QSA segments,
-  varying block scales) against a CPU dequantized-f32 reference, and the int8 guards: the five f16-staging / disabled-QSA2
+  varying block scales) against a CPU dequantized-f32 reference, and the int8 guards: the four f16-staging
   `Q4E_CHECK` traps (each must fail with the `__trap()` error, not an illegal access) and `kv_q8_store`'s block-shape check.
+  `engine-q4e/tests/test_qsa2_int8.cu` (same build) checks `k_pf_qsa2` against `k_pf_qsa<false>` and `k_pf_qsap<false>` (one tier
+  G 1-4, two tiers through `KvTier`, whole and gathered staged segments, the RD_MISS path `k_pf_qsa2<true>` with a table built by
+  `k_pf_cover4` / `k_pf_miss`, and `pf_qsa`'s 9- and 14-argument dispatch; the wrong-source copies are poisoned in the two-tier and
+  staged checks, and unused RD_MISS staging rows are poisoned) and times it after warming the GPU.
 
 ## How it works
 
@@ -486,9 +492,12 @@ as `=yes` are a compile error) is a separate build; the default build has only t
 with `--p5000`); an existing profile keeps its `exe`, so `setup.sh` warns when it names another engine and switching an
 existing setup means changing `"exe"` in `profile.json` and `profile-one.json` or deleting them to write them again.
 `engine-q4e/tests/test_kv_int8.cu` checks the int8 K/V helpers, copy kernels and attention/prep consumers, and that the
-int8 guards trap (the five f16-staging / disabled-QSA2 guards and `kv_q8_store`'s block-shape check); its host checks pass without a card with `Q4E_TEST_NO_GPU=1` (without it, a missing CUDA device exits 77 as a
+int8 guards trap (the four f16-staging guards and `kv_q8_store`'s block-shape check); its host checks pass without a card with `Q4E_TEST_NO_GPU=1` (without it, a missing CUDA device exits 77 as a
 skip, not a pass). Compile it with nvcc for the target arch and the int8 build (`-DQ4E_KV_INT8=1` in both cases, plus
-`-arch=sm_60` or `-arch=sm_61 -DQ4E_TITAN`; see the command at the top of the file).
+`-arch=sm_60` or `-arch=sm_61 -DQ4E_TITAN`; see the command at the top of the file). `engine-q4e/tests/test_qsa2_int8.cu` (same
+flags) checks the int8 `k_pf_qsa2` path (one tier, two tiers, staged segments, the RD_MISS path with a `k_pf_cover4` /
+`k_pf_miss` table, `pf_qsa`'s 9- and 14-argument dispatch) and prints its timings after warming the GPU; without a CUDA device
+(or with `Q4E_TEST_NO_GPU=1`) it exits 77 as a skip.
 
 - `--models /data/qwen4-35b/models` shares the model files with a `strata-split-2` setup.
 - `setup.sh` writes `profile.json` from `profile/qwen4-35b-q4e-768k.template.json` (and `profile-one.json`,
@@ -879,7 +888,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %). On P5000's f32 256-thread tiles on by default (`Q4E_PF_TSKIP=0` turns it off) |
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
-| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %). Ignored in the int8 K/V build (`Q4E_KV_INT8=1`; the read falls back to `k_pf_qsap` or, with `Q4E_PF_QSAP=0`, `k_pf_qsa`, staging f32; the int8 `k_pf_qsa2` path is a separate change) |
+| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %). In the int8 K/V build (`Q4E_KV_INT8=1`) it reads the 272-byte int8 rows and dequantizes through `kv_deq8`; the parts are the same bits as `k_pf_qsa<false>` / `k_pf_qsap<false>` (GTX 1080 Ti, sm_61 test build: 246 registers, 16 KB shared, 4 blocks an SM; G 2 two tiers 5.50 µs a token against `k_pf_qsap<false>`'s 13.72); the RD_MISS path `k_pf_qsa2<true>` reads the int8 rows and staged rows the same (P100 builds only: compiled in sm_60 int8, not yet run on a P100) |
 | `Q4E_PF_G3=0` | 7 (on) | – | (23 Dec, P100 only) the read's products as before, through `k_gemm`. Bits: 1 the dense Q8_0 matrices, 2 the mixers' up, 4 the experts through `k_gemm3`. Its last bits differ from `k_gemm`'s, the quality does not ([below](#a-faster-product-for-reading-23-dec-2026)) |
 | `Q4E_PF_RD=0` | 63 (all on) with UD-Q4_K_XL's expert types, else 0 | – | (1 Jan 2027, P100 only) the read as before, a mask of [its six parts](#faster-again-reading-and-writing-1-jan-2027): 1 the recurrence on 16 SMs, 2 its convolution, 4 small tiles for few tokens, 8 only the missing rows for a short piece, 16 every row's work once, 32 the experts in one pass |
 | `Q4E_PF_OWN=60` | 50 | – | (1 Jan 2027) card 0's share, in percent (10 to 90), of the rows that the two cards divide, for cards that do not run at one speed |
@@ -903,9 +912,14 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 
 `Q4E_PF_QSAP=0` turns off the read's counterpart of `a3p` (`k_pf_qsap`, on since 8 Dec: the 36k read −2 %, 137k −1.8 %).
 `Q4E_PF_QSA2=1` (above, in both configs since 16 Dec) takes the place of both; without it the engine runs `k_pf_qsap` as before.
-In the int8 K/V build (`Q4E_KV_INT8=1`, above) `k_pf_qsa2` is off and the read uses `k_pf_qsap` (or `k_pf_qsa` with `Q4E_PF_QSAP=0`) staging V as f32.
-`bench/mb_qsa2.cu` (f16 K/V only: it refuses to build with `KV_INT8=1`) times the three and checks every part they write (P100 at ~36k: `k_pf_qsa` 7.82, `k_pf_qsap` 7.10,
-`k_pf_qsa2` 4.78 µs a token). The thread layout follows `k_qsa_attend_c` in JahadTK's
+In the int8 K/V build (`Q4E_KV_INT8=1`, above) `k_pf_qsa2` reads the int8 rows and dequantizes through `kv_deq8`; the parts are
+the same bits as `k_pf_qsa<false>` / `k_pf_qsap<false>` (`tests/test_qsa2_int8.cu`: G 1-4 one tier, two tiers, whole and gathered
+staged segments, the RD_MISS path `k_pf_qsa2<true>` with a `k_pf_cover4` / `k_pf_miss` table, and `pf_qsa`'s 9- and 14-argument
+dispatch all equal on sm_61, 1 Jan 2027; the wrong-source copies are poisoned in the two-tier and staged checks, and unused RD_MISS
+staging rows are poisoned; two-tier G 2 5.50 µs a token against `k_pf_qsap<false>`'s 13.72, 4 blocks an SM with 246 registers and
+16 KB shared on the sm_61 test build (`-O2`, QSA_SEG 16384)).
+`bench/mb_qsa2.cu` (f16 K/V only: it refuses to build with `KV_INT8=1`) times the three and checks every part they write (P100 at
+~36k: `k_pf_qsa` 7.82, `k_pf_qsap` 7.10, `k_pf_qsa2` 4.78 µs a token). The thread layout follows `k_qsa_attend_c` in JahadTK's
 [Project Neo](https://github.com/JahadTK/Project-Neo) (`attnc.cu`, MIT).
 `Q4E_NUMA=1` puts each card's host memory (the K/V tier, the raw keys, the parked conversations) on the card's own NUMA node,
 an alternative to `run.sh`'s `numactl --interleave=all` (the same speed on our board). Since 30 Dec strictly so, when the node's free and

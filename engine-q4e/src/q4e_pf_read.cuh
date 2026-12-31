@@ -842,11 +842,12 @@ struct Chunk {
     }
     // RD_MISS: the halves' attention over the card's own rows and a gathering of the blocks it does not hold: for a piece of up to a
     // half's buffers of tokens, whose attention would otherwise wait for a copy of every position before it (1 KB each a card and
-    // layer; 544 B with int8 K/V). The blocks in the card's cache are as good as host memory's (rows are written through), so the
-    // sums are the same
+    // layer; 544 B with int8 K/V, which k_pf_qsa2<true> reads the same). The blocks in the card's cache are as good as host
+    // memory's (rows are written through), so the sums are the same; not when the cache is the identity (g_kid), where the
+    // direct card-row path is cheaper
     static bool miss_ok(const Layer& L, const Bufs& b, int Tall) {
 #ifdef Q4E_G3
-        return (g_rd & RD_MISS) && kq_on() && qsa2_on() && !kv_int8() && L.idx_k.d && L.kt.bt && b.stg && Tall <= b.TM;
+        return (g_rd & RD_MISS) && kq_on() && qsa2_on() && L.idx_k.d && L.kt.bt && b.stg && !g_kid && Tall <= b.TM;
 #else
         (void) L, (void) b, (void) Tall;
         return false;
@@ -921,11 +922,7 @@ struct Chunk {
                     if (!ga) return stage_copy(sg, L, s, pend, b0.st);
                     CK(cudaEventRecord(sg.freed, b0.st));
                     CK(cudaStreamWaitEvent(sg.cs, sg.freed, 0));
-#ifdef Q4E_TITAN
                     k_seg_list<<<1, QSA_SEG / 64, 0, sg.cs>>>(sg.need, s, sg.map[s & 1], sg.list[s & 1], sg.cnt + (s & 1));
-#else
-                    k_seg_list<<<1, 1024, 0, sg.cs>>>(sg.need, s, sg.map[s & 1], sg.list[s & 1], sg.cnt + (s & 1));
-#endif
                     k_seg_gather<<<64, 256, 0, sg.cs>>>(L.kt.Kh, L.kt.Vh, sg.list[s & 1], sg.cnt + (s & 1), sg.K[s & 1], sg.V[s & 1]);
                     CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
                 };
@@ -1651,7 +1648,8 @@ struct Reader {
             const bool gsd = gside && !en.k[0].L[il].attn;
             // segments 0 and 1's rows before the chunk are the earlier chunks': staged while the halves get ready (5 Dec: at a
             // shallow depth the whole segment had been copied while the attention waited)
-            const int pre = ja && !kid && !Chunk::miss_ok(en.k[0].L[il], b[0][0], T) ? pos0 : 0;
+            const int pre = ja && !kid && en.k[0].L[il].idx_k.d && pos0 + T > QSA_LONG &&
+                            !Chunk::miss_ok(en.k[0].L[il], b[0][0], T) ? pos0 : 0;
             if (pre > 0)
                 for (int c = 0; c < 2; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
