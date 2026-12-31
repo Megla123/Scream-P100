@@ -1247,6 +1247,17 @@ CC=gcc-13 CXX=g++-13 CUDAHOSTCXX=g++-13 cmake -S tools/vision -B build-vision -D
 cmake --build build-vision --target strata-vision -j 6        # $STRATA/build-vision/bin/strata-vision
 ```
 
+On Debian 13 (glibc 2.41) with CUDA 12.8 that configure fails at CMake's CUDA compiler test on the
+`cospi`/`sinpi` clash (#110): let `setup.sh` build the encoder (it probes the toolchain and adds the
+compatibility flags), or add the flags to the environment variable `CUDAFLAGS` (so CMake's CUDA compiler
+test gets them too), with the header's absolute path in the Scream-P100 checkout:
+
+```bash
+export CUDAFLAGS="-U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -include \"$P100/scripts/glibc_cuda_compat.h\""
+```
+
+then run the `cmake -S tools/vision ...` command above.
+
 These are the settings our encoder was built with. The profile runs it on the CPU (`"gpu": false`), so the cards' memory
 stays with the model.
 
