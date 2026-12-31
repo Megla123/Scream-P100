@@ -16,7 +16,10 @@ LC="${MG_VIS_LLAMA_CUDA60:-$PWD/build/llama-cuda60}"
 if [ -d "$LC/build" ]; then
     if [ -n "${CUDA:-}" ]; then
         export PATH=$CUDA/bin:$PATH
-        [ -x "$CUDA/bin/nvcc" ] || { echo "build_mg_vis.sh: CUDA=$CUDA has no bin/nvcc (set CUDA to a CUDA 12.x toolkit root, or NVCC)" >&2; exit 1; }
+        if [ -z "${NVCC:-}" ] && [ -z "${CUDACXX:-}" ] && [ ! -x "$CUDA/bin/nvcc" ]; then
+            echo "build_mg_vis.sh: CUDA=$CUDA has no bin/nvcc (set CUDA to a CUDA 12.x toolkit root, or NVCC)" >&2
+            exit 1
+        fi
     fi
     . "$PWD/../scripts/toolchain.sh"
     nvcc_bin=${NVCC:-${CUDACXX:-$(command -v nvcc || true)}}

@@ -7,7 +7,10 @@ LB="$H/build/llama.cpp"
 OUT="$H/build/llama-vision-cuda"
 if [ -n "${CUDA:-}" ]; then
   export PATH=$CUDA/bin:$PATH
-  [ -x "$CUDA/bin/nvcc" ] || { echo "build-vision-cuda: CUDA=$CUDA has no bin/nvcc (set CUDA to a CUDA 12.x toolkit root, or NVCC/CUDACXX)" >&2; exit 1; }
+  if [ -z "${NVCC:-}" ] && [ -z "${CUDACXX:-}" ] && [ ! -x "$CUDA/bin/nvcc" ]; then
+    echo "build-vision-cuda: CUDA=$CUDA has no bin/nvcc (set CUDA to a CUDA 12.x toolkit root, or NVCC/CUDACXX)" >&2
+    exit 1
+  fi
 fi
 NVCC=${NVCC:-${CUDACXX:-$(command -v nvcc || true)}}
 if [ -n "$NVCC" ] && [ ! -x "$NVCC" ]; then NVCC=$(command -v "$NVCC" 2>/dev/null || true); fi
