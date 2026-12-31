@@ -619,7 +619,7 @@ the P100's kernels and bits.
 | `Q4E_PARK_THREADS` | 8, or half the machine's | (30 Dec) threads a card for the copies in RAM |
 | `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path. For a machine short of RAM. On our cards (29 Dec 2026) parking a 27k-token conversation (435 MB a card) takes 1.4 s where the pool's memory is used for the first time and 0.14-0.17 s after that; page-locked 0.12 s |
 | `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping, a row at a time without read-ahead, all rows of a window or a chunk asked for at once (30 Dec: a Q8_0 table of 21.8 GB on a SATA SSD, 48 GB of RAM: new text 39-89 -> 169-293 tok/s, a first read of 38.8k tokens ~390 -> ~1,410) |
-| `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
+| `Q4E_TABLES_PIN` | 0 (M40, and `setup.sh` with 64 GB of RAM or less: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | no limit (32768 before 30 Dec) | prompts of up to this many positions are parked as read |
 | `Q4E_PARK_READ_CKPT` | 1 | (23 Dec) 0: a longer prompt slot 0 loses between its read and its first token is parked whole, as before, and read again whole ([below](#parked-conversations)) |
@@ -903,7 +903,11 @@ Three things the knobs do not say:
   prompt read at 1,445 tok/s, against 1,719 with 4096 and nothing swapped. Writing looked normal, and nothing was logged.
   With the writing kernels of 30 Dec a token is so short that the swap shows there too: on our server (99 GiB of RAM) the kernel had put about a gigabyte of the
   engine into swap while the weights were read, and fresh answers came at 232 tok/s, with the table page-locked at 249. To check, look at `VmSwap` in `/proc/<pid>/status` of the running `q4e`. If it is more than a few hundred MB, make the pool
-  smaller, or set `Q4E_TABLES_PIN=1` if the RAM holds both.
+  smaller, or set `Q4E_TABLES_PIN=1` if the RAM holds both. `setup.sh` sets it on machines with 64 GB of RAM or less
+  ([#131](https://github.com/Megla123/Scream-P100/issues/131): with 48 GB and a pool of 2 x 2000 MiB, 2.5 GB of q4e were in swap after the
+  start; pinned, the first long read ran at 1,477 instead of 1,066-1,071 tok/s, and a story was written at 228-231 instead of 162-181. With
+  the profile `setup.sh` writes, a pool of 2 x 4000 MiB: 5.9 GB of q4e in swap against 0.5, the first 20k-token read at 817 against 1,266).
+  A config from before keeps its settings: add `"Q4E_TABLES_PIN": "1"` to its `env`.
 - **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
   entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
   tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them

@@ -561,6 +561,9 @@ else
   p5=()
   [ "$P5000" = 1 ] && p5=(--p5000)
   [ "$Q4E_PF_DP4A" != 0 ] && p5+=(--q4e-pf-dp4a "$Q4E_PF_DP4A")
+  # q4e: PLE's table page-locked where RAM is short, or the kernel swaps part of it out while the weights are read (#131)
+  pin=()
+  [ "$ENGINE" = q4e ] && [ "$mem_gib" -le 64 ] && pin=(--tables-pin)
   [ "$PICTURES_GPU" = 1 ] && vis+=(--pictures-gpu)
   [ "$CPU_EXPERTS" = 1 ] && vis+=(--cpu-experts)
   coder=()
@@ -570,12 +573,13 @@ else
   [ "$NEXTN" = 1 ] && mtp=nextn
   python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
-    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --quant "$QUANT" --out "$CFG" ${p5[@]+"${p5[@]}"}
+    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --quant "$QUANT" --out "$CFG" ${p5[@]+"${p5[@]}"} ${pin[@]+"${pin[@]}"}
   # q4e: also the one-chat config (one conversation at a time, the read in chunks of 4096; docs/Q4E.md, "One chat or four");
   # UD-Q5_K_XL's profile.json is one chat already
   if [ "$ENGINE" = q4e ] && [ "$QUANT" != q5_k_xl ] && [ ! -f "$DATA/profile-one.json" ]; then
     python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" ${vis[@]+"${vis[@]}"} \
-      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --quant "$QUANT" --one-chat --out "$DATA/profile-one.json" ${p5[@]+"${p5[@]}"}
+      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --quant "$QUANT" --one-chat --out "$DATA/profile-one.json" ${p5[@]+"${p5[@]}"} \
+      ${pin[@]+"${pin[@]}"}
   fi
 fi
 CFG1=$DATA/profile-one.json
