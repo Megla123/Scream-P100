@@ -36,11 +36,13 @@ int main() {
     cv.wait_until(l, std::chrono::steady_clock::now());
 #if __cplusplus >= 201703L
     std::shared_mutex sm;
-#else
-    std::shared_timed_mutex sm;   // C++14 callers (a CUDAFLAGS -std override) still compile the probe
-#endif
     sm.lock();
     sm.unlock();
+#elif __cplusplus >= 201402L
+    std::shared_timed_mutex sm;   // C++14 callers (a CUDAFLAGS -std override) still compile the probe
+    sm.lock();
+    sm.unlock();
+#endif
     cpu_set_t s;
     CPU_ZERO(&s);
     CPU_SET(0, &s);
@@ -52,8 +54,14 @@ int main() {
     (void)sched_setaffinity(0, sizeof s, &s);
     (void)sched_getaffinity(0, sizeof s, &s);
     (void)O_DIRECT;
+#ifdef O_NOATIME   // the other GNU open flags are newer than O_DIRECT on old glibc; test only what exists
     (void)O_NOATIME;
+#endif
+#ifdef O_PATH
     (void)O_PATH;
+#endif
+#ifdef O_TMPFILE
     (void)O_TMPFILE;
+#endif
     return 0;
 }

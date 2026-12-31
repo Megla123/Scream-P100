@@ -82,8 +82,7 @@ if [ "$F16" = 1 ]; then NV+=(-DQ4E_F16=1); say "the P100's f16 prompt path (comp
 PROBE_EXTRA=("${NV[@]:1}")
 [ -n "${Q4E_NVFLAGS:-}" ] && PROBE_EXTRA+=(${Q4E_NVFLAGS})
 probe_log="$B/.q4e_toolchain_probe.log"
-CUDA_COMPAT_LOG="$probe_log"
-if probe_cuda_toolchain "$NVCC" "$HOSTCXX" "$ARCH" "${PROBE_EXTRA[@]}"; then
+if probe_cuda_toolchain_log "$probe_log" "$NVCC" "$HOSTCXX" "$ARCH" "${PROBE_EXTRA[@]}"; then
   NVC=("${NV[@]}")
   [ -n "${Q4E_NVFLAGS:-}" ] && NVC+=(${Q4E_NVFLAGS})
   if [ "$CUDA_COMPAT_MODE" = fallback ]; then

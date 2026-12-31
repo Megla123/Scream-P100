@@ -5,7 +5,10 @@ cd "$(dirname "$0")"
 H=$(pwd)
 LB="$H/build/llama.cpp"
 OUT="$H/build/llama-vision-cuda"
-[ -n "${CUDA:-}" ] && export PATH=$CUDA/bin:$PATH
+if [ -n "${CUDA:-}" ]; then
+  export PATH=$CUDA/bin:$PATH
+  [ -x "$CUDA/bin/nvcc" ] || { echo "build-vision-cuda: CUDA=$CUDA has no bin/nvcc (set CUDA to a CUDA 12.x toolkit root, or NVCC/CUDACXX)" >&2; exit 1; }
+fi
 NVCC=${NVCC:-${CUDACXX:-$(command -v nvcc || true)}}
 if [ -n "$NVCC" ] && [ ! -x "$NVCC" ]; then NVCC=$(command -v "$NVCC" 2>/dev/null || true); fi
 [ -n "$NVCC" ] && [ -x "$NVCC" ] || { echo "no nvcc (set CUDA=<toolkit root>, NVCC or CUDACXX)" >&2; exit 1; }
@@ -32,7 +35,7 @@ cuda_arch=${INK2_VISION_CUDA_ARCHITECTURES:-60;61}; cuda_arch=${cuda_arch%%;*}; 
 [[ $cuda_arch =~ ^[0-9]+$ ]] || cuda_arch=60
 cuda_flags=${CUDAFLAGS:-}
 probe_split_flags "$cuda_flags" || { echo "build-vision-cuda: CUDAFLAGS is not a valid flag string (unbalanced quote)" >&2; exit 1; }
-if probe_cuda_toolchain "$NVCC" "$HOST_CXX" "sm_$cuda_arch" ${PROBE_FLAGS[@]+"${PROBE_FLAGS[@]}"}; then
+if probe_cuda_toolchain_cmake "$NVCC" "$HOST_CXX" "sm_$cuda_arch" ${PROBE_FLAGS[@]+"${PROBE_FLAGS[@]}"}; then
   if [ "$CUDA_COMPAT_MODE" = fallback ]; then
     cuda_flags="${cuda_flags:+$cuda_flags }$CUDA_COMPAT_CMAKE_FLAGS"
     echo "build-vision-cuda: CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h (glibc C23 math vs CUDA headers)"

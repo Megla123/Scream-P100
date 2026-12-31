@@ -79,6 +79,10 @@
 #define CPU_ALLOC(count) __CPU_ALLOC(count)
 #define CPU_FREE(cpuset) __CPU_FREE(cpuset)
 #endif
+// glibc exposes clockid_t and pthread_rwlock_t only with POSIX.1-2008 declarations enabled; a strict
+// -std=c++NN build with only -U_GNU_SOURCE (no _DEFAULT_SOURCE/_POSIX_C_SOURCE) hides those types, so
+// restore the pthread/affinity prototypes only when they exist (the build scripts pass all three flags).
+#if defined(__USE_POSIX) && defined(__USE_XOPEN2K8)
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -96,6 +100,7 @@ extern int sched_setaffinity(__pid_t __pid, size_t __cpusetsize, const cpu_set_t
 extern int sched_getaffinity(__pid_t __pid, size_t __cpusetsize, cpu_set_t *__cpuset) __THROW;
 #ifdef __cplusplus
 }
+#endif
 #endif
 #endif
 #endif

@@ -89,7 +89,7 @@ pick_toolchain
 say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/null || echo '?') ($HOSTCXX), $(cmake --version | head -1)"
 cuda_flags=${CUDAFLAGS:-}
 probe_split_flags "$cuda_flags" || die "CUDAFLAGS is not a valid flag string (unbalanced quote)"
-if probe_cuda_toolchain "$NVCC" "$HOSTCXX" "sm_$ARCH" ${PROBE_FLAGS[@]+"${PROBE_FLAGS[@]}"}; then
+if probe_cuda_toolchain_cmake "$NVCC" "$HOSTCXX" "sm_$ARCH" ${PROBE_FLAGS[@]+"${PROBE_FLAGS[@]}"}; then
   if [ "$CUDA_COMPAT_MODE" = fallback ]; then
     cuda_flags="${cuda_flags:+$cuda_flags }$CUDA_COMPAT_CMAKE_FLAGS"
     say "CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h (glibc C23 math vs CUDA headers)"

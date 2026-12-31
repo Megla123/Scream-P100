@@ -79,8 +79,7 @@ NV=("$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX")
 # gguf_min.cpp compiles in the same nvcc commands, so the fallback flags and the compatibility header apply to it too.
 . "$H/../scripts/toolchain.sh"
 probe_log="$B/.ink2_toolchain_probe.log"
-CUDA_COMPAT_LOG="$probe_log"
-if probe_cuda_toolchain "${NV[0]}" "$HOST_CXX" "$ARCH" "${NV[@]:1}"; then
+if probe_cuda_toolchain_log "$probe_log" "${NV[0]}" "$HOST_CXX" "$ARCH" "${NV[@]:1}"; then
   NVC=("${NV[@]}")
   if [ "$CUDA_COMPAT_MODE" = fallback ]; then
     NVC+=("${CUDA_COMPAT_FLAGS[@]}")
