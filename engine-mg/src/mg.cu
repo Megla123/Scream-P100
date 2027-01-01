@@ -751,6 +751,7 @@ struct Engine {
     }
     std::function<void(int)> before_window;   // the drafter: the committed rows still waiting into its context before they are overwritten
     int wfrow = 0;                            // the window's features go to rows wfrow .. of Card::wfeat (behind the waiting ones)
+    bool capture_rfeat = true;                // MG_D2_INJ: skip k_d2_feat on read chunks outside the drafter's ring window
     void window(int c, int pos0, int T) {
         Card& K = M.cards[c];
         CK(cudaSetDevice(c));
@@ -940,7 +941,7 @@ struct Engine {
                 cudaStream_t st = K.hs[s];
                 float *x = K.x + (size_t) t0 * N, *qk = K.qkvg + (size_t) t0 * QKVG;
                 __half *xh = K.xa16 + (size_t) t0 * N, *o = K.o16 + (size_t) t0 * QC;
-                if (K.rfeat)
+                if (K.rfeat && capture_rfeat)
                     for (int k = 0; k < 5; ++k)
                         if (FEAT_L[k] == il) k_d2_feat<<<cdiv(n * N, 256), 256, 0, st>>>(x, n, k, nullptr, K.rfeat + (size_t) t0 * 5 * N);
                 gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, xh, n, qk, QKVG, st);
@@ -977,7 +978,7 @@ struct Engine {
         for (int il = 0; il < NL; ++il) {
             Layer& L = K.L[(size_t) il];
             const bool lastl = il + 1 == NL;
-            if (K.rfeat)
+            if (K.rfeat && capture_rfeat)
                 for (int k = 0; k < 5; ++k)
                     if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, nullptr, K.rfeat);
             if (hfeat && c == 0)   // --feat (21 Dec): the inputs of layers 2, 14, 26, 38, 50 (the DFlash 2 drafter's features)
@@ -1376,7 +1377,10 @@ struct MgServe : q4e::ServeEngine {
                 next = nx[T - 1], row0 = T - 1;
                 if (dr) dr->after(), dr->wrote(pos, T);
             } else {
+                const bool old_cap = E.capture_rfeat;
+                if (dr && dr->d2_inj) E.capture_rfeat = (pos + T > end - D2RING + 2 * WMAX);
                 next = E.run(ids + i, T, pos, -1, nullptr, i + T >= n);
+                E.capture_rfeat = old_cap;
                 if (dr) dr->after_chunk(pos, T, end);
             }
             toks.insert(toks.end(), ids + i, ids + i + T);

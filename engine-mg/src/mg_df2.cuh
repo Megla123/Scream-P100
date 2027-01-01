@@ -169,6 +169,40 @@ __global__ void __launch_bounds__(1024) k_d2_join(const float* __restrict__ part
         if (i < N) xn[row + i] = s[j] * sc * wn[i];
     }
 }
+// fused half-concatenation and RMS norm for inject_chunk (MG_D2_INJ=1): replaces k_d2_half + full-width k_d2_join + k_rms_t.
+// Both cards concatenate [card 0 | card 1] in the same order and use the same rsqrtf RMS norm as k_d2_join + k_rms_t. Grid n blocks of 1024
+__global__ void __launch_bounds__(1024) k_d2_cat_rms(const float* __restrict__ my_half, const float* __restrict__ oth_half, int c,
+                                                     float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
+                                                     __half* __restrict__ xn16) {
+    __shared__ float red[32];
+    const int t = blockIdx.x, u = threadIdx.x;
+    const size_t row = (size_t) t * N, hrow = (size_t) t * (N / 2);
+    constexpr int PT = (N + 1023) / 1024;
+    float s[PT], ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < PT; ++j) {
+        const int i = u + 1024 * j;
+        s[j] = 0.f;
+        if (i < N) {
+            const bool lo = i < N / 2;
+            const int hi_i = lo ? i : (i - N / 2);
+            const float val = ((c == 0) == lo ? my_half[hrow + hi_i] : oth_half[hrow + hi_i]) + 0.f;
+            if (x) x[row + i] = val;
+            s[j] = val;
+            ss = fmaf(val, val, ss);
+        }
+    }
+    const float sc = rsqrtf(block_sum(ss, red) / N + EPS);
+#pragma unroll
+    for (int j = 0; j < PT; ++j) {
+        const int i = u + 1024 * j;
+        if (i < N) {
+            const float v = s[j] * sc * wn[i];
+            if (xn) xn[row + i] = v;
+            if (xn16) xn16[row + i] = __float2half(v);
+        }
+    }
+}
 // the drafter's sublayer end, rows of a block: each card convolves its own partial (the convolution is linear), then the exchange as
 // k_joinp; x += the sum; xn = rms(x) wn (f32, for the next projection). d = null: x = the sum (fc's halves). Grid R blocks of 1024
 template <int W, int NSEG>
