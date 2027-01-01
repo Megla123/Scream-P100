@@ -87,6 +87,18 @@ case $FF4X in 32|64) ;; *) die "FF4X=$FF4X: 64 (192/192/128/128 columns) or 32 (
 . "$HERE/scripts/toolchain.sh"
 pick_toolchain
 say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/null || echo '?') ($HOSTCXX), $(cmake --version | head -1)"
+cuda_flags=${CUDAFLAGS:-}
+probe_split_flags "$cuda_flags" || die "CUDAFLAGS is not a valid flag string (unbalanced quote)"
+if probe_cuda_toolchain_cmake "$NVCC" "$HOSTCXX" "sm_$ARCH" ${PROBE_FLAGS[@]+"${PROBE_FLAGS[@]}"}; then
+  if [ "$CUDA_COMPAT_MODE" = fallback ]; then
+    cuda_flags="${cuda_flags:+$cuda_flags }$CUDA_COMPAT_CMAKE_FLAGS"
+    say "CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h (glibc C23 math vs CUDA headers)"
+  else
+    say "CUDA toolchain probe: default CUDA flags work"
+  fi
+else
+  die "CUDA toolchain probe failed (default and glibc compatibility flags; see the output above)"
+fi
 
 # --- the pinned llama.cpp headers
 if ! git -C "$GG" rev-parse -q --verify HEAD >/dev/null 2>&1; then   # missing, or a fetch that was cut short
@@ -131,10 +143,10 @@ if [ "$V4X" = 1 ]; then
 fi
 
 # --- configure and build (the production build: Release, sm_60 or --p5000 sm_61, 2 cards, prompt-path jobs of 96 rows)
-cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSCREAM_ENGINE_DIR="$ENGINE" \
+CUDAFLAGS="$cuda_flags" cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSCREAM_ENGINE_DIR="$ENGINE" \
   -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_CXX_COMPILER="$HOSTCXX" \
   -DCMAKE_CUDA_ARCHITECTURES="$ARCH" -DSTRATA_SPLIT_ARCH="$ARCH" -DSTRATA_SPLIT_CARDS="$CARDS" -DSTRATA_SPLIT_PF_JOB="$PF_JOB" -DSCREAM_MODEL="$MODEL" \
-  -DSTRATA_GGML_DIR="$GG" ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"}
+  -DCMAKE_CUDA_FLAGS="$cuda_flags" -DSTRATA_GGML_DIR="$GG" ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"}
 say "building for sm_$ARCH with $JOBS jobs, prompt-path jobs of $PF_JOB rows (a full build took about 20 minutes on 2 x Xeon Bronze 3106; kernels_p2.cu alone about 17)"
 nice -n 10 cmake --build "$B" --target "strata-split-$CARDS" -j "$JOBS"
 

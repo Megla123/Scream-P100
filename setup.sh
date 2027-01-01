@@ -536,6 +536,18 @@ else
   [ -x "$HOSTCC" ] || HOSTCC=$(command -v gcc || true)
   [ -n "$HOSTCC" ] || die "no C compiler for the picture encoder (install gcc-13)"
   say "building the picture encoder (nvcc $CUDA_VER, $HOSTCXX)"
+  cuda_flags=${CUDAFLAGS:-}
+  probe_split_flags "$cuda_flags" || die "CUDAFLAGS is not a valid flag string (unbalanced quote)"
+  if probe_cuda_toolchain_cmake "$NVCC" "$HOSTCXX" sm_60 ${PROBE_FLAGS[@]+"${PROBE_FLAGS[@]}"}; then
+    if [ "$CUDA_COMPAT_MODE" = fallback ]; then
+      cuda_flags="${cuda_flags:+$cuda_flags }$CUDA_COMPAT_CMAKE_FLAGS"
+      say "CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h (glibc C23 math vs CUDA headers)"
+    else
+      say "CUDA toolchain probe: default CUDA flags work"
+    fi
+  else
+    die "CUDA toolchain probe failed (default and glibc compatibility flags; see the output above)"
+  fi
   # strata-vision's default (STRATA_PORTABLE=ON) has an AVX2 floor; on a CPU without AVX2 (Xeon E5 v1 / v2, #33) it is built for
   # this CPU instead, as Strata's setup.py does everywhere (STRATA_PORTABLE=OFF). Other CPUs keep the portable build as before
   native=()
@@ -543,9 +555,10 @@ else
     native=(-DSTRATA_PORTABLE=OFF)
     say "this CPU has no AVX2: the picture encoder is built for it (STRATA_PORTABLE=OFF)"
   fi
-  cmake -S "$STRATA/tools/vision" -B "$STRATA/build-vision" -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$GG" \
+  CUDAFLAGS="$cuda_flags" cmake -S "$STRATA/tools/vision" -B "$STRATA/build-vision" -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$GG" \
     -DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_CUDA_COMPILER="$NVCC" \
-    -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_C_COMPILER="$HOSTCC" -DCMAKE_CXX_COMPILER="$HOSTCXX" ${native[@]+"${native[@]}"}
+    -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_C_COMPILER="$HOSTCC" -DCMAKE_CXX_COMPILER="$HOSTCXX" \
+    -DCMAKE_CUDA_FLAGS="$cuda_flags" ${native[@]+"${native[@]}"}
   nice -n 10 cmake --build "$STRATA/build-vision" --target strata-vision -j "${JOBS:-6}"
   [ -x "$VISION" ] || die "the build gave no $VISION"
 fi

@@ -14,8 +14,38 @@ set -e
 cd "$(dirname "$0")/.."   # engine-mg/
 LC="${MG_VIS_LLAMA_CUDA60:-$PWD/build/llama-cuda60}"
 if [ -d "$LC/build" ]; then
-    cmake -S "$LC" -B "$LC/build" -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 \
-        -DGGML_CUDA_FORCE_CUBLAS=ON -DCMAKE_BUILD_TYPE=Release >/dev/null
+    if [ -n "${CUDA:-}" ]; then
+        export PATH=$CUDA/bin:$PATH
+        if [ -z "${NVCC:-}" ] && [ -z "${CUDACXX:-}" ] && [ ! -x "$CUDA/bin/nvcc" ]; then
+            echo "build_mg_vis.sh: CUDA=$CUDA has no bin/nvcc (set CUDA to a CUDA 12.x toolkit root, or NVCC)" >&2
+            exit 1
+        fi
+    fi
+    . "$PWD/../scripts/toolchain.sh"
+    nvcc_bin=${NVCC:-${CUDACXX:-$(command -v nvcc || true)}}
+    if [ -n "$nvcc_bin" ] && [ ! -x "$nvcc_bin" ]; then nvcc_bin=$(command -v "$nvcc_bin" 2>/dev/null || true); fi
+    [ -n "$nvcc_bin" ] && [ -x "$nvcc_bin" ] || { echo "build_mg_vis.sh: no nvcc (set CUDA=<toolkit root> or NVCC)" >&2; exit 1; }
+    nvcc_bin=$(readlink -f "$nvcc_bin")
+    host_cxx=${CUDAHOSTCXX:-${CXX:-g++}}
+    if [[ $host_cxx != */* ]]; then host_cxx=$(command -v "$host_cxx" 2>/dev/null || true); fi
+    [ -n "$host_cxx" ] && [ -x "$host_cxx" ] || { echo "build_mg_vis.sh: no host C++ compiler (set CXX or CUDAHOSTCXX)" >&2; exit 1; }
+    cuda_flags=${CUDAFLAGS:-}
+    probe_split_flags "$cuda_flags" || { echo "build_mg_vis.sh: CUDAFLAGS is not a valid flag string (unbalanced quote)" >&2; exit 1; }
+    if probe_cuda_toolchain_cmake "$nvcc_bin" "$host_cxx" sm_60 ${PROBE_FLAGS[@]+"${PROBE_FLAGS[@]}"}; then
+        if [ "$CUDA_COMPAT_MODE" = fallback ]; then
+            cuda_flags="${cuda_flags:+$cuda_flags }$CUDA_COMPAT_CMAKE_FLAGS"
+            echo "build_mg_vis.sh: CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h (glibc C23 math vs CUDA headers)"
+        else
+            echo "build_mg_vis.sh: CUDA toolchain probe: default CUDA flags work"
+        fi
+    else
+        echo "build_mg_vis.sh: CUDA toolchain probe failed (default and glibc compatibility flags; see the output above)" >&2
+        exit 1
+    fi
+    CUDAFLAGS="$cuda_flags" cmake -S "$LC" -B "$LC/build" -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 \
+        -DGGML_CUDA_FORCE_CUBLAS=ON -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_COMPILER="$nvcc_bin" -DCMAKE_CUDA_HOST_COMPILER="$host_cxx" \
+        -DCMAKE_CUDA_FLAGS="$cuda_flags" >/dev/null
     nice -n 10 make -C "$LC/build" -j4 mtmd llama
 fi
 L="${MG_VIS_LLAMA:-$PWD/../engine-m5n/build/llama.cpp}"

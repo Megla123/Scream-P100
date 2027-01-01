@@ -1,31 +1,57 @@
-// glibc + CUDA build compatibility (used only when a build.sh toolchain probe needs it).
+// glibc + CUDA build compatibility (used only when a build script's CUDA toolchain probe needs it).
 //
 // CUDA 12.8's crt/math_functions.h declares cospi()/sinpi()/cospif()/sinpif() without the noexcept specification
 // glibc 2.41 gives its C23 declarations. g++ defines _GNU_SOURCE by default, which makes glibc expose those C23
 // declarations, so compiling any CUDA translation unit fails with an "exception specification is incompatible" error.
-// The engine build scripts retry the CUDA compiles with
+// The build scripts retry the CUDA compiles with
 //     -U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L
 // to keep glibc's C23 math declarations out of the CUDA compile.
 //
 // Turning _GNU_SOURCE off also hides glibc's declarations of the GNU pthread functions that libstdc++'s
-// <mutex>/<condition_variable> use, and the GNU CPU-affinity macros and functions some engines pin their threads
-// with, so declare them here when glibc does not expose them. The build scripts force-include this header into
-// the CUDA compile (engines that compile a host .cpp in the same nvcc command get it there too; host files built
-// separately keep the normal GNU declarations). Once a CUDA toolkit guards its cospi()/sinpi() declarations
-// against glibc's C23 ones, the probe passes with default flags and neither this header nor the -U_GNU_SOURCE
-// flags are used.
+// <mutex>/<condition_variable>/<shared_mutex> use, the GNU CPU-affinity macros and functions some engines pin
+// their threads with, and the GNU fcntl open flags (O_DIRECT in engine/src/gguf.cpp), so restore them here when
+// glibc does not expose them. The build scripts force-include this header into the CUDA compile (engines that
+// compile a host .cpp in the same nvcc command get it there too; host files built separately keep the normal GNU
+// declarations). Once a CUDA toolkit guards its cospi()/sinpi() declarations against glibc's C23 ones, the probe
+// passes with default flags and neither this header nor the -U_GNU_SOURCE flags are used.
 //
-// The declarations are limited to glibc 2.30+ with 64-bit time_t. 32-bit time64 builds (__USE_TIME64_REDIRECTS)
-// need glibc's __pthread_*64 redirects, which are hidden with the rest of the GNU declarations; excluding them
-// makes the probe fail clearly instead of declaring the wrong ABI. Guards are nested because an undefined
-// function-like macro in the same #if would itself be a preprocessing error on a non-glibc libc.
+// The pthread/CPU-affinity declarations are limited to glibc 2.30+ with 64-bit time_t. 32-bit time64 builds
+// (__USE_TIME64_REDIRECTS) need glibc's __pthread_*64 redirects, which are hidden with the rest of the GNU
+// declarations; excluding them makes the probe fail clearly instead of declaring the wrong ABI. Guards are nested
+// because an undefined function-like macro in the same #if would itself be a preprocessing error on a non-glibc
+// libc.
 #pragma once
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <time.h>
 
 #if defined(__GLIBC__)
 #if defined(__GLIBC_PREREQ)
+#if !defined(__USE_GNU)
+// glibc's fcntl.h exposes these GNU open flags only under _GNU_SOURCE; mirror the ones the engine sources can use
+// (their values come from glibc's bits/fcntl-linux.h). They do not need the 2.30/time64 guard below.
+#ifndef O_DIRECT
+#if defined(__O_DIRECT)
+#define O_DIRECT __O_DIRECT
+#endif
+#endif
+#ifndef O_NOATIME
+#if defined(__O_NOATIME)
+#define O_NOATIME __O_NOATIME
+#endif
+#endif
+#ifndef O_PATH
+#if defined(__O_PATH)
+#define O_PATH __O_PATH
+#endif
+#endif
+#ifndef O_TMPFILE
+#if defined(__O_TMPFILE)
+#define O_TMPFILE __O_TMPFILE
+#endif
+#endif
+#endif
 #if __GLIBC_PREREQ(2, 30) && !defined(__USE_GNU) && !defined(__USE_TIME64_REDIRECTS)
 // sched.h defines cpu_set_t and the __CPU_*_S helpers regardless of __USE_GNU; only the public CPU_* names are
 // GNU extensions. Mirror glibc's definitions so the engines' CPU_ZERO/CPU_SET/CPU_ISSET uses keep working.
@@ -53,6 +79,10 @@
 #define CPU_ALLOC(count) __CPU_ALLOC(count)
 #define CPU_FREE(cpuset) __CPU_FREE(cpuset)
 #endif
+// glibc exposes clockid_t and pthread_rwlock_t only with POSIX.1-2008 declarations enabled; a strict
+// -std=c++NN build with only -U_GNU_SOURCE (no _DEFAULT_SOURCE/_POSIX_C_SOURCE) hides those types, so
+// restore the pthread/affinity prototypes only when they exist (the build scripts pass all three flags).
+#if defined(__USE_POSIX) && defined(__USE_XOPEN2K8)
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -60,12 +90,17 @@ extern int pthread_cond_clockwait(pthread_cond_t *__restrict __cond, pthread_mut
                                   clockid_t __clock_id, const struct timespec *__restrict __abstime);
 extern int pthread_mutex_clocklock(pthread_mutex_t *__restrict __mutex, clockid_t __clock_id,
                                    const struct timespec *__restrict __abstime) __THROW;
+extern int pthread_rwlock_clockrdlock(pthread_rwlock_t *__restrict __rwlock, clockid_t __clock_id,
+                                      const struct timespec *__restrict __abstime) __THROWNL;
+extern int pthread_rwlock_clockwrlock(pthread_rwlock_t *__restrict __rwlock, clockid_t __clock_id,
+                                      const struct timespec *__restrict __abstime) __THROWNL;
 extern int pthread_setaffinity_np(pthread_t __th, size_t __cpusetsize, const cpu_set_t *__cpuset) __THROW;
 extern int pthread_getaffinity_np(pthread_t __th, size_t __cpusetsize, cpu_set_t *__cpuset) __THROW;
 extern int sched_setaffinity(__pid_t __pid, size_t __cpusetsize, const cpu_set_t *__cpuset) __THROW;
 extern int sched_getaffinity(__pid_t __pid, size_t __cpusetsize, cpu_set_t *__cpuset) __THROW;
 #ifdef __cplusplus
 }
+#endif
 #endif
 #endif
 #endif

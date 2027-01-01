@@ -32,75 +32,27 @@ if [ -z "${AVX2:-}" ]; then AVX2=0; for f in avx512f avx512bw avx512dq avx512vl;
 CPU_DEF=; if [ "$AVX2" = 1 ]; then CPU_DEF=-DM5N_AVX2; fi
 W=$(mktemp -d "${TMPDIR:-/tmp}/m5nbuild.XXXXXX"); trap 'rm -rf "$W"' EXIT
 NV=(nvcc -O3 -std=c++17 -arch="$ARCH" -DM5N_ARCH="${ARCH#sm_}" $P5000_DEF -ccbin "$CXX" -diag-suppress 177 -lineinfo ${M5N_NVFLAGS:-})
-# The CUDA translation unit gets a toolchain probe first (M5N_NVFLAGS are optional extra CUDA-side flags):
+# The CUDA translation unit gets a toolchain probe first (scripts/toolchain.sh: the shared probe and compatibility
+# header; M5N_NVFLAGS are optional extra CUDA-side flags):
 #   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's
 #     declarations; -U_GNU_SOURCE keeps glibc's declarations out of the CUDA compile, but also hides the GNU pthread
 #     and CPU-affinity declarations this engine uses, hence the shared compatibility header;
 #   - the default flags are tried first so that, once a CUDA toolkit guards its declarations against glibc's C23
 #     ones, the workaround stops being applied automatically (no glibc/CUDA version table here).
 # Host files (gguf_min.cpp, q4e_serve.cpp) always keep the plain NV flags; they need normal GNU declarations.
-NV_PROBE=("${NV[@]}")
-probe_src="$W/.m5n_toolchain_probe.cu"
-probe_obj="$W/.m5n_toolchain_probe.o"
-probe_log="$W/.m5n_toolchain_probe.log"
-cat > "$probe_src" <<'EOF'
-// build.sh toolchain probe: CUDA headers must coexist with glibc's C23 math declarations, libstdc++'s pthread clock
-// functions and the CPU-affinity declarations m5n pins its threads with (the two sides of the glibc/CUDA flag split).
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <math.h>
-#include <cmath>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
-#include <pthread.h>
-#include <sched.h>
-__global__ void m5n_probe_kernel(float* p) { p[0] = 1.f; }
-int main() {
-    std::atomic<int> a{0};
-    (void)a.load();
-    std::thread t([]{});
-    t.join();
-    std::timed_mutex tm;
-    std::recursive_timed_mutex rtm;
-    (void)tm.try_lock_for(std::chrono::milliseconds(1));
-    (void)rtm.try_lock_for(std::chrono::milliseconds(1));
-    std::mutex m;
-    std::condition_variable cv;
-    std::unique_lock<std::mutex> l(m);
-    cv.wait_for(l, std::chrono::milliseconds(1));
-    cv.wait_until(l, std::chrono::steady_clock::now());
-    cpu_set_t s;
-    CPU_ZERO(&s);
-    CPU_SET(0, &s);
-    (void)CPU_ISSET(0, &s);
-    (void)CPU_COUNT(&s);
-    (void)CPU_SETSIZE;
-    (void)pthread_setaffinity_np(pthread_self(), sizeof s, &s);
-    (void)pthread_getaffinity_np(pthread_self(), sizeof s, &s);
-    (void)sched_setaffinity(0, sizeof s, &s);
-    (void)sched_getaffinity(0, sizeof s, &s);
-    return 0;
-}
-EOF
-: > "$probe_log"
-if "${NV_PROBE[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
-  NVC=("${NV_PROBE[@]}")
-  echo "build: CUDA toolchain probe: default CUDA flags${M5N_NVFLAGS:+ + M5N_NVFLAGS} work"
-else
-  printf '\n--- retrying with the glibc/CUDA compatibility flags ---\n' >> "$probe_log"
-  NVC=("${NV_PROBE[@]}" -U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -include "$D/../scripts/glibc_cuda_compat.h")
-  if "${NVC[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
+. "$D/../scripts/toolchain.sh"
+if probe_cuda_toolchain "${NV[0]}" "$CXX" "$ARCH" "${NV[@]:1}"; then
+  NVC=("${NV[@]}")
+  if [ "$CUDA_COMPAT_MODE" = fallback ]; then
+    NVC+=("${CUDA_COMPAT_FLAGS[@]}")
     echo "build: CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h${M5N_NVFLAGS:+ + M5N_NVFLAGS} (glibc C23 math vs CUDA headers)"
   else
-    cat "$probe_log" >&2
-    echo "build: CUDA toolchain probe failed with default flags and with the glibc compatibility flags" >&2
-    exit 1
+    echo "build: CUDA toolchain probe: default CUDA flags${M5N_NVFLAGS:+ + M5N_NVFLAGS} work"
   fi
+else
+  echo "build: CUDA toolchain probe failed with default flags and with the glibc compatibility flags" >&2
+  exit 1
 fi
-rm -f -- "$probe_src" "$probe_obj" "$probe_log"
 steps() {
   set -e
   if [ -z "$FIX" ]; then

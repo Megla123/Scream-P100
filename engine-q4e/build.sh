@@ -73,79 +73,33 @@ if [ "${CUBLAS:-0}" = 1 ]; then
   say "CUBLAS=1: the read's dense products through cuBLAS when Q4E_PF_CUBLAS=1 is set at run time"
 fi
 if [ "$F16" = 1 ]; then NV+=(-DQ4E_F16=1); say "the P100's f16 prompt path (comparison only)"; fi
-# The CUDA translation units get a toolchain probe first (Q4E_NVFLAGS are optional extra CUDA-side flags):
+# The CUDA translation units get a toolchain probe first (scripts/toolchain.sh: the shared probe and compatibility
+# header; Q4E_NVFLAGS are optional extra CUDA-side flags):
 #   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's
 #     declarations; -U_GNU_SOURCE keeps glibc's declarations out of the CUDA compile, but also hides the GNU pthread
 #     declarations libstdc++'s <mutex>/<condition_variable> use, hence the shared compatibility header;
 #   - the default flags are tried first so that, once a CUDA toolkit guards its declarations against glibc's C23
 #     ones, the workaround stops being applied automatically (no glibc/CUDA version table here).
 # Host files (gguf_min.cpp, q4e_serve.cpp) always keep the plain NV flags; they need normal GNU declarations.
-NV_PROBE=("${NV[@]}" ${Q4E_NVFLAGS:-})
-probe_src="$B/.q4e_toolchain_probe.cu"
-probe_obj="$B/.q4e_toolchain_probe.o"
+PROBE_EXTRA=("${NV[@]:1}")
+[ -n "${Q4E_NVFLAGS:-}" ] && PROBE_EXTRA+=(${Q4E_NVFLAGS})
 probe_log="$B/.q4e_toolchain_probe.log"
-probe_cleanup() { rm -f -- "$probe_src" "$probe_obj"; }
-trap probe_cleanup EXIT
-cat > "$probe_src" <<'EOF'
-// build.sh toolchain probe: CUDA headers must coexist with glibc's C23 math declarations, libstdc++'s pthread
-// clock functions and the CPU-affinity declarations q4e_park.hpp pins its threads with (the two sides of the
-// glibc/CUDA flag split). Keep the includes representative of q4e.cu/q4e_d2.cu so the probe catches the same
-// hidden GNU declarations as the real CUDA translation units.
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <math.h>
-#include <cmath>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
-#include <pthread.h>
-#include <sched.h>
-__global__ void q4e_probe_kernel(float* p) { p[0] = 1.f; }
-int main() {
-    std::atomic<int> a{0};
-    (void)a.load();
-    std::thread t([]{});
-    t.join();
-    std::timed_mutex tm;
-    std::recursive_timed_mutex rtm;
-    (void)tm.try_lock_for(std::chrono::milliseconds(1));
-    (void)rtm.try_lock_for(std::chrono::milliseconds(1));
-    std::mutex m;
-    std::condition_variable cv;
-    std::unique_lock<std::mutex> l(m);
-    cv.wait_for(l, std::chrono::milliseconds(1));
-    cv.wait_until(l, std::chrono::steady_clock::now());
-    cpu_set_t s;
-    CPU_ZERO(&s);
-    CPU_SET(0, &s);
-    (void)CPU_ISSET(0, &s);
-    (void)CPU_COUNT(&s);
-    (void)CPU_SETSIZE;
-    (void)pthread_setaffinity_np(pthread_self(), sizeof s, &s);
-    (void)pthread_getaffinity_np(pthread_self(), sizeof s, &s);
-    (void)sched_setaffinity(0, sizeof s, &s);
-    (void)sched_getaffinity(0, sizeof s, &s);
-    return 0;
-}
-EOF
-: > "$probe_log"
-if "${NV_PROBE[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
-  NVC=("${NV_PROBE[@]}")
-  say "CUDA toolchain probe: default CUDA flags${Q4E_NVFLAGS:+ + Q4E_NVFLAGS} work"
-else
-  printf '\n--- retrying with the glibc/CUDA compatibility flags ---\n' >> "$probe_log"
-  NVC=("${NV_PROBE[@]}" -U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -include "$ROOT/scripts/glibc_cuda_compat.h")
-  if "${NVC[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
+if probe_cuda_toolchain_log "$probe_log" "$NVCC" "$HOSTCXX" "$ARCH" "${PROBE_EXTRA[@]}"; then
+  NVC=("${NV[@]}")
+  [ -n "${Q4E_NVFLAGS:-}" ] && NVC+=(${Q4E_NVFLAGS})
+  if [ "$CUDA_COMPAT_MODE" = fallback ]; then
+    NVC+=("${CUDA_COMPAT_FLAGS[@]}")
     say "CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h${Q4E_NVFLAGS:+ + Q4E_NVFLAGS} (glibc C23 math vs CUDA headers)"
   else
-    cat "$probe_log" >&2
+    say "CUDA toolchain probe: default CUDA flags${Q4E_NVFLAGS:+ + Q4E_NVFLAGS} work"
+  fi
+else
+  if [ -f "$probe_log" ]; then
     die "CUDA toolchain probe failed with default flags and with the glibc compatibility flags (log: $probe_log)"
+  else
+    die "CUDA toolchain probe failed with default flags and with the glibc compatibility flags (see the output above)"
   fi
 fi
-rm -f -- "$probe_src" "$probe_obj" "$probe_log"
-trap - EXIT
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &
 P1=$!

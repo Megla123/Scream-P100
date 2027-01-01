@@ -1,4 +1,4 @@
-# toolchain.sh: sourced by build.sh and setup.sh (which define say and die). pick_toolchain sets NVCC, CUDA_VER and
+# toolchain.sh: sourced by build.sh, setup.sh and the other CUDA build scripts (build.sh and setup.sh define say and die). pick_toolchain sets NVCC, CUDA_VER and
 # HOSTCXX from the environment (CUDA=<toolkit root>, HOSTCXX=<compiler>) and stops with a plain message when the toolkit is
 # not CUDA 12.x (CUDA 13 dropped sm_60; 11.8 only for the ARCH=sm_35 Kepler build) or the host compiler is newer than that
 # toolkit accepts.
@@ -44,4 +44,151 @@ pick_toolchain() {
   fi
   command -v cmake >/dev/null || die "no cmake (3.22 or newer)"
   command -v git >/dev/null || die "no git"
+}
+
+# probe_cuda_toolchain NVCC HOSTCXX ARCH [extra nvcc flag arguments]: compiles
+# scripts/cuda_toolchain_probe.cu first with the given flags (the caller's defaults). Only if that fails
+# (glibc 2.41 + CUDA 12.8's cospi/sinpi clash, #110) does it retry with -U_GNU_SOURCE -D_DEFAULT_SOURCE
+# -D_POSIX_C_SOURCE=200809L and scripts/glibc_cuda_compat.h. Sets CUDA_COMPAT_FLAGS to the extra nvcc
+# flags (empty on unaffected toolchains), CUDA_COMPAT_CMAKE_FLAGS to the same flags as one string for
+# -DCMAKE_CUDA_FLAGS=, and CUDA_COMPAT_MODE to default or fallback. Returns 1, after printing the probe
+# log or the setup error, when both fail. probe_cuda_toolchain_log LOGPATH NVCC HOSTCXX ARCH [flags] is
+# the same, and copies a failed probe log to LOGPATH (removing an old file there at the start); the log
+# path is an argument, never an environment variable. probe_cuda_toolchain_cmake NVCC HOSTCXX ARCH
+# [flags] is for CMake callers: it also refuses a fallback whose header path cannot be carried in
+# CMAKE_CUDA_FLAGS (a newline, carriage return or '$': CMake's compiler test and Make disagree on it).
+# Callers print their own build: prefix and die on 1. Callers pass their extra nvcc flags (the engine
+# scripts' fixed flags, or the words of the CMake callers' ${CUDAFLAGS}, split with probe_split_flags)
+# after ARCH, so the fallback flags are appended after them exactly as they are in the real compile
+# command.
+#
+# CUDA_COMPAT_CMAKE_FLAGS: the header path is double-quoted when it has characters outside
+# [A-Za-z0-9_./+:=@%,-] (so Make and the shell keep (), ;, &, globs, quotes and spaces literal); inside
+# the quotes backslash, double quote and backtick are escaped (a '$' path is refused by
+# probe_cuda_toolchain_cmake).
+_probe_toolchain_restore_signals() {   # OLD_INT OLD_TERM OLD_HUP (trap -p output, or empty)
+  if [ -n "$1" ]; then eval "$1"; else trap - INT; fi
+  if [ -n "$2" ]; then eval "$2"; else trap - TERM; fi
+  if [ -n "$3" ]; then eval "$3"; else trap - HUP; fi
+}
+probe_cuda_toolchain() { _probe_cuda_toolchain_run "" 0 "$@"; }
+probe_cuda_toolchain_cmake() { _probe_cuda_toolchain_run "" 1 "$@"; }
+probe_cuda_toolchain_log() { local logpath=$1; shift; _probe_cuda_toolchain_run "$logpath" 0 "$@"; }
+_probe_cuda_toolchain_run() {   # LOGPATH NEED_CMAKE NVCC HOSTCXX ARCH [extra nvcc flags...]
+  local logpath=$1 need_cmake=$2 nvcc=$3 hostcxx=$4 arch=$5; shift 5
+  local dir scripts_dir src obj log
+  scripts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  if [ -n "$logpath" ]; then rm -f -- "$logpath" 2>/dev/null || true; fi
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/cuda-toolchain-probe.XXXXXX") || {
+    echo "CUDA toolchain probe: cannot create a temporary directory under ${TMPDIR:-/tmp}" >&2
+    return 1
+  }
+  local old_int old_term old_hup
+  old_int=$(trap -p INT); old_term=$(trap -p TERM); old_hup=$(trap -p HUP)
+  trap 'rm -rf "$dir"; _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"; exit 130' INT
+  trap 'rm -rf "$dir"; _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"; exit 143' TERM
+  trap 'rm -rf "$dir"; _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"; exit 129' HUP
+  src=$dir/probe.cu
+  obj=$dir/probe.o
+  log=$dir/probe.log
+  cp "$scripts_dir/cuda_toolchain_probe.cu" "$src" || {
+    echo "CUDA toolchain probe: cannot read $scripts_dir/cuda_toolchain_probe.cu (is it in the checkout?)" >&2
+    rm -rf "$dir"
+    _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"
+    return 1
+  }
+  local base=("$nvcc" -O3 -std=c++17 -arch="$arch" -ccbin "$hostcxx" "$@")
+  if "${base[@]}" -c -o "$obj" "$src" > "$log" 2>&1; then
+    CUDA_COMPAT_FLAGS=()
+    CUDA_COMPAT_CMAKE_FLAGS=
+    CUDA_COMPAT_MODE=default
+    rm -rf "$dir"
+    _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"
+    return 0
+  fi
+  printf '\n--- retrying with the glibc/CUDA compatibility flags ---\n' >> "$log"
+  local header=$scripts_dir/glibc_cuda_compat.h
+  local base_flags=(-U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L)
+  local fallback=("${base_flags[@]}" -include "$header")
+  if "${base[@]}" "${fallback[@]}" -c -o "$obj" "$src" >> "$log" 2>&1; then
+    CUDA_COMPAT_FLAGS=("${fallback[@]}")
+    if [ "$need_cmake" = 1 ]; then
+      case $header in
+        *$'\n'*|*$'\r'*|*'$'*)
+          echo "CUDA toolchain probe: cannot pass the compatibility header path in CMAKE_CUDA_FLAGS (it contains a newline, carriage return or '\$'): $header" >&2
+          echo "CUDA toolchain probe: move the checkout to a path without those characters" >&2
+          rm -rf "$dir"
+          _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"
+          return 1
+          ;;
+      esac
+    fi
+    local quoted=$header
+    if [[ $quoted == *[!A-Za-z0-9_./+:=@%,-]* ]]; then
+      quoted=${quoted//\\/\\\\}
+      quoted=${quoted//\"/\\\"}
+      quoted=${quoted//\`/\\\`}
+      quoted="\"$quoted\""
+    fi
+    CUDA_COMPAT_CMAKE_FLAGS="${base_flags[*]} -include $quoted"
+    CUDA_COMPAT_MODE=fallback
+    rm -rf "$dir"
+    _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"
+    return 0
+  fi
+  if [ -n "$logpath" ]; then cp -- "$log" "$logpath" 2>/dev/null || true; fi
+  cat "$log" >&2
+  rm -rf "$dir"
+  _probe_toolchain_restore_signals "$old_int" "$old_term" "$old_hup"
+  return 1
+}
+
+# probe_split_flags STRING: splits a flag string (the CMake callers' ${CUDAFLAGS}) into the array
+# PROBE_FLAGS with POSIX shell word rules: whitespace (space, tab, newline) separates words; single
+# quotes are literal; double quotes keep everything literal except \ before $ ` " \ (those lose the
+# backslash) and backslash-newline (removed); outside quotes a backslash escapes the next character and
+# backslash-newline is removed. Nothing is expanded or executed (unlike CMake's Make+shell handling of
+# CMAKE_CUDA_FLAGS). Returns 1, with a message on stderr, on an unterminated quote.
+probe_split_flags() {
+  local LC_ALL=C
+  local s=$1 cur= have= q= c nx i n=${#1} out=()
+  for ((i = 0; i < n; i++)); do
+    c=${s:i:1}
+    if [ -n "$q" ]; then
+      if [ "$c" = "$q" ]; then
+        q=; have=1
+      elif [ "$q" = '"' ] && [ "$c" = '\' ] && [ $((i + 1)) -lt $n ]; then
+        nx=${s:i+1:1}
+        case $nx in
+          '$'|'`'|'"'|'\') i=$((i + 1)); cur+=$nx; have=1 ;;
+          $'\n') i=$((i + 1)) ;;
+          *) cur+=$c; have=1 ;;
+        esac
+      else
+        cur+=$c; have=1
+      fi
+    else
+      case $c in
+        ' '|$'\t'|$'\n')
+          if [ -n "$have" ]; then out+=("$cur"); cur=; have=; fi ;;
+        '"'|"'") q=$c; have=1 ;;
+        '\')
+          if [ $((i + 1)) -lt $n ]; then
+            nx=${s:i+1:1}
+            if [ "$nx" = $'\n' ]; then i=$((i + 1)); else i=$((i + 1)); cur+=$nx; have=1; fi
+          else
+            cur+=$c; have=1
+          fi ;;
+        *) cur+=$c; have=1 ;;
+      esac
+    fi
+  done
+  if [ -n "$q" ]; then
+    echo "CUDAFLAGS: unterminated $q quote in: $s" >&2
+    PROBE_FLAGS=()
+    return 1
+  fi
+  if [ -n "$have" ]; then out+=("$cur"); fi
+  PROBE_FLAGS=("${out[@]}")
+  return 0
 }
