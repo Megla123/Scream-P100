@@ -14,6 +14,8 @@ class Vit {
         cudaStream_t st{}, cp{};
         char* mem = nullptr;
         size_t bytes = 0;
+        char* more = nullptr;   // a second piece for what does not fit in the first (lacks())
+        size_t more_bytes = 0;
     };
     explicit Vit(const std::string& mmproj);   // checks the file; throws when it is not this encoder
     ~Vit();
@@ -23,7 +25,7 @@ class Vit {
     static int width();                        // the floats of a row: the model's width
     static int rows(int gx, int gy) { return gx / 2 * (gy / 2); }
     static const char* bad_grid(int gx, int gy);   // why a grid of patches cannot be taken; null: it can
-    static size_t need(int gx, int gy, int cards); // the least bytes a card
+    static size_t lacks(int gx, int gy, int cards, size_t bytes);   // the least bytes a card needs beside `bytes` lent ones; 0: none
     // rgb: gy * 16 rows of gx * 16 pixels, 3 bytes each; out: rows(gx, gy) rows of width() floats, row by row. cards 1 or 2: each takes half of the
     // picture's rows of patches and gets the other half's keys and values in every block. The same bits for either number
     void run(const Card* k, int cards, const uint8_t* rgb, int gx, int gy, float* out);
