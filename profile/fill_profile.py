@@ -143,7 +143,7 @@ def other_cards(cards):
 def writing_before_30_dec(cfg, one_chat):
     """q4e's two templates write with 404 Engine's kernels and up to seven drafts since 30 Dec 2026 (docs/Q4E.md, "The writing kernels of 404 Engine").
     That was checked on two P100 with UD-Q4_K_XL (the abliterated one too): other cards and weights keep the settings they were measured with."""
-    for k in ("Q4E_ON", "Q4E_COUPLE", "Q4E_DRAFT_RATE"):
+    for k in ("Q4E_ON", "Q4E_COUPLE", "Q4E_DRAFT_RATE", "Q4E_DRAFT_DYN", "Q4E_BATCH_RATE", "Q4E_BATCH_CHAIN_MS"):   # (the last three: 1 Jan 2027)
         cfg["env"].pop(k, None)
     for k, v in (("--spec", "2"), ("--lookup", "15")):
         cfg["args"][cfg["args"].index(k) + 1] = v

@@ -170,6 +170,35 @@ void couple_request(GenRequest& r) {
     if (on && r.s.temperature > 0.f) r.couple = r.s.seed ? noise_seed(*r.s.seed) : ((uint64_t) std::random_device{}() << 32 | std::random_device{}());
 }
 
+// Q4E_GUESS_CUT=f (1 Jan 2027, 1 is the sampler's own; off by default): how far below a row's best word the sampler still goes, about (ServeEngine::noise; only the cards' guesses use it): min_p says
+// it, top_p leaves out words of (1 - top_p) f of the best one's weight. The guesses are right more often and look surer than they are: 14 % more drafts for 4 % more that are kept, no gain
+float cut_of(const Sampling& s) {
+    static const float f = [] { const char* v = std::getenv("Q4E_GUESS_CUT"); return v ? (float) std::atof(v) : 0.f; }();
+    float c = INFINITY;
+    if (f > 0.f && s.top_p < 1.f) c = -std::log((1.f - s.top_p) * f);
+    if (f > 0.f && s.min_p > 0.f) c = std::min(c, -std::log(s.min_p));
+    return std::isfinite(c) ? std::max(c, 1e-3f) : 0.f;
+}
+
+// Q4E_LOOKUP_LONG (16): the longest match the lookup's drafts are looked for with (1 Jan 2027, after Basalt's suffix drafter, MIT, Jesus Gulfo: 64 tell the right one of several places apart where 16
+// takes the newest; no gain)
+int lookup_long() {
+    static const int n = [] { const char* v = std::getenv("Q4E_LOOKUP_LONG"); return v ? std::max(3, std::atoi(v)) : 16; }();
+    return n;
+}
+
+// Q4E_ON=qtop (1 Jan 2027): how many of a row's best words this reply's picks look for, and how far below the best one (ServeEngine::picks); 0: the picks come from the logits, as before: a bias, penalties
+// (they want more words, which cost what the lists save) or no top_p (all k count, however far below the best they are). Only a guess at what will do: Picker::pick sees whether the words it got settle
+// the pick and asks for the logits if not. Under best - d lie k words of e^-d at most, and top_p is rarely that near a sum (10,130 picks: 8 asked again)
+int picks_of(const Sampling& s, float& d) {
+    d = INFINITY;
+    if (s.temperature <= 0.f || !s.bias.empty() || s.top_p >= 1.f || s.penalizes()) return 0;
+    const int k = s.top_k > 0 ? std::min(TOPK_N, s.top_k) : TOPK_N;
+    static const float d0 = [] { const char* v = std::getenv("Q4E_TOP_D"); return v ? (float) std::atof(v) : 10.f; }();
+    d = std::min(30.f, d0 + std::log(.05f / (1.f - s.top_p)) + std::log((float) k / 20.f));
+    return k;
+}
+
 void check_sampling(const Sampling& s) {
     auto bad = [](const std::string& what) { throw std::runtime_error("GEN: sampling: " + what); };
     if (!std::isfinite(s.temperature) || s.temperature < 0.f) bad("temperature must be a finite number >= 0");
@@ -204,13 +233,35 @@ public:
     // in G and A. One launch for all the window's rows, at the first
     int pick(int lane, int r, int nrows, const int* drafts, const std::vector<int>& seen) {
         if (cards_ && (r < r0_ || r >= r1_ || r == 0)) ask(lane, r, nrows, drafts, seen);
+        static const bool check = [] { const char* v = std::getenv("Q4E_PICK_CHECK"); return v && std::string(v) == "1"; }();   // (every pick from lists made again from the whole row)
+        int t = cards_ ? from_cards(r, seen) : -1;
+        const bool lists = t >= 0 && e_->top_floor() > -INFINITY;
+        if (cards_ && t < 0) {   // the words that the window's head found do not settle this pick: the row's (and the later rows') k best from the logits
+            ++again_;
+            e_->top_full = true;
+            ask(lane, r, nrows, drafts, seen);
+            e_->top_full = false;
+            if (cards_) t = from_cards(r, seen);
+        }
         if (!cards_) {
             const float* lg = lane < 0 ? e_->logits(r) : r == 0 ? e_->batch_logits(lane) : e_->batch_logits_row(lane, r);
             if (!lg) throw std::runtime_error("q4e serve: no logits for a sampled slot's draft row");
             return pick(lg, seen);
         }
+        if (check && coupled_ && lane < 0 && lists) {
+            ++checked_;
+            const int w = pick(e_->logits(r), seen);
+            if (w != t) throw std::runtime_error("q4e serve: a pick from the lists is " + std::to_string(t) + ", from the logits " + std::to_string(w));
+        }
+        ++picks_;
+        return t;
+    }
+    long picks_ = 0, again_ = 0, checked_ = 0;   // picks from the cards, those that needed the logits after all, those checked
+    // row r's pick from what ask() got (-1: the lists do not settle it)
+    int from_cards(int r, const std::vector<int>& seen) {
         const bool sampled = s_.temperature > 0.f;
         e_->top_row(r, k_, pool_);
+        const float floor = e_->top_floor();   // the lists' (qtop): every word of at least this value is in pool_; -INF: pool_ is the row's k_ best
         if (!sampled) return pool_[0].second;   // max_element's: the highest, the lowest id of equals
         if (s_.penalizes()) {
             have_.clear();
@@ -230,6 +281,16 @@ public:
         const size_t keep = std::min((size_t) TOPK_N, pool_.size());
         std::partial_sort(pool_.begin(), pool_.begin() + (long) keep, pool_.end(), better);
         cand_.assign(pool_.begin(), pool_.begin() + (long) keep);
+        if (floor > -INFINITY) {   // those at or above the floor are the row's best in their order; each of the others the sampler would look at lies below it
+            const size_t want = s_.top_k > 0 ? (size_t) std::min(TOPK_N, s_.top_k) : (size_t) TOPK_N;
+            size_t n = 0;
+            while (n < cand_.size() && cand_[n].first >= floor) ++n;
+            if (n < want) {
+                if (n == 0 || s_.top_p >= 1.f) return -1;
+                cand_.resize(n);
+                return draw((double) (want - n) * std::exp((double) floor - cand_[0].first));
+            }
+        }
         return draw();
     }
     // Q4E_COUPLE=1: the draws from the reply's noise (q4e_noise.hpp), which the engine's heads know too; at(p): the coming pick is the conversation's token p
@@ -264,7 +325,8 @@ private:
             adj_.erase(std::unique(adj_.begin(), adj_.end()), adj_.end());
             adj_.erase(std::remove_if(adj_.begin(), adj_.end(), [&](int id) { return id < 0 || id >= vocab_; }), adj_.end());
         }
-        k_ = std::min(vocab_, (sampled ? TOPK_N : 1) + (int) adj_.size());
+        // (1 Jan 2027: draw() looks at the best top_k alone: no more of them asked for than that; the lists of Q4E_ON=qtop go by the floor, not by this)
+        k_ = std::min(vocab_, (!sampled ? 1 : s_.top_k > 0 ? std::min(TOPK_N, s_.top_k) : TOPK_N) + (int) adj_.size());
         int n = nrows - r;
         while (n > 0 && !e_->top_rows(lane, r, n, k_, bias_, adj_)) n /= 2;
         cards_ = n > 0;
@@ -317,11 +379,23 @@ private:
         }
         std::sort(cand_.begin(), cand_.end(), worse);
     }
-    int draw() {
+    // rest: what the words that are missing behind cand_ may weigh at most, as exp(l - the best's): -1 when it matters for where top_p cuts
+    int draw(double rest = 0.) {
         const int k = s_.top_k <= 0 || s_.top_k > (int) cand_.size() ? (int) cand_.size() : s_.top_k;
         int keep = k;
         const double mx = cand_[0].first;
-        if (s_.top_p < 1.f) {
+        if (rest > 0.) {   // the cut with none of them and with all of them (1e-9: far more than the sums' rounding)
+            double sum = 0.0, cum = 0.0;
+            for (int i = 0; i < k; ++i) sum += std::exp((double) cand_[(size_t) i].first - mx);
+            int lo = -1, hi = -1;
+            for (int i = 0; i < k && hi < 0; ++i) {
+                cum += std::exp((double) cand_[(size_t) i].first - mx);
+                if (lo < 0 && cum >= (double) s_.top_p * sum * (1. - 1e-9)) lo = i;
+                if (cum >= (double) s_.top_p * (sum + rest) * (1. + 1e-9)) hi = i;
+            }
+            if (hi < 0 || lo != hi) return -1;
+            keep = hi + 1;
+        } else if (s_.top_p < 1.f) {
             double sum = 0.0, cum = 0.0;
             for (int i = 0; i < k; ++i) sum += std::exp((double) cand_[(size_t) i].first - mx);
             for (int i = 0; i < k; ++i) {
@@ -653,12 +727,16 @@ DraftHook default_drafts(ServeEngine& e, const ServeArgs& a) {
     const int nmin_mtp = mv ? std::atoi(mv) : 6;
     const char* wv = std::getenv("Q4E_LOOKUP_WEAK");
     const bool weak = !(wv && std::string(wv) == "0");
-    return [&e, K, KM, nmin_mtp, weak](const std::vector<int>& ctx, int most, int cap) {
+    const int nmax = lookup_long();
+    // (Q4E_LOOKUP_AGREE=1, 1 Jan 2027, off: a short match whose first token is also the draft layer's is copied from, its chain not asked: more drafts, fewer of them right, code -2 %)
+    const char* av = std::getenv("Q4E_LOOKUP_AGREE");
+    const bool agree = av && std::string(av) == "1";
+    return [&e, K, KM, nmin_mtp, weak, nmax, agree](const std::vector<int>& ctx, int most, int cap) {
         int m = 0;
-        std::vector<int> d = K > 0 ? lookup_drafts(ctx, std::min({K, most, cap}), 3, 16, &m) : std::vector<int>{};
+        std::vector<int> d = K > 0 ? lookup_drafts(ctx, std::min({K, most, cap}), 3, nmax, &m) : std::vector<int>{};
         e.copied = !d.empty();
         const int room = e.plans_drafts() ? most : std::min(most, cap);
-        if (KM > 0 && (d.empty() || m < nmin_mtp)) {
+        if (KM > 0 && (d.empty() || (m < nmin_mtp && !(agree && d[0] == e.first_draft(ctx.back()))))) {
             std::vector<int> md((size_t) std::min(std::max(KM, e.draft_cap()), room));
             const int n = e.draft(ctx.back(), (int) md.size(), md.data());
             if (n > 0) d.assign(md.begin(), md.begin() + std::min(n, (int) md.size()));
@@ -667,6 +745,13 @@ DraftHook default_drafts(ServeEngine& e, const ServeArgs& a) {
         }
         return d;
     };
+}
+
+std::string how(const Sampling& s) {   // for the log: a sampled reply's settings (none: greedy)
+    if (s.temperature <= 0.f) return s.bias.empty() ? "" : ", bias";
+    char b[96];
+    std::snprintf(b, sizeof b, ", sampled t %.2f p %.2f k %d", s.temperature, s.top_p, s.top_k);
+    return std::string(b) + (s.min_p > 0.f ? " min_p" : "") + (s.penalizes() ? " penalties" : "") + (s.bias.empty() ? "" : " bias");
 }
 
 const char* finish_name(Finish f) {
@@ -690,6 +775,13 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
     const bool full = r.s.needs_logits();
     std::unique_ptr<Picker> pk(full ? new Picker(r.s, e.vocab(), &e) : nullptr);
     if (full && r.couple) pk->couple(*r.couple);
+    struct Picks {   // Q4E_SERVE_PROF=1, Q4E_PICK_CHECK=1: how the picks went
+        const Picker* p;
+        ~Picks() {
+            static const bool on = [] { auto one = [](const char* n) { const char* v = std::getenv(n); return v && std::string(v) == "1"; }; return one("Q4E_SERVE_PROF") || one("Q4E_PICK_CHECK"); }();
+            if (on && p) std::fprintf(stderr, "q4e serve: %ld picks from the cards, %ld of them from the logits after all, %ld checked against the whole row\n", p->picks_, p->again_, p->checked_);
+        }
+    } picks{pk.get()};
     std::vector<int> recent;   // the penalties' window: the prompt's tail, then the reply
     if (full && r.s.penalizes()) {
         const size_t n = std::min(r.ids.size(), (size_t) std::max(1, r.s.pen_last_n));
@@ -905,6 +997,14 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                                        e.batch_drafts_sampled();
     static const int lk_min = [] { const char* v = std::getenv("Q4E_LOOKUP_MIN"); return v ? std::atoi(v) : 6; }();
     static const bool bprof = [] { const char* v = std::getenv("Q4E_BATCH_PROF"); return v && std::string(v) == "1"; }();
+    // Q4E_BATCH_RATE=1 (1 Jan 2027): the plan's prices are the P100s' joined kernels' as measured (two and three conversations of 3-7k tokens, 125 W; rows 1 .., without and with the draft layer behind the
+    // window; more than 8 rows are two windows), all moved together by what the windows take here. The engine's own (batch_ms) learn a number of rows only from windows that have it: with three conversations
+    // the windows with two drafts, thought to take 16.0 ms, were never tried (they take 14.1) and the draft layer was left out
+    static const bool brate = [] { const char* v = std::getenv("Q4E_BATCH_RATE"); return v && std::string(v) == "1"; }();
+    static const double BW[2][17] = {{0, 7.5, 8.6, 9.95, 11.5, 13.4, 18.6, 22.0, 24.7, 40, 42, 44, 46, 48, 50, 52, 54},
+                                     {0, 7.9, 9.3, 10.65, 12.2, 14.15, 20.0, 23.5, 26.5, 42, 44, 46, 48, 50, 52, 54, 56}};
+    double bscale = 1.0;
+    int dry = 0, force = 0;   // windows in a row without the draft layer; after 16 it runs behind three again: what its drafts are worth now
     long bwin = 0;   // the batched windows (each 16th explores: a draft past the plan, the draft layer)
     auto chance = [](const BSlot& x, int s, int j) {   // the chance that draft j of source s stands, given drafts 0 .. j - 1 did
         const double prior = s == 0 ? (j == 0 ? 0.75 : 0.65) : 0.8, w = 2.0;
@@ -922,7 +1022,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             if ((x.pk && !sampled_drafts) || room <= 0) continue;
             if (i == 0) room0 = room;
             int m = 0;
-            if (a.lookup > 0) lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, a.lookup), 3, 16, &m);
+            if (a.lookup > 0) lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, a.lookup), 3, lookup_long(), &m);
             if (!lk[(size_t) i].empty() && (m >= lk_min || a.spec <= 0)) src[(size_t) i] = 1, avail[(size_t) i] = (int) lk[(size_t) i].size();
             else if (a.spec > 0) src[(size_t) i] = 0, avail[(size_t) i] = std::min(room, a.spec);
         }
@@ -940,13 +1040,14 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             double tok = 0, ms = 0;
         };
         const bool may_mtp = a.spec > 0;
+        auto wms = [&](int T, bool m) { return brate ? bscale * BW[m][std::min(T, 16)] : e.batch_ms(T, n, m); };
         // drafts in order of their chance up to the full window, the plan the prefix with the most tokens a ms (a window's ms is not
         // convex in its rows: 6 cost more than 5 a row, and long runs of prompt lookup pay best in the largest windows)
         auto make = [&](bool m, bool explore) {
             Plan p, best;
             p.d.assign((size_t) n, 0), p.T = n, p.tok = n;
             for (;;) {
-                p.ms = e.batch_ms(p.T, n, m) + chain_ms * p.steps;
+                p.ms = wms(p.T, m) + chain_ms * p.steps;
                 if (best.d.empty() || p.tok / p.ms > best.tok / best.ms) best = p;
                 if (p.T >= W) break;
                 int bi = -1;
@@ -973,26 +1074,43 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                 if (bi >= 0) {
                     q.steps = src[(size_t) bi] == 0 ? std::max(q.steps, q.d[(size_t) bi]) : q.steps;
                     q.d[(size_t) bi] += 1, q.T += 1, q.tok += bg;
-                    q.ms = e.batch_ms(q.T, n, m) + chain_ms * q.steps;
+                    q.ms = wms(q.T, m) + chain_ms * q.steps;
                     best = q;
                 }
             }
             return best;
         };
         // every 16th window explores: a draft past the plan, and the plan with the draft layer however they compare
-        const bool explore = ++bwin % 16 == 0;
+        const bool explore = ++bwin % 16 == 0 && !brate;
         Plan pm = may_mtp ? make(true, explore) : Plan{}, pl = make(false, explore && !may_mtp);
-        const bool fold = may_mtp && (explore || pm.tok / pm.ms >= pl.tok / pl.ms);
+        if (brate && dry >= 16) dry = 0, force = 3;
+        const bool fold = may_mtp && (explore || force > 0 || pm.tok / pm.ms >= pl.tok / pl.ms);
+        force = std::max(0, force - 1), dry = fold ? 0 : dry + 1;
         const Plan& pc = fold ? pm : pl;
         std::vector<int> plan = pc.d;
         const int T = pc.T, steps = pc.steps;
         std::vector<int> want((size_t) n, 0);
-        for (int i = 0; i < n; ++i) want[(size_t) i] = src[(size_t) i] == 0 ? plan[(size_t) i] : 0;
+        // (Q4E_BATCH_RATE: the layer's first drafts are made already, behind the last window: every slot's is asked for, and where one is too unlikely another slot's takes its row)
+        for (int i = 0; i < n; ++i) want[(size_t) i] = src[(size_t) i] == 0 ? (brate && fold && n > 1 && avail[(size_t) i] > 0 ? std::max(1, plan[(size_t) i]) : plan[(size_t) i]) : 0;
         // one conversation: a block of drafts from the engine's block drafter where it pays (it decides), else the MTP chain as planned
         std::vector<int> bd;
         const bool blk = n == 1 && fold && src[0] == 0 && e.draft_cap() > 0 && e.batch_block(lanes[0], cur[0], std::min(room0, e.draft_cap()), bd);
         if (blk) md.assign(1, bd);
         else e.batch_mtp(lanes.data(), cur.data(), want.data(), n, md);
+        if (brate && fold && n > 1) {
+            int have = n;
+            std::vector<int> more;
+            for (int i = 0; i < n; ++i) {
+                if (src[(size_t) i] == 1) have += plan[(size_t) i];
+                else if (src[(size_t) i] == 0 && plan[(size_t) i] > 0) have += (int) md[(size_t) i].size();
+                else if (src[(size_t) i] == 0 && !md[(size_t) i].empty()) more.push_back(i);
+            }
+            std::stable_sort(more.begin(), more.end(), [&](int p, int q) { return reach(p, 0) > reach(q, 0); });
+            for (int i : more) {
+                if (have < T) have += (int) md[(size_t) i].size();
+                else md[(size_t) i].clear();
+            }
+        }
         std::vector<std::vector<int>> d((size_t) n);
         std::vector<int> rows((size_t) n), toks;
         for (int i = 0; i < n; ++i) {
@@ -1007,6 +1125,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         const auto tv = Clock::now();
         e.batch_verify(lanes.data(), rows.data(), n, toks.data(), next.data(), fold);
         const double vms = ms_since(tv);
+        if (const double was = BW[fold][std::min((int) toks.size(), 16)]; was > 0) bscale += 0.05 * (std::min(std::max(vms / was, 0.5 * bscale), 1.5 * bscale) - bscale);
         std::vector<int> nxt((size_t) n);
         std::vector<char> off_greedy((size_t) n, 0);   // a sampled slot goes on with another token than its row's greedy one
         for (int i = 0, o = 0; i < n; ++i) {
@@ -1063,7 +1182,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                 per += " " + std::to_string(src[(size_t) i]) + ":" + std::to_string(avail[(size_t) i]) + "/" + std::to_string(plan[(size_t) i]) + "/" +
                        std::to_string(d[(size_t) i].size()) + "/" + std::to_string(keep[(size_t) i]);
             std::fprintf(stderr, "q4e batch: %d slots, %d rows (plan %d), window %.2f ms (planned at %.2f), chain steps %d%s; src:avail/plan/drafts/kept%s\n",
-                         n, (int) toks.size(), T, vms, e.batch_ms((int) toks.size(), n, fold), steps, fold ? ", the draft layer after" : "", per.c_str());
+                         n, (int) toks.size(), T, vms, wms((int) toks.size(), fold), steps, fold ? ", the draft layer after" : "", per.c_str());
         }
         for (int i = 0; i < n; ++i) {
             BSlot& x = bs[(size_t) lanes[(size_t) i]];
@@ -1207,8 +1326,9 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         }
         x.r = r;
         x.pk.reset(r.s.needs_logits() ? new Picker(r.s, e.vocab(), &e) : nullptr);
-        couple_request(x.r);   // (the slots' windows on the cards stay greedy: only the draws, so that a slot's reply is the one it gets alone)
+        couple_request(x.r);   // (without Q4E_ON=mnoise the slots' windows on the cards stay greedy: only the draws, so that a slot's reply is the one it gets alone)
         if (x.pk && x.r.couple) x.pk->couple(*x.r.couple);
+        e.batch_noise(i, x.pk && x.r.couple ? x.r.s.temperature : 0.f, x.r.couple ? *x.r.couple : 0);
         if (x.pk) x.pk->at((int) r.ids.size());
         x.recent.clear();
         if (r.s.penalizes()) {
@@ -1322,12 +1442,16 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             int read = 0;
             auto last_pp = Clock::now() - std::chrono::hours(1);
             couple_request(r);
-            if (r.couple) e.noise(r.s.temperature, *r.couple);   // before the read, whose last row drafts already
+            if (r.couple) e.noise(r.s.temperature, *r.couple, cut_of(r.s));   // before the read, whose last row drafts already
+            float pd = INFINITY;
+            const int pn = picks_of(r.s, pd);
+            e.picks(pn, pd);
             struct Quiet {   // however the reply ends: the next one's windows (a batch slot's too) answer with the greedy token again
                 ServeEngine& e;
                 const bool on;
                 ~Quiet() {
-                    if (on) e.noise(0.f, 0);
+                    e.picks(0, INFINITY);
+                    if (on) e.noise(0.f, 0, 0.f);
                 }
             } quiet{e, r.couple.has_value()};
             const int first = e.prefill(r.ids.data() + kept, total - kept, [&](int done) {
@@ -1363,9 +1487,9 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                           st.drafts_accepted, st.drafts_offered, kept);
             o.say(buf);
             std::fprintf(stderr, "q4e serve: prompt %d = %d reused + %d read in %.0f ms (%.1f tok/s), %d generated in %.0f ms (%.1f tok/s), "
-                                 "%d windows, drafts %ld of %ld, %s\n",
+                                 "%d windows, drafts %ld of %ld, %s%s\n",
                          total, kept, total - kept, prompt_ms, (total - kept) * 1000.0 / std::max(prompt_ms, 1e-3), st.generated, st.decode_ms,
-                         st.generated * 1000.0 / std::max(st.decode_ms, 1e-3), st.rounds, st.drafts_accepted, st.drafts_offered, finish_name(f));
+                         st.generated * 1000.0 / std::max(st.decode_ms, 1e-3), st.rounds, st.drafts_accepted, st.drafts_offered, finish_name(f), how(r.s).c_str());
         } catch (const std::exception& ex) {   // the engine's state after a failure part way is unknown: the server starts it again
             o.say(std::string("ERR ") + ex.what());
             std::fprintf(stderr, "q4e serve: failed: %s\n", ex.what());

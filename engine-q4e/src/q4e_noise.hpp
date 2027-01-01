@@ -14,7 +14,8 @@
 namespace q4e {
 struct alignas(16) NoiseKey {   // a reply's; temp 0: no noise
     float temp;
-    uint32_t k0, k1, pad;
+    uint32_t k0, k1;
+    float cut;   // (1 Jan 2027) > 0: the heads in two steps (q4e_head.cuh) guess among the words at most this far below a row's best, because the sampler's top_p takes no others (about); 0: among all
 };
 struct NoiseRow {   // one token's place
     float temp;

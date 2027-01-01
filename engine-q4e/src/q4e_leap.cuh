@@ -574,9 +574,10 @@ __global__ void GS_BOUND k_w_gdn_out(const float* qkvz, const float* cw, float* 
 // ---------------------------------------------------------------- the attention's parts added up and its output matrix
 // k_w_attn3c's sums (a head's 56 blocks in block order, each scaled to the largest exponent) and k_gq8's product with wo (2048 rows) in one launch, without a meeting: a, gf: as k_w_gdn_out's
 // two buffers and counters (the two may share them). A warp: 32 columns of a head of a token, and 4 rows of wo: two of them asked for with the parts, two when all of a has come
-template <int TT, bool PUT, int DC = dc_of(TT)>
+// (MP, 1 Jan 2027: windows of several conversations, each row at its own position: mt)
+template <int TT, bool PUT, bool MP = false, int DC = dc_of(TT)>
 __global__ void GS_BOUND k_w_att_out(const float* part, const int* ppos, const int* pl, const int* pln, const float* qkv, float* a, const int8_t* q, const __half* d, float* Y, int ldy, float* xout,
-                                     unsigned* gf) {
+                                     unsigned* gf, const MTab* mt = nullptr) {
     constexpr int TP = GoT<TT, PUT>::TP, G = 56, PS = 8 * 258;   // G: blocks a token (q4e_win.cuh's ATT_G), a part: m, l and 256 values a head
     static_assert(G == ATT_G && TT <= LEAP_T, "k_w_att_out");
     extern __shared__ __align__(16) float xd[];   // TP x KP; PUT: + TT x RB
@@ -594,7 +595,9 @@ __global__ void GS_BOUND k_w_att_out(const float* part, const int* ppos, const i
     for (int b = 0; b < G; ++b) v[b] = 0.f;
     if (on) {   // (all 56 parts are asked for, how many count is known when the position has come)
         const float* pp = part + (size_t) t * G * PS + h * 258;
-        np = pl ? pln[t] : 0, p0 = ppos[0];
+        np = pl ? pln[t] : 0;
+        if constexpr (MP) p0 = mt_pos(mt, t) - t;
+        else p0 = ppos[0];
         m0 = pp[(size_t) lane * PS], l0 = pp[(size_t) lane * PS + 1];
         if (lane < G - 32) m1 = pp[(size_t) (lane + 32) * PS], l1 = pp[(size_t) (lane + 32) * PS + 1];
         z = qkv[(size_t) t * 4608 + h * 512 + 256 + c];

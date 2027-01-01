@@ -15,6 +15,7 @@
 // C++17 (q4e_mock.cpp runs them without a GPU).
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -89,10 +90,22 @@ public:
         return 0.f;
     }
     // one noise for the windows, the draft layer and the sampler (q4e_noise.hpp, 28 Dec 2026): from now on next[] and the drafts are guesses at the token drawn at this temperature
-    // with this seed (0: the greedy ones again). false: not here; the picker draws the same way all the same
-    virtual bool noise(float temp, uint64_t seed) {
-        (void) temp, (void) seed;
+    // with this seed (0: the greedy ones again), among the words at most `cut` below a row's best (0: all). false: not here; the picker draws the same way all the same
+    virtual bool noise(float temp, uint64_t seed, float cut) {
+        (void) temp, (void) seed, (void) cut;
         return false;
+    }
+    // .. for a batch slot's reply (Q4E_ON=mnoise, 1 Jan 2027): its rows in the windows of several conversations
+    virtual void batch_noise(int slot, float temp, uint64_t seed) { (void) slot, (void) temp, (void) seed; }
+    // from now on the picks look at no more than the best k words of a row, and hardly ever at one more than d below the best (0: at anything). The output head may look for just these (q4e.cu,
+    // Q4E_ON=qtop): top_row then gives every word of at least top_floor(), whose number may be less than k; with top_full set top_rows takes the rows from the logits
+    virtual void picks(int k, float d) { (void) k, (void) d; }
+    virtual float top_floor() const { return -INFINITY; }
+    bool top_full = false;
+    // the draft layer's first draft after `last` if it is there already (the window's fold); -1: it would take a launch
+    virtual int first_draft(int last) {
+        (void) last;
+        return -1;
     }
     // the draft layer (MTP), optional: up to k tokens after `last` (the token the next verify starts with); 0: none
     virtual int draft(int last, int k, int* out) {

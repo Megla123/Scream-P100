@@ -1,5 +1,6 @@
 // q4e_head.cu (28 Dec 2026, 404 Engine): q4e_head.hpp's launches, a translation unit of its own as q4e_leap.cu
 #include "q4e_head.hpp"
+#include "q4e_head_col.h"
 #include <cuda_fp16.h>
 #include "q4e_sm52.cuh"   // __hfma2 on Maxwell (sm_52 builds only)
 #include <algorithm>
@@ -18,13 +19,18 @@ namespace hd = q4e_hd;
 #define HDK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string("q4e_head: ") + cudaGetErrorString(e_)); } while (0)
 size_t head_copy_bytes(int M, bool draft) { return (size_t) (M + hd::QH_G - 1) / hd::QH_G * hd::QH_G * (draft ? 512 : 1024); }
 HeadCopy head_copy(const uint8_t* W, int M, const int* ids, bool draft, cudaStream_t st) {
-    HeadCopy c; c.M = M; HDK(cudaMalloc(&c.P, head_copy_bytes(M, draft))); HDK(cudaMalloc(&c.se, (size_t) M * 16));
+    HeadCopy c; c.M = M; HDK(cudaMalloc(&c.P, head_copy_bytes(M, draft))); HDK(cudaMalloc(&c.se, (size_t) M * 16 + (draft ? 0 : sizeof QH_COL * 4)));
     HDK(cudaMemsetAsync(c.P, 0, head_copy_bytes(M, draft), st));
-    if (draft) hd::k_qh_pack<2><<<M, 64, 0, st>>>(W, M, c.P, c.se, ids, 0, -1); else hd::k_qh_pack<4><<<M, 64, 0, st>>>(W, M, c.P, c.se, ids, 0, -1);
+    if (!draft) {   // the columns' sizes, and 1 / them behind the rows' se
+        float v[2][sizeof QH_COL];
+        for (size_t i = 0; i < sizeof QH_COL; ++i) v[0][i] = std::exp2((QH_COL[i] - 128) / 16.f), v[1][i] = 1.f / v[0][i];
+        HDK(cudaMalloc(&c.cv, sizeof v[0])); HDK(cudaMemcpy(c.cv, v[0], sizeof v[0], cudaMemcpyHostToDevice)); HDK(cudaMemcpy(c.se + M, v[1], sizeof v[1], cudaMemcpyHostToDevice));
+    }
+    if (draft) hd::k_qh_pack<2><<<M, 64, 0, st>>>(W, M, c.P, c.se, ids, 0, -1, nullptr); else hd::k_qh_pack<4><<<M, 64, 0, st>>>(W, M, c.P, c.se, ids, 0, -1, c.cv);
     HDK(cudaGetLastError()); HDK(cudaStreamSynchronize(st)); return c;
 }
 void head_put(const HeadCopy& c, const uint8_t* W, int r, int word, bool draft, cudaStream_t st) {
-    if (draft) hd::k_qh_pack<2><<<1, 64, 0, st>>>(W, c.M, c.P, c.se, nullptr, r, word); else hd::k_qh_pack<4><<<1, 64, 0, st>>>(W, c.M, c.P, c.se, nullptr, r, word);
+    if (draft) hd::k_qh_pack<2><<<1, 64, 0, st>>>(W, c.M, c.P, c.se, nullptr, r, word, nullptr); else hd::k_qh_pack<4><<<1, 64, 0, st>>>(W, c.M, c.P, c.se, nullptr, r, word, c.cv);
     HDK(cudaGetLastError());
 }
 constexpr size_t HD_L = 2 * hd::QH_GR * hd::QH_T * hd::QH_NB, HD_X = HD_L + 2 * hd::QH_GR * hd::QH_T + 2;   // the words that are XNONE at first: lo, mine
@@ -34,8 +40,11 @@ void head_reset(unsigned* w) {
 }
 template <int T> static void go(const HeadCall& h, bool draft, cudaStream_t st) {
     unsigned* const e = h.words + HD_X; const hd::QhWords ws{h.words, e, e + 60, (float*) (e + 64), 0u, h.words + HD_L, h.peer + HD_L}; const auto* nk = (const hd::NoiseKey*) h.nk;
-    if (draft) hd::k_q_head<T, true><<<hd::QH_NB, hd::QH_W * 32, hd::QhShape<T, true>::SM, st>>>(h.c.P, h.c.se, h.W, h.c.M, h.base, h.X, h.out, h.hx, ws, h.best, h.done, h.pos, nk);
-    else hd::k_q_head<T, false><<<hd::QH_NB, hd::QH_W * 32, hd::QhShape<T, false>::SM, st>>>(h.c.P, h.c.se, h.W, h.c.M, h.base, h.X, h.out, h.hx, ws, h.best, h.done, h.pos, nk);
+    static_assert(HEAD_TOPK == hd::QH_TOPK, "HEAD_TOPK");
+    const hd::QhTop tp{h.top, e + 64 + 8, h.top_k, h.top_cap, h.top_d};   // (its counters: behind the five sums)
+    if (draft) hd::k_q_head<T, true><<<hd::QH_NB, hd::QH_W * 32, hd::QhShape<T, true>::SM, st>>>(h.c.P, h.c.se, h.W, h.c.M, h.base, h.X, h.out, h.hx, ws, h.best, h.done, h.pos, nk, tp);
+    else if (h.top_k > 0) hd::k_q_head<T, false, true><<<hd::QH_NB, hd::QH_W * 32, hd::QhShape<T, false>::SM, st>>>(h.c.P, h.c.se, h.W, h.c.M, h.base, h.X, h.out, h.hx, ws, h.best, h.done, h.pos, nk, tp);
+    else hd::k_q_head<T, false><<<hd::QH_NB, hd::QH_W * 32, hd::QhShape<T, false>::SM, st>>>(h.c.P, h.c.se, h.W, h.c.M, h.base, h.X, h.out, h.hx, ws, h.best, h.done, h.pos, nk, tp);
     HDK(cudaGetLastError());
 }
 bool head_go(int T, const HeadCall& h, bool draft, cudaStream_t st) {

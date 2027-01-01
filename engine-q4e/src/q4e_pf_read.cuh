@@ -27,6 +27,7 @@
 #include "q4e_pf.cuh"
 #if !Q4E_F32 && !defined(Q4E_TITAN)   // the P100's f16 prompt path
 #include "q4e_g3.cuh"
+#include "q4e_pf2.cuh"
 #define Q4E_G3 1
 #endif
 
@@ -177,6 +178,10 @@ inline int g_qk = 2;   // k_pf_qsa's blocks a token (Q4E_PF_QK)
 // in one tier (no staging from host memory); the claims and attn_prep keep the tiers (rows written through to host memory)
 inline bool g_kid = false;
 inline float g_hscale = 1.f;
+// Q4E_PF_OWN=percent (1 Jan 2027): card 0's share of the rows the cards divide (own rows; default 50). For cards that do not run at one
+// speed (a warmer card clocks lower at the same power limit): the faster one waited for the other at every exchange. The same bits
+inline int g_own = 50;
+inline int g_two = 448, g_ownmin = 64;    // own_chunk: the fewest tokens that go in two halves; that the cards divide between them
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }
 
 template <class T>
@@ -232,6 +237,19 @@ void run_gemm(const P& p, dim3 g, cudaStream_t st) {
 // 2048 x 2048 +12 %) where they are three or more for each of the 56 SMs, else 64 x 64 (+4-7 %; 64 big tiles leave SMs idle).
 // Only matrices the short decoders fit (g3_fit). The f16 sums go to f32 every 64 columns (every 128: 1 % faster, farther from the sums). A sum's bits do not depend on the tile
 inline int g_g3 = 7;
+// Q4E_PF_RD=mask (1 Jan 2027; q4e_pf2.cuh, Reader): the read's work in other shapes, the same sums and so the same bits; default all.
+//   1 the recurrence packed on 16 SMs (k_pf_gdn_coreq), 2 its inputs' convolution with every input read once (k_pf_gdn_convs),
+//   4 tiles of a few tokens for few tokens (a tile of 64 tokens or 32 slots with 20 in it costs the whole tile),
+//   8 a short piece's attention takes the blocks the card holds from there and gathers only the others (k_pf_miss), instead of a copy
+//     of every position before it,
+//   16 the chunk's flow over each card's own rows (Reader::own_chunk, q4e_pf_own.cuh), 32 there: the experts of a chunk of up to a
+//     half's buffers in one pass (an expert's weights are decoded once, not once a half)
+// (off by itself with experts of other types than UD-Q4_K_XL's: make_reader)
+enum : int { RD_CORE = 1, RD_CONV = 2, RD_TILE = 4, RD_MISS = 8, RD_OWN = 16, RD_JOIN = 32, RD_ALL = 63 };
+inline int g_rd = RD_ALL;
+inline int g_t8gu = 220, g_t8dn = 320;   // RD_TILE: the experts' tiles of 8 slots up to so many tokens (gate and up of Q4_K; down)
+inline int g_sgt = 1;                    // RD_TILE: the small f32 products in tiles of fewer than 4 x 4 sums a thread too
+
 template <class P, class F, int NT, int RG, int RL, int TL>
 void run_g3(const P& p, dim3 g, cudaStream_t st) {
     k_gemm3<P, F, NT, RG, RL, TL, 1><<<g, NT, 0, st>>>(p);
@@ -245,6 +263,10 @@ void g3_split(int T, Fn&& f) {
 }
 template <class F>
 void dense8_g3f(const Dense8& p, int splits, cudaStream_t st) {
+    if ((g_rd & RD_TILE) && cdiv(p.M, 64) * cdiv(p.T, 32) * splits <= 3 * 56) {   // few tokens: every tile on an SM of its own
+        run_g3<Dense8, F, 128, 8, 8, 2>(p, dim3(cdiv(p.M, 64), cdiv(p.T, 32), splits), st);
+        return;
+    }
     if ((p.M / 128) * (p.T / 128) * splits < 3 * 56) {
         run_g3<Dense8, F, 128, 8, 8, 4>(p, dim3(cdiv(p.M, 64), cdiv(p.T, 64), splits), st);
         return;
@@ -272,7 +294,8 @@ inline bool dense8_g3(const Mat& m, const Dense8& p, int splits, cudaStream_t st
 }
 inline bool hcup_g3(const Mat& m, const HcUp& p, cudaStream_t st) {
     if (!(g_g3 & 2) || !g3_fit(m.q8)) return false;
-    run_g3<HcUp, G3Dense<256, 256, 256>, 128, 8, 8, 4>(p, dim3(D / 64, cdiv(p.T, 64)), st);
+    if (g_rd & RD_TILE) run_g3<HcUp, G3Dense<256, 256, 256>, 128, 8, 8, 2>(p, dim3(D / 64, cdiv(p.T, 32)), st);   // (faster at every length)
+    else run_g3<HcUp, G3Dense<256, 256, 256>, 128, 8, 8, 4>(p, dim3(D / 64, cdiv(p.T, 64)), st);
     return true;
 }
 template <int TY> constexpr bool g3_ty() { return TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K || TY == T_Q6_KX; }
@@ -487,9 +510,17 @@ struct Bufs {
     int *pl, *pln;
     float *rlog, *wsel, *ye, *shgu, *ysh;
     int *sel, *cnt, *off, *list, *ntiles;
-    int4* tiles;
+    int4 *tiles, *tiles2 = nullptr;
     __half *h, *shh;
+    int *ntiles2 = nullptr, *rt = nullptr, *mlist = nullptr, *mcnt = nullptr;   // tiles2's count; k_pf_miss: a block's place, the blocks to gather
+    unsigned* need = nullptr;
     static constexpr int PS = 128;   // PLE's sub-chunks
+    // own_chunk's: the router's picks, weights and the shared expert's gate a token, QSA's raw keys (the mixers of both halves make them before
+    // the halves' bodies use them); a mixer's inject partials; the first own QSA token's position and their count; sgate: shared()'s gates
+    int* o_sel = nullptr;
+    float *o_w = nullptr, *o_gate = nullptr, *o_ik = nullptr, *ip = nullptr;
+    int *dposo = nullptr, *dTo = nullptr;
+    const float* sgate = nullptr;
     float *pk, *pkn, *pqn, *pv, *pg, *pgn;
     float *memb = nullptr, *mres = nullptr, *msqp = nullptr;   // the MTP layer's pairs: the next tokens' embeddings, its residual
     __half* mx = nullptr;
@@ -505,9 +536,9 @@ struct Bufs {
             x.st = s;
             x.scs = MAXPOS / 4;
             x.di = dmal<int>(8);
-            x.dT = x.di, x.dpos = x.di + 1, x.dTq = x.di + 2, x.dposq = x.di + 3, x.dposm = x.di + 4;
+            x.dT = x.di, x.dpos = x.di + 1, x.dTq = x.di + 2, x.dposq = x.di + 3, x.dposm = x.di + 4, x.dTo = x.di + 5, x.dposo = x.di + 6;
             CK(cudaHostAlloc(&x.hi, 16 * 4, cudaHostAllocPortable));
-            x.cnt = dmal<int>(NEXP), x.off = dmal<int>(NEXP), x.ntiles = dmal<int>(1);
+            x.cnt = dmal<int>(NEXP), x.off = dmal<int>(NEXP), x.ntiles = dmal<int>(4), x.ntiles2 = x.ntiles + 1, x.mcnt = x.ntiles + 2;
         }
         Carve n;
         lay(n, b, nh, tm, mtp);
@@ -545,6 +576,9 @@ struct Bufs {
             x.pemb = cv.get<float>(T * N); x.res = cv.get<float>(T * D); x.sqp = cv.get<float>(T * 32); x.li = cv.get<float>(T * (LR + HC));
             x.mixed = cv.get<float>(T * N); x.part = cv.get<float>(T * N); x.full = cv.get<float>(T * N); x.mixed_h = cv.get<__half>(T * N);
             x.recv = x.full;
+#if !Q4E_F32 && !defined(Q4E_TITAN)
+            x.o_sel = cv.get<int>(T * 8); x.o_w = cv.get<float>(T * 8); x.o_gate = cv.get<float>(T); x.o_ik = cv.get<float>(T * IDX_D);
+#endif
         }
         auto phase_g = [&](Carve& c, Bufs& x) {
             x.qkvz = c.get<float>(T * 6176); x.cy = c.get<float>(T * 4096); x.go_raw = c.get<float>(T * 2048); x.gb = c.get<float2>(T * 16);
@@ -565,17 +599,21 @@ struct Bufs {
                 x.selb.gm = c.get<float>((size_t) SELQ * (scs / SEL_G + 4));
             }
         };
+        auto phase_q = [&](Carve& c, Bufs& x) {   // k_pf_miss's, once the lists are made
+            x.need = c.get<unsigned>(MAXPOS / 128 + 1); x.rt = c.get<int>(MAXPOS / 4 + 1); x.mlist = c.get<int>(QSA_SEG / 4);
+        };
         auto phase_m = [&](Carve& c, Bufs& x) {
             x.rlog = c.get<float>(T * (NEXP + 1)); x.wsel = c.get<float>(T * 8); x.ye = c.get<float>(T * 8 * N); x.shgu = c.get<float>(T * 2 * FFH);
 #ifdef Q4E_TITAN
             x.ysh = c.get<float>(T * N); x.sel = c.get<int>(T * 8); x.list = c.get<int>(T * 8); x.tiles = c.get<int4>(T + NEXP);   /* tiles down to 8 slots */
 #else
-            x.ysh = c.get<float>(T * N); x.sel = c.get<int>(T * 8); x.list = c.get<int>(T * 8); x.tiles = c.get<int4>(T * 8 / 16 + NEXP);
+            x.ysh = c.get<float>(T * N); x.sel = c.get<int>(T * 8); x.list = c.get<int>(T * 8); x.tiles = c.get<int4>(T + NEXP); x.tiles2 = c.get<int4>(T + NEXP);   // (tiles down to 8 slots)
 #endif
             x.h = c.get<__half>(T * 8 * FFH); x.shh = c.get<__half>(T * FFH);
         };
         auto phase_x = [&](Carve& c, Bufs& x) {
             x.xn = c.get<__half>(T * D); x.rs = c.get<float>(T * HC); x.lip = c.get<float>(4 * T * LR); x.lo = c.get<__half>(T * LR);
+            x.ip = c.get<float>(T * 4 * HC);
         };
         auto phase_p = [&](Carve& c, Bufs& x) {   // (PLE ends before its half's mixer starts)
             x.pk = c.get<float>((size_t) PS * D); x.pkn = c.get<float>((size_t) PS * D); x.pqn = c.get<float>((size_t) PS * D);
@@ -588,25 +626,26 @@ struct Bufs {
             x.mqkv = c.get<float>(T * 4608); x.mik = c.get<float>(T * IDX_D);
         };
         Bufs d = b[0];   // the sizes first (no base), then the carving
-        Carve g, a, sc, m, x, pl, t;
-        phase_g(g, d), phase_a(a, d), phase_s(sc, d), phase_m(m, d), phase_x(x, d), phase_p(pl, d), phase_t(t, d);
+        Carve g, a, sc, q, m, x, pl, t;
+        phase_g(g, d), phase_a(a, d), phase_s(sc, d), phase_q(q, d), phase_m(m, d), phase_x(x, d), phase_p(pl, d), phase_t(t, d);
         const size_t ga = std::max(g.used, a.used);
-        const size_t pool = std::max({nh * g.used, nh * a.used + sc.used, m.used, ga + std::max(x.used, pl.used), t.used, T * N * 4});
+        const size_t pool = std::max({nh * g.used, nh * a.used + std::max(sc.used, q.used), m.used, ga + std::max(x.used, pl.used), t.used, T * N * 4});
         char* p = cv.get<char>(pool);
         for (int h = 0; h < nh; ++h) {
-            Carve cg{p + h * g.used}, ca{p + h * a.used}, cs{p + nh * a.used}, cm{p}, cx{p + ga}, cp{p + ga}, ct{p};
-            phase_g(cg, b[h]), phase_a(ca, b[h]), phase_s(cs, b[h]), phase_m(cm, b[h]), phase_x(cx, b[h]), phase_p(cp, b[h]), phase_t(ct, b[h]);
+            Carve cg{p + h * g.used}, ca{p + h * a.used}, cs{p + nh * a.used}, cq{p + nh * a.used}, cm{p}, cx{p + ga}, cp{p + ga}, ct{p};
+            phase_g(cg, b[h]), phase_a(ca, b[h]), phase_s(cs, b[h]), phase_q(cq, b[h]), phase_m(cm, b[h]), phase_x(cx, b[h]), phase_p(cp, b[h]), phase_t(ct, b[h]);
             b[h].emb = (float*) p;
         }
     }
     // the tokens at QSA_LONG and after attend to QSA's selection: the first of them in the half
     static int dense_tokens(int T, int pos0) { return std::max(0, std::min(T, QSA_LONG - pos0)); }
     // the half's size and positions on the card (the window kernels read them there), from staging set s (free: Reader::chunk)
-    void set_chunk(int T, int pos0, int s) {
-        const int td = dense_tokens(T, pos0);
+    // (own_chunk: the card's own rows r0 .. r0 + n)
+    void set_chunk(int T, int pos0, int s, int r0 = 0, int n = 0) {
+        const int td = dense_tokens(T, pos0), a = std::max(td, r0);
         int* v = hi + 8 * s;
-        v[0] = T, v[1] = pos0, v[2] = T - td, v[3] = pos0 + td, v[4] = pos0 + 1;
-        CK(cudaMemcpyAsync(di, v, 5 * 4, cudaMemcpyHostToDevice, st));
+        v[0] = T, v[1] = pos0, v[2] = T - td, v[3] = pos0 + td, v[4] = pos0 + 1, v[5] = std::max(0, r0 + n - a), v[6] = pos0 + a;
+        CK(cudaMemcpyAsync(di, v, 7 * 4, cudaMemcpyHostToDevice, st));
     }
 };
 
@@ -617,10 +656,26 @@ inline void amark(const Bufs& b, const char* name) {
     if (g_mark && b.st == g_mark_st) g_mark(name);
 }
 // k_pf_sgemm over F32 or BF16 rows (I1, 7 Dec: the indexer's and PLE's BF16 weights are no longer kept as F32 too)
+template <class TW>
+inline void sgemm(const TW* W, int M, int K, const float* X, int ldx, int T, float* Y, int ldy, cudaStream_t st) {
+#ifdef Q4E_G3
+    if (g_rd & RD_TILE) {   // fewer sums than keep the SMs busy in tiles of 64 x 64: as few of them a block as the SMs still run side by side (bench/mb_rd2.cu, mb_sgt.cu; the same bits)
+        constexpr bool BF = sizeof(TW) == 2;
+        const int m8 = cdiv(M, 8), m16 = cdiv(M, 16), t8 = cdiv(T, 8), t16 = cdiv(T, 16), t32 = cdiv(T, 32);
+        if (g_sgt && BF && m8 * t8 <= 450) k_pf_sgt<TW, 8, 4, 1, 2><<<dim3(m8, t8), 32, 0, st>>>(W, M, K, X, ldx, T, Y, ldy);
+        else if (g_sgt && m16 * t8 <= (BF ? 500 : 330)) k_pf_sgt<TW, 8, 4, 2, 2><<<dim3(m16, t8), 32, 0, st>>>(W, M, K, X, ldx, T, Y, ldy);
+        else if (g_sgt && m16 * t16 <= (BF ? 800 : 300)) k_pf_sgt<TW, 8, 4, 2, 4><<<dim3(m16, t16), 32, 0, st>>>(W, M, K, X, ldx, T, Y, ldy);
+        else if (M > 128 && M <= 512 && m16 * t32 <= 560) k_pf_sgt<TW, 4, 8><<<dim3(m16, t32), 32, 0, st>>>(W, M, K, X, ldx, T, Y, ldy);
+        else if (cdiv(M, 32) * t16 <= 512) k_pf_sgt<TW, 8, 4><<<dim3(cdiv(M, 32), t16), 32, 0, st>>>(W, M, K, X, ldx, T, Y, ldy);
+        else k_pf_sgemm<TW><<<dim3(cdiv(M, 64), cdiv(T, 64)), 256, 0, st>>>(W, M, K, X, ldx, T, Y, ldy);
+        return;
+    }
+#endif
+    k_pf_sgemm<TW><<<dim3(cdiv(M, 64), cdiv(T, 64)), 256, 0, st>>>(W, M, K, X, ldx, T, Y, ldy);
+}
 inline void sgemm(const Mat& m, int M, int K, const float* X, int ldx, int T, float* Y, int ldy, cudaStream_t st) {
-    const dim3 g(cdiv(M, 64), cdiv(T, 64));
-    if (m.type == T_BF16) k_pf_sgemm<uint16_t><<<g, 256, 0, st>>>((const uint16_t*) m.d, M, K, X, ldx, T, Y, ldy);
-    else k_pf_sgemm<<<g, 256, 0, st>>>((const float*) m.d, M, K, X, ldx, T, Y, ldy);
+    if (m.type == T_BF16) sgemm((const uint16_t*) m.d, M, K, X, ldx, T, Y, ldy, st);
+    else sgemm((const float*) m.d, M, K, X, ldx, T, Y, ldy, st);
 }
 
 // ---------------------------------------------------------------- a layer over a half chunk on one card
@@ -645,8 +700,12 @@ struct Chunk {
 #endif
     }
     static void ple(Bufs& b, const Layer& L, int T) {
-        for (int s0 = 0; s0 < T; s0 += Bufs::PS) {
-            const int n = std::min(Bufs::PS, T - s0);
+        ple_rows(b, L, 0, T);
+        k_w_part<<<dim3(D / 256, T), 256, 0, b.st>>>(b.res, b.sqp, b.dT);
+    }
+    static void ple_rows(Bufs& b, const Layer& L, int r0, int r1) {
+        for (int s0 = r0; s0 < r1; s0 += Bufs::PS) {
+            const int n = std::min(Bufs::PS, r1 - s0);
             sgemm(L.ple_key_f.d ? L.ple_key_f : L.ple_key, D, N, b.pemb + (size_t) s0 * N, N, n, b.pk, D, b.st);
             sgemm(L.ple_value_f.d ? L.ple_value_f : L.ple_value, N, N, b.pemb + (size_t) s0 * N, N, n, b.pv, N, b.st);
             k_w_rms<<<dim3(HC, n), 256, 0, b.st>>>(b.pk, L.ple_nk, b.pkn, EPS, b.dT);
@@ -656,12 +715,15 @@ struct Chunk {
             k_pf_ple_conv<<<dim3(D / 256, n), 256, 0, b.st>>>(b.pgn, L.ple_conv, L.ple_hist, b.pg, b.res + (size_t) s0 * D);
             k_pf_ple_hist<<<D / 256, 256, 0, b.st>>>(b.pgn, L.ple_hist, n);
         }
-        k_w_part<<<dim3(D / 256, T), 256, 0, b.st>>>(b.res, b.sqp, b.dT);
     }
     // a GDN sublayer in three parts: the recurrence's inputs (gdn_a), the recurrence (k_pf_gdn_core4 on st), its output's norm
     // and projection (gdn_c)
     static void gdn_a(Bufs& b, const Layer& L, int T) {
         dense8(L.qkvzba, 6176, N, 1, b.mixed_h, N, T, b.qkvz, 6176, 0, 1.f, 0, nullptr, 0, b.st);
+#if !Q4E_F32 && !defined(Q4E_TITAN)
+        if (g_rd & RD_CONV) k_pf_gdn_convs<8><<<dim3(32, cdiv(T, 8)), 128, 0, b.st>>>(b.qkvz, 6176, L.conv_w, L.conv_st, b.cy, EPS, T);
+        else
+#endif
         k_pf_gdn_conv<<<dim3(32, T), 128, 0, b.st>>>(b.qkvz, 6176, L.conv_w, L.conv_st, b.cy, EPS);
         k_pf_gdn_conv_state<<<16, 256, 0, b.st>>>(b.qkvz, 6176, L.conv_st, T);
         k_pf_gdn_gb<<<cdiv(T * 16, 256), 256, 0, b.st>>>(b.qkvz, 6176, L.dt_bias, L.ssm_a, b.gb, T);
@@ -670,9 +732,16 @@ struct Chunk {
         k_pf_gdn_norm<<<dim3(16, T), 128, 0, b.st>>>(b.go_raw, b.qkvz, 6176, L.ssm_norm, b.go, EPS);
         dense8(L.ssm_out, N, 2048, 1, b.go, 2048, T, b.part, N, 0, 1.f, 0, nullptr, 0, b.st);
     }
+    static void gdn_b(Bufs& b, const Layer& L, int T, cudaStream_t st) {   // the recurrence
+#if !Q4E_F32 && !defined(Q4E_TITAN)
+        if (g_rd & RD_CORE) k_pf_gdn_coreq<4><<<16, 512, 0, st>>>(L.S, b.cy, b.gb, b.go_raw, T);
+        else
+#endif
+        k_pf_gdn_core4<<<64, 128, 0, st>>>(L.S, b.cy, b.gb, b.go_raw, T);
+    }
     static void gdn(Bufs& b, const Layer& L, int T) {
         gdn_a(b, L, T);
-        k_pf_gdn_core4<<<64, 128, 0, b.st>>>(L.S, b.cy, b.gb, b.go_raw, T);
+        gdn_b(b, L, T, b.st);
         gdn_c(b, L, T);
     }
     // QSA's keys for every token (k_idx_kp: raw f16 keys, a completed block's pooled key) from mixed (f32), at *ppos
@@ -692,10 +761,14 @@ struct Chunk {
         const int td = qsa ? Bufs::dense_tokens(T, pos0) : T;
         if (td > 0) k_pf_attn<<<cdiv(td, 4), 256, 0, b.st>>>(b.qkv, L.Kc, L.Vc, pos0, td, 1.f / 16.f, b.att, g_kid ? KvTier{} : L.kt);
         amark(b, "attn: qkv, keys");
-        if (td < T && select) {
-            const int Tq = T - td, r0 = pos0 + td;
-            sgemm(L.idx_q, IDX_H * IDX_D, N, b.mixed + (size_t) td * N, N, Tq, b.iqr, IDX_H * IDX_D, b.st);
-            k_idx_prep<<<dim3(IDX_H, Tq), IDX_D, 0, b.st>>>(b.iqr, L.idx_qn, b.dposq, ROPE_BASE, EPS, b.iq, b.dTq);
+        if (td < T && select) Chunk::select(b, L, b.mixed + (size_t) td * N, T - td, pos0 + td, b.dposq, b.dTq, b.pl, b.pln);
+    }
+    // QSA's selection for Tq tokens from position r0 on (dposq, dTq: those two on the card), mx: their inputs in f32: the indexer's q, the
+    // scores of every visible block, the lists into pl, pln
+    static void select(Bufs& b, const Layer& L, const float* mx, int Tq, int r0, const int* dposq, const int* dTq, int* pl, int* pln) {
+        {
+            sgemm(L.idx_q, IDX_H * IDX_D, N, mx, N, Tq, b.iqr, IDX_H * IDX_D, b.st);
+            k_idx_prep<<<dim3(IDX_H, Tq), IDX_D, 0, b.st>>>(b.iqr, L.idx_qn, dposq, ROPE_BASE, EPS, b.iq, dTq);
             // the block scores and the selection in parts: rows as long as the half's last token sees (not MAXPOS / 4), as many tokens
             // a part as the buffer holds (5 Dec: at MAXPOS 768k a 30k read went in parts of 64), at most SELQ where k_sel_* select
             const int nvl = (r0 + Tq) >> 2, ss = std::min(b.scs, (nvl + 63) / 64 * 64);
@@ -719,17 +792,17 @@ struct Chunk {
                                                                                                           r0 + t0, tn, b.isc, ss, gm, gms);
                 amark(b, "attn: index scores");
                 if (deep) {   // over many blocks a token (k_sel_*, the same selection; counts cleared: the pool is shared)
-                    if (bnd) k_sel_bound<<<tn, 1024, 0, b.st>>>(b.isc, ss, gm, gms, b.dposq, b.dTq, b.selb, t0);
+                    if (bnd) k_sel_bound<<<tn, 1024, 0, b.st>>>(b.isc, ss, gm, gms, dposq, dTq, b.selb, t0);
                     else {
                         CK(cudaMemsetAsync(b.selb.h, 0, (size_t) tn * SEL_BINS * 4, b.st));
                         CK(cudaMemsetAsync(b.selb.cnt, 0, (size_t) tn * 16, b.st));
-                        k_sel_hist<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, b.dposq, b.dTq, b.selb, t0);
-                        k_sel_cand<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, b.dposq, b.dTq, b.selb, t0);
+                        k_sel_hist<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, dposq, dTq, b.selb, t0);
+                        k_sel_cand<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, dposq, dTq, b.selb, t0);
                     }
-                    k_sel_fin<<<tn, 1024, 0, b.st>>>(b.isc, ss, b.dposq, b.pl + (size_t) t0 * QSA_PL, b.pln + t0, b.dTq, b.selb, t0);
-                    idx_sel1(tn, b.st, b.isc, ss, b.dposq, b.pl + (size_t) t0 * QSA_PL, b.pln + t0, b.dTq, t0, SEL_DEEP, nvl);
+                    k_sel_fin<<<tn, 1024, 0, b.st>>>(b.isc, ss, dposq, pl + (size_t) t0 * QSA_PL, pln + t0, dTq, b.selb, t0);
+                    idx_sel1(tn, b.st, b.isc, ss, dposq, pl + (size_t) t0 * QSA_PL, pln + t0, dTq, t0, SEL_DEEP, nvl);
                 } else {   // k_idx_sel, with Q4E_SELR=1 k_idx_selr (the same lists)
-                    idx_sel1(tn, b.st, b.isc, ss, b.dposq, b.pl + (size_t) t0 * QSA_PL, b.pln + t0, b.dTq, t0, 0, nvl);
+                    idx_sel1(tn, b.st, b.isc, ss, dposq, pl + (size_t) t0 * QSA_PL, pln + t0, dTq, t0, 0, nvl);
                 }
                 amark(b, "attn: selection");
             }
@@ -752,11 +825,65 @@ struct Chunk {
         CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyHostToDevice, sg.cs));
         CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
     }
+    // RD_MISS: the halves' attention over the card's own rows and a gathering of the blocks it does not hold: for a piece of up to a
+    // half's buffers of tokens, whose attention would otherwise wait for a copy of every position before it (1 KB each a card and
+    // layer). The blocks in the card's cache are as good as host memory's (rows are written through), so the sums are the same
+    static bool miss_ok(const Layer& L, const Bufs& b, int Tall) {
+#ifdef Q4E_G3
+        return (g_rd & RD_MISS) && kq_on() && qsa2_on() && L.idx_k.d && L.kt.bt && b.stg && Tall <= b.TM;
+#else
+        (void) L, (void) b, (void) Tall;
+        return false;
+#endif
+    }
+#ifdef Q4E_G3
+    static void miss_list(Bufs* const* bs, const int* Ts, const int* p0s, int nb, const Layer& L) {   // the blocks the lists hold, as bits
+        Bufs& b0 = *bs[0];
+        const int pend = p0s[nb - 1] + Ts[nb - 1];
+        CK(cudaMemsetAsync(b0.need, 0, (size_t) cdiv(pend, 128) * 4, b0.st));
+        for (int i = 0; i < nb; ++i) {
+            const int Tq = Ts[i] - qsa_first(L, Ts[i], p0s[i]);
+            if (Tq > 0) k_pf_cover4<<<Tq, 256, 0, b0.st>>>(bs[i]->pl, bs[i]->pln, QSA_PL, b0.need);
+        }
+    }
+    // segment s of positions: its listed blocks' places (rt), those the card has no row for gathered from host memory; then the halves'
+    static void miss_seg(Bufs* const* bs, const int* Ts, const int* p0s, int nb, const Layer& L, int s, bool run = true) {
+        constexpr int SB = QSA_SEG / 4;
+        Bufs& b0 = *bs[0];
+        Stage& sg = *b0.stg;
+        const int pend = p0s[nb - 1] + Ts[nb - 1], blocks = std::min(SB, cdiv(pend, 4) - s * SB);
+        k_pf_miss<<<1, 1024, 0, b0.st>>>(b0.need + s * (SB / 32), blocks, L.kt.bt + s * SB, b0.rt + s * SB, b0.mlist, b0.mcnt);
+        const size_t o = (size_t) s * QSA_SEG * 256;
+        k_seg_gather<<<64, 256, 0, b0.st>>>(L.kt.Kh + o, L.kt.Vh + o, b0.mlist, b0.mcnt, sg.K[s & 1], sg.V[s & 1]);
+        if (run)
+            for (int i = 0; i < nb; ++i) miss_run(bs, Ts, p0s, i, L, s);
+    }
+    static void miss_run(Bufs* const* bs, const int* Ts, const int* p0s, int i, const Layer& L, int s) {
+        Bufs& b = *bs[i];
+        const int td = qsa_first(L, Ts[i], p0s[i]), Tq = Ts[i] - td;
+        if (Tq <= 0 || s * QSA_SEG >= p0s[i] + Ts[i]) return;
+        KvTier rk;
+        rk.Kh = b.stg->K[s & 1], rk.Vh = b.stg->V[s & 1], rk.bt = bs[0]->rt;
+        k_pf_qsa2<true><<<dim3(std::min(g_qg, g_qk), Tq), 64, 0, b.st>>>(b.qkv + (size_t) td * 4608, L.Kc, L.Vc, b.pl, b.pln, QSA_PL, 1.f / 16.f, b.apart, rk,
+                                                                        s, s + 1);
+    }
+#endif
     // QSA's attention of nb halves of one card (one stream) after their attn_pre: with two tiers each segment is staged once for all
     // of them (5 Dec: the two halves of a chunk had each copied every position; each half's launches are the same as alone, so are
     // its sums). pre: segments 0 and 1 hold their rows before this position already (staged before the halves' attn_pre)
     static void attn_qsa(Bufs* const* bs, const int* Ts, const int* p0s, int nb, const Layer& L, int pre = 0) {
         const bool kq = kq_on();
+#ifdef Q4E_G3
+        if (miss_ok(L, *bs[0], nb == 2 ? Ts[0] + Ts[1] : Ts[0])) {
+            const int pend = p0s[nb - 1] + Ts[nb - 1];
+            if (qsa_first(L, Ts[nb - 1], p0s[nb - 1]) < Ts[nb - 1]) {
+                miss_list(bs, Ts, p0s, nb, L);
+                for (int s = 0; s * QSA_SEG < pend; ++s) miss_seg(bs, Ts, p0s, nb, L, s);
+            }
+            amark(*bs[0], "attn: qsa (+ copies)");
+            return;
+        }
+#endif
         const int G = kq ? std::min(g_qg, g_qk) : g_qg;
         Bufs& b0 = *bs[0];
         if (kq && L.kt.bt && !g_kid && b0.stg) {   // two tiers: segment s copied while segment s - 1 is read (the same sums as one launch)
@@ -834,13 +961,27 @@ struct Chunk {
     }
     // the router, the grouping, the experts and the shared expert: part = the MoE's partial sum (mixed already there)
     static void route(Bufs& b, const Layer& L, int T) {
-        k_pf_sgemm<<<dim3(cdiv(NEXP + 1, 64), cdiv(T, 64)), 256, 0, b.st>>>((const float*) L.router.d, NEXP + 1, N, b.mixed, N, T, b.rlog, NEXP + 1);
+        sgemm((const float*) L.router.d, NEXP + 1, N, b.mixed, N, T, b.rlog, NEXP + 1, b.st);
         k_route3<<<T, 32, 0, b.st>>>(b.rlog, NEXP + 1, b.sel, b.wsel);
     }
-    static void group(Bufs& b, int T) {
+    static void group(Bufs& b, const Layer& L, int T) {
         k_pf_moe_count<<<NEXP, 256, 0, b.st>>>(b.sel, 8 * T, b.cnt);
-        k_pf_moe_scan<<<1, NEXP, 0, b.st>>>(b.cnt, b.off, b.tiles, b.ntiles, g_mbt);
+        k_pf_moe_scan<<<1, NEXP, 0, b.st>>>(b.cnt, b.off, b.tiles, b.ntiles, slots(L, false, T));
+        if (slots(L, true, T) != slots(L, false, T)) k_pf_moe_scan<<<1, NEXP, 0, b.st>>>(b.cnt, b.off, b.tiles2, b.ntiles2, slots(L, true, T));
         k_pf_moe_list<<<NEXP, 256, 0, b.st>>>(b.sel, 8 * T, b.off, b.list);
+    }
+    // the slots a tile of the experts' gate and up, or down: g_mbt, for few tokens 8 (RD_TILE: most experts have fewer than 32 then)
+    static int slots(const Layer& L, bool down, int T) {
+#ifdef Q4E_G3
+        if ((g_rd & RD_TILE) && (g_g3 & 4) && g_mbt == 32 && tskip()) {
+            const int ty = down ? L.d_type : L.gu_type;
+            if (down ? T <= g_t8dn && (ty == T_Q4_K || ty == T_Q5_K || ty == T_Q6_K || ty == T_Q6_KX) && g3_fit(L.down_e)
+                     : T <= g_t8gu && ty == T_Q4_K && g3_fit(L.gate_e)) return 8;
+        }
+#else
+        (void) L, (void) down, (void) T;
+#endif
+        return g_mbt;
     }
     // Q4E_PF_TSKIP (6 Dec): in an expert's tile the token groups with no slot leave the products out (the same written values).
     // Off by default on P100/M40 (Q4E_PF_TSKIP=1 turns it on); the P5000 f32 tiles are built for it: on by default for the
@@ -871,7 +1012,7 @@ struct Chunk {
 #else
         const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
 #endif
-        const int maxt = 8 * T / g_mbt + NEXP;
+        const int sl = slots(L, false, T), maxt = 8 * T / sl + NEXP;
         kq_dispatch(L.gu_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeGU<TY> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale};
@@ -889,7 +1030,10 @@ struct Chunk {
 #else
 #ifdef Q4E_G3
             if constexpr (g3_ty<TY>())
-                if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.gate_e)) return run_g3<MoeGU<TY>, G3Exp<TY, true>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);
+                if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.gate_e)) {
+                    if (sl == 8) return run_g3<MoeGU<TY>, G3Exp<TY, true>, 64, 16, 8, 2>(p, dim3(maxt, FFH / 64), b.st);
+                    return run_g3<MoeGU<TY>, G3Exp<TY, true>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);
+                }
 #endif
             if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
 #endif
@@ -904,9 +1048,10 @@ struct Chunk {
         const bool down256 = g_mbt != 64;
         const MoeTiles mt{b.list, b.tiles, b.ntiles, ts >= 0 ? ts : (down256 ? 1 : 0)};
 #else
-        const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
+        const bool two = slots(L, true, T) != slots(L, false, T);   // (group made tiles of their own for it)
+        const MoeTiles mt{b.list, two ? b.tiles2 : b.tiles, two ? b.ntiles2 : b.ntiles, tskip()};
 #endif
-        const int maxt = 8 * T / g_mbt + NEXP;
+        const int sl = slots(L, true, T), maxt = 8 * T / sl + NEXP;
         kq_dispatch(L.d_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeDown<TY> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, FFH};
@@ -923,7 +1068,10 @@ struct Chunk {
 #else
 #ifdef Q4E_G3
             if constexpr (g3_ty<TY>())
-                if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.down_e)) return run_g3<MoeDown<TY>, G3Exp<TY, false>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+                if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.down_e)) {
+                    if (sl == 8) return run_g3<MoeDown<TY>, G3Exp<TY, false>, 64, 16, 8, 2>(p, dim3(maxt, N / 128), b.st);
+                    return run_g3<MoeDown<TY>, G3Exp<TY, false>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+                }
 #endif
             if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
 #endif
@@ -939,11 +1087,11 @@ struct Chunk {
     static void shared(Bufs& b, const Layer& L, int T) {
         dense8(L.sh_gu, 2 * FFH, N, 1, b.mixed_h, N, T, b.shgu, 2 * FFH, 0, 1.f, 0, nullptr, 0, b.st);
         k_pf_swiglu<<<T, FFH, 0, b.st>>>(b.shgu, b.shh);
-        dense8(L.sh_down, N, FFH, 1, b.shh, FFH, T, b.ysh, N, 0, 1.f, 0, b.rlog + NEXP, NEXP + 1, b.st);
+        dense8(L.sh_down, N, FFH, 1, b.shh, FFH, T, b.ysh, N, 0, 1.f, 0, b.sgate ? b.sgate : b.rlog + NEXP, b.sgate ? 1 : NEXP + 1, b.st);
     }
     static void moe(Bufs& b, const Layer& L, int T) {
         route(b, L, T);
-        group(b, T);
+        group(b, L, T);
         experts(b, L, T);
         shared(b, L, T);
         k_pf_moe_sum<<<dim3(N / 256, T), 256, 0, b.st>>>(b.ye, b.ysh, b.part);
@@ -999,6 +1147,9 @@ struct Reader {
     cudaStream_t gs[2] = {nullptr, nullptr};   // Q4E_PF_GDNSIDE: each card's stream for the GDN recurrence
     cudaEvent_t GA[2][2], GB[2][2];            // a half's recurrence inputs made (main stream), its recurrence done (gs)
     int ple_last = -1;                // the last layer with PLE (it reads every row of the residual)
+    // own_chunk: a card's lists of a half made (and packed), the other card's copied; PLE's halo rows on card 0 ready, card 1's history made, card 0 has it
+    cudaEvent_t SL[2][2], SM[2][2], RH, Q1, Q0;
+    float* halo = nullptr;             // card 0: the 9 residual rows before card 1's own ones
     cudaEvent_t SD[2], SC[2], SR[2];   // [half]: its selection made (on the card that made it), copied to the other card, the other
                                        // card's stream past its last use of the lists' memory (the phases share a pool)
     // page-locked staging of a chunk's rows, two sets: chunk k fills set k % 2 once the copies of chunk k - 2 are done (cp)
@@ -1024,6 +1175,8 @@ struct Reader {
                 CK(cudaEventCreateWithFlags(&H[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&M[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&G[c][h], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&SL[c][h], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&SM[c][h], cudaEventDisableTiming));
                 if (c == h) CK(cudaEventCreateWithFlags(&SD[h], cudaEventDisableTiming));   // card h makes half h's selection
                 else {   // the other card copies it
                     CK(cudaEventCreateWithFlags(&SC[h], cudaEventDisableTiming));
@@ -1033,6 +1186,14 @@ struct Reader {
                 CK(cudaEventCreateWithFlags(&fin[h][c], cudaEventDisableTiming));
             }
             CK(cudaStreamCreateWithFlags(&xs[c], cudaStreamNonBlocking));
+            if (c == 1) CK(cudaEventCreateWithFlags(&Q1, cudaEventDisableTiming));
+            else {
+                CK(cudaEventCreateWithFlags(&RH, cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&Q0, cudaEventDisableTiming));
+#ifdef Q4E_G3
+                halo = dmal<float>((size_t) 9 * D);
+#endif
+            }
             if (gdnside()) {
                 for (int h = 0; h < 2; ++h) {
                     CK(cudaEventCreateWithFlags(&GA[c][h], cudaEventDisableTiming));
@@ -1175,12 +1336,12 @@ struct Reader {
         return v;
     }
     // half h on card c (the current device): the recurrence's inputs on the main stream, the recurrence after them on gs
-    void gdn_head(int c, int h, const Layer& L, int T) {
-        Bufs& bb = b[c][h];
+    void gdn_head(int c, int h, const Layer& L, int T) { gdn_head(b[c][h], c, h, L, T); }
+    void gdn_head(Bufs& bb, int c, int h, const Layer& L, int T) {
         Chunk::gdn_a(bb, L, T);
         CK(cudaEventRecord(GA[c][h], bb.st));
         CK(cudaStreamWaitEvent(gs[c], GA[c][h], 0));
-        k_pf_gdn_core4<<<64, 128, 0, gs[c]>>>(L.S, bb.cy, bb.gb, bb.go_raw, T);
+        Chunk::gdn_b(bb, L, T, gs[c]);
         CK(cudaEventRecord(GB[c][h], gs[c]));
     }
     // each half's norm and output projection once its recurrence is done, then its exchange (own: the cards' own rows)
@@ -1196,8 +1357,10 @@ struct Reader {
             own ? send_own(h, hlen[h]) : send(h, hlen[h]);
         }
     }
-    static int own0(int c, int T) { return c ? T / 2 : 0; }
-    static int ownn(int c, int T) { return c ? T - T / 2 : T / 2; }
+    // card 0's own rows of a half: g_own percent in whole tiles of 64 tokens (a half of fewer than 256: the first half of it)
+    static int own_cut(int T) { return g_own == 50 || T < 256 ? T / 2 : std::max(64, std::min(T - 64, (T * g_own / 100 + 32) / 64 * 64)); }
+    static int own0(int c, int T) { return c ? own_cut(T) : 0; }
+    static int ownn(int c, int T) { return c ? T - own_cut(T) : own_cut(T); }
     // a half's rows r0.. as buffers of their own (lip is scratch: from its start)
     static Bufs rows(const Bufs& b, int r0) {
         Bufs v = b;
@@ -1323,13 +1486,13 @@ struct Reader {
     // Q4E_DFLASH2: half h's mixed rows (whole on card c now) of a layer the drafter reads, those from position d2_from on, through
     // fc's block for the layer into the drafter's sums (q4e_d2.hpp; k_gemm, as the read's other products)
     int d2_from = 0;
-    void d2_tap(int c, int h, int il, int T, int p0) {
+    void d2_tap(int c, int h, int il, int T, int p0, const __half* mixed_h = nullptr) {
         const int k = en.d2 ? en.d2->tap_of(il) : -1, r0 = std::max(0, d2_from - p0), n = T - r0;
         if (k < 0 || n <= 0) return;
         D2Card& d = en.d2->card(c);
         Mat m;
         m.q8 = d.fck[k].q, m.q8d = (__half*) d.fck[k].d, m.nrows = N, m.ncols = N;
-        dense8(m, N, N, 1, b[c][h].mixed_h + (size_t) r0 * N, N, n, d.pcx + (size_t) (p0 + r0 - d2_from) * N, N, 0, 1.f, k > 0, nullptr, 0, b[c][h].st);
+        dense8(m, N, N, 1, (mixed_h ? mixed_h : b[c][h].mixed_h) + (size_t) r0 * N, N, n, d.pcx + (size_t) (p0 + r0 - d2_from) * N, N, 0, 1.f, k > 0, nullptr, 0, b[c][h].st);
     }
     int hlen[2] = {0, 0};
     // with the joint attention card h makes half h's QSA selection alone and copies it to the other card (Q4E_PF_SPLITSEL=0: both
@@ -1389,8 +1552,14 @@ struct Reader {
         }();
         return v;
     }
-    // tokens toks[0..T) at positions pos0.. (with mtp: toks[T] is the next token); its end recorded in fin[set]
-    void chunk(const int* toks, int T, int pos0) {
+#ifdef Q4E_G3
+    static bool own_on() { return (g_rd & RD_OWN) && kq_on() && cxn_on() && !xhalf() && hcsplit() == 1; }
+    void own_chunk(const int* toks, int T, int pos0);   // q4e_pf_own.cuh
+    void own_qsa(int c, const Layer& L, Bufs* const* bs, const int* ps, int nh, bool staged, const std::function<void(int)>& before,
+                 const std::function<void(int)>& after);
+#endif
+    // a chunk's host side: its tokens' rows into staging set s (returned), Engine::hist
+    int host_rows(const int* toks, int T, int pos0) {
         const int s = nchunk++ & 1;
         if (cp_on[s])
             for (int c = 0; c < 2; ++c) CK(cudaEventSynchronize(cp[s][c]));
@@ -1403,6 +1572,15 @@ struct Reader {
             en.hist.push_back(toks[t]);
             if (mtp) en.emb_row(toks[t + 1], pos0 + t + 1, h_memb[s] + (size_t) t * N);
         }
+        return s;
+    }
+    // tokens toks[0..T) at positions pos0.. (with mtp: toks[T] is the next token); its end recorded in fin[set]
+    void chunk(const int* toks, int T, int pos0) {
+        en.idn0 = -1;   // (Q4E_ON=gidle: its claims may end the tier's identity)
+#ifdef Q4E_G3
+        if (own_on()) return own_chunk(toks, T, pos0);
+#endif
+        const int s = host_rows(toks, T, pos0);
         const int nh = T >= 128 ? 2 : 1;   // short chunks in one piece: their exchanges are small, the halves' launches are not
         hlen[0] = nh == 2 ? (T / 2 + 3) / 4 * 4 : T;
         hlen[1] = T - hlen[0];
@@ -1433,7 +1611,7 @@ struct Reader {
             const bool gsd = gside && !en.k[0].L[il].attn;
             // segments 0 and 1's rows before the chunk are the earlier chunks': staged while the halves get ready (5 Dec: at a
             // shallow depth the whole segment had been copied while the attention waited)
-            const int pre = ja && !kid ? pos0 : 0;
+            const int pre = ja && !kid && !Chunk::miss_ok(en.k[0].L[il], b[0][0], T) ? pos0 : 0;
             if (pre > 0)
                 for (int c = 0; c < 2; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
@@ -1521,7 +1699,7 @@ struct Reader {
                         CK(cudaStreamWaitEvent(bb.st, G[c][h], 0));
                         if (c == 0) mark("mixed (waits)");
                         Chunk::route(bb, L, hlen[h]);
-                        Chunk::group(bb, hlen[h]);
+                        Chunk::group(bb, L, hlen[h]);
                         if (c == 0) mark("route + group");
                         Chunk::experts(bb, L, hlen[h]);
                         if (c == 0) mark("experts");
@@ -1546,7 +1724,7 @@ struct Reader {
                     Chunk::hc(bb, L.hcf_norm, L.hcf_di, L.hcf_up, hlen[h], cxn_on());
                     if (c == 0) mark("hc");
                     Chunk::route(bb, L, hlen[h]);
-                    Chunk::group(bb, hlen[h]);
+                    Chunk::group(bb, L, hlen[h]);
                     if (c == 0) mark("route + group");
                     Chunk::experts(bb, L, hlen[h]);
                     if (c == 0) mark("experts");
@@ -1650,6 +1828,35 @@ struct Reader {
     }
 };
 
+}  // namespace pf
+}  // namespace q4e
+#ifdef Q4E_G3
+#include "q4e_pf_own.cuh"
+#endif
+namespace q4e {
+namespace pf {
+
+// Q4E_PF_SWEEP's settings, joined by +: gN Q4E_PF_G3, rN Q4E_PF_RD, oN Q4E_PF_OWN, uN / dN g_t8gu / g_t8dn, sN g_sgt, hN g_two, wN g_ownmin, a bare N: gN
+inline void set_knobs(const std::string& v) {
+    std::stringstream ss(v);
+    for (std::string w; std::getline(ss, w, '+');) {
+        if (w.empty()) continue;
+        const char k = w[0];
+        const int n = std::atoi(w.c_str() + (k >= '0' && k <= '9' ? 0 : 1));
+#ifdef Q4E_G3
+        if (k == 'r') g_rd = n;
+        else if (k == 'o') g_own = std::max(10, std::min(90, n));
+        else if (k == 'u') g_t8gu = n;
+        else if (k == 'd') g_t8dn = n;
+        else if (k == 's') g_sgt = n;
+        else if (k == 'h') g_two = n;
+        else if (k == 'w') g_ownmin = n;
+        else g_g3 = n & 7;
+#else
+        (void) k, (void) n;
+#endif
+    }
+}
 // Q4E_PF=0: no chunks (the windows read every prompt); Q4E_PF_MIN: the fewest tokens before the last one that go in chunks;
 // Q4E_PF_CHUNK: a chunk's tokens; without it the largest of 4096 / 3072 / 2048 that leaves Q4E_PF_KEEP_MIB (400) free on both
 // cards (5 Dec, 36k read: 1,507 / 1,585 / 1,618 tok/s at 2048 / 3072 / 4096); slots: 2048, the memory goes to the slots
@@ -1663,6 +1870,15 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
 #endif
 #ifdef Q4E_G3
     if (const char* e = std::getenv("Q4E_PF_G3")) g_g3 = std::atoi(e) & 7;
+#endif
+#ifdef Q4E_G3
+    if (const char* e = std::getenv("Q4E_PF_RD")) g_rd = std::atoi(e) & RD_ALL;
+    else   // checked with UD-Q4_K_XL's expert types: a model with others (UD-Q3_K_XL, UD-Q5_K_XL) keeps the read from before (Q4E_PF_RD=63 to try it there)
+        for (const Layer& L : en.k[0].L)
+            if ((L.gu_type != T_Q4_K && L.gu_type != T_Q5_K) || (L.d_type != T_Q5_K && L.d_type != T_Q6_K && L.d_type != T_Q6_KX)) g_rd = 0;
+    if (const char* e = std::getenv("Q4E_PF_OWN")) g_own = std::max(10, std::min(90, std::atoi(e)));
+    if (const char* e = std::getenv("Q4E_PF_KNOBS")) set_knobs(e);   // (Q4E_PF_SWEEP's form)
+    if (g_rd != RD_ALL) std::fprintf(stderr, "q4e: Q4E_PF_RD=%d of %d: which of the read's shapes of 1 Jan 2027 are on (the same bits)\n", g_rd, RD_ALL);
 #endif
     if (const char* e = std::getenv("Q4E_PF_MBT")) g_mbt = std::atoi(e) == 16 || std::atoi(e) == 64 ? std::atoi(e) : 32;   // expert tile slots
 #ifdef Q4E_TITAN

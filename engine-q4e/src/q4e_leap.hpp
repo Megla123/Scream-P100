@@ -36,6 +36,7 @@ size_t leap_rec_words();
 // the attention's parts added up (k_w_attn3c) and its output matrix (2048 x 2048); ax, gf: GdnCall's ox and gf; xout as there
 struct AttCall {
     const float* part; const int *ppos, *pl, *pln; const float* qkv; float* ax; const int8_t* q; const void* d; float* Y; int ldy; float* xout; unsigned* gf;
+    const void* mt = nullptr;  // windows of several conversations: their layout on the card (MTab), where each row's position is
 };
 bool leap_att_out(int T, const AttCall& a, cudaStream_t st);
 // the experts' gate | up and down in one launch (windows of 1 .. 8), the types as q4e.cu has them (T_Q4_K, T_Q5_K, T_Q6_KX); sms: the card's

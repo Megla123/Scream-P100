@@ -148,6 +148,133 @@ __global__ void __launch_bounds__(1024) k_l_top(const float* sc, int scs, const 
     Q4E_ST_SYNC();
 }
 
+// ---- (1 Jan 2027, Q4E_ON=lidx) the same lists from a histogram that k_l_score<T, false> makes on the way, all of the card's blocks at once: LH_BINS bins a token over [1/8, 32), 256 an octave (the scores'
+// own bits, so no bound of them is needed first; real ones: the 512th between 2.6 and 12, up to 28 keys in its bin). Here: the bin it falls into, the keys of that bin against each other, the places. Fewer
+// than 512 keys counted, or more than LH_CAP in the line's bin: lt_body over all the scores. Blocks (T) of 1024
+constexpr int LH_BINS = 2048, LH_S = 15, LH_OFF = 0x3E000000 >> LH_S, LH_CAP = 64;
+__device__ __forceinline__ int lh_bin(float s) { return min((int) (__float_as_uint(s) >> LH_S) - LH_OFF, LH_BINS - 1); }   // (s >= 0; 0 and less: not counted)
+struct LhShared {
+    int ws[32], cw[LT_PER][32];
+    unsigned bl[LT_PER][32];   // row i (keys 1024 i ..), warp w: its keys above the line
+    uint2 cand[LH_CAP];
+    int nc, bin, need, cnt;
+};
+template <int PER>
+__device__ __forceinline__ bool lh_body(LhShared& S, const float* st, int nv, int2 c, int* out) {   // c: the thread's two bins (x: the lower one)
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    unsigned u[PER];
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        u[i] = 0u;   // (past the last block: below every line)
+        if (1024 * i + tid < nv) u[i] = __float_as_uint(st[1024 * i]);
+    }
+    const int b1 = LH_BINS - 1 - 2 * tid, cc = c.x + c.y, up = lt_up(cc, lane);
+    if (lane == 31) S.ws[w] = up;
+    __syncthreads();
+    const int all = lt_up(S.ws[lane], lane), before = (w ? __shfl_sync(0xffffffffu, all, w - 1) : 0) + up - cc, total = __shfl_sync(0xffffffffu, all, 31);
+    if (total < QSA_TOP) return false;
+    if (before < QSA_TOP && before + cc >= QSA_TOP) {   // one thread
+        const bool hi = before + c.y >= QSA_TOP;
+        S.bin = hi ? b1 : b1 - 1, S.need = QSA_TOP - before - (hi ? 0 : c.y), S.cnt = hi ? c.y : c.x;
+    }
+    __syncthreads();
+    const int B = S.bin, need = S.need, m = S.cnt;   // of the m keys in bin B the first `need` are taken, and every key above it
+    if (m > need && m > LH_CAP) return false;
+    const unsigned lo = (unsigned) (B + LH_OFF) << LH_S, hi = B == LH_BINS - 1 ? 0xFFFFFFFFu : lo + (1u << LH_S);
+    unsigned own = 0u;   // the thread's keys from bin B up, a bit each
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        const bool g = u[i] >= lo;
+        const unsigned b = __ballot_sync(0xffffffffu, g);
+        if (g) own |= 1u << i;
+        if (lane == 0) S.bl[i][w] = b;
+    }
+    if (m > need) {
+#pragma unroll 1
+        for (unsigned z = own; z; z &= z - 1u) {
+            const int i = __ffs((int) z) - 1;
+            unsigned v = u[0];
+#pragma unroll
+            for (int k = 1; k < PER; ++k) v = i == k ? u[k] : v;
+            if (v < hi) S.cand[atomicAdd(&S.nc, 1)] = make_uint2(v, 1024u * i + tid);
+        }
+        __syncthreads();
+        if (tid < m) {   // each against all: those behind the line lose their bit (of equal ones the lower block goes first)
+            const uint2 a = S.cand[tid];
+            int r = 0;
+#pragma unroll 1
+            for (int j = 0; j < m; ++j) {
+                const uint2 b = S.cand[j];
+                r += b.x > a.x || (b.x == a.x && b.y < a.y);
+            }
+            if (r >= need) atomicAnd(&S.bl[a.y >> 10][(a.y >> 5) & 31], ~(1u << (a.y & 31)));
+        }
+    }
+    __syncthreads();
+    if (w < PER) {   // the places before each warp's keys: warp i row i
+        const int v = __popc(S.bl[w][lane]), s = lt_up(v, lane);
+        S.cw[w][lane] = s - v;
+        if (lane == 31) S.ws[w] = s;
+    }
+    __syncthreads();
+    if (PER > 1 && w < PER) {
+        const int rows = lt_up(lane < PER ? S.ws[lane] : 0, lane);
+        if (w) S.cw[w][lane] += __shfl_sync(0xffffffffu, rows, w - 1);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (unsigned z = own; z; z &= z - 1u) {
+        const int i = __ffs((int) z) - 1;
+        const unsigned b = S.bl[i][w];
+        if (!(b >> lane & 1u)) continue;
+        const int at = S.cw[i][w] + __popc(b & ((1u << lane) - 1u)), p = 4 * (1024 * i + tid);
+        *(int4*) (out + 4 * at) = make_int4(p, p + 1, p + 2, p + 3);
+    }
+    return true;
+}
+#ifdef LH_COUNT
+__device__ int g_lh_slow;   // (the microbenchmark: how often lt_body had to do it)
+#endif
+__global__ void __launch_bounds__(1024) k_l_pick(const float* sc, int scs, const int* ppos, int* hist, int* pl, int* pln) {
+    __shared__ union {
+        LhShared h;
+        LtShared t;
+    } S;
+    const int t = blockIdx.x, tid = threadIdx.x, r = ppos[0] + t, nv = (r + 1) >> 2;
+    int2* const hp = (int2*) (hist + (size_t) t * LH_BINS) + (LH_BINS / 2 - 1 - tid);   // (from the top)
+    const int2 c = *hp;
+    *hp = make_int2(0, 0);   // for the next window
+    if (tid == 0) S.h.nc = 0;
+    if (nv <= QSA_TOP) {
+        if (tid == 0) pln[t] = 0;
+        return;
+    }
+    const float* const st = sc + (size_t) t * scs + tid;
+    int* const out = pl + (size_t) t * QSA_PL;
+    const int ntail = (r + 1) & 3;
+    if (tid < ntail) out[4 * QSA_TOP + tid] = r - ntail + 1 + tid;
+    if (tid == 0) pln[t] = 4 * QSA_TOP + ntail;
+    bool ok;
+    if (nv <= 1024) ok = lh_body<1>(S.h, st, nv, c, out);
+    else if (nv <= 2048) ok = lh_body<2>(S.h, st, nv, c, out);
+    else if (nv <= 3072) ok = lh_body<3>(S.h, st, nv, c, out);
+    else if (nv <= 4096) ok = lh_body<4>(S.h, st, nv, c, out);
+    else if (nv <= 6144) ok = lh_body<6>(S.h, st, nv, c, out);
+    else if (nv <= 8192) ok = lh_body<8>(S.h, st, nv, c, out);
+    else if (nv <= 10240) ok = lh_body<10>(S.h, st, nv, c, out);
+    else if (nv <= 12288) ok = lh_body<12>(S.h, st, nv, c, out);
+    else ok = lh_body<16>(S.h, st, nv, c, out);
+    if (ok) return;
+#ifdef LH_COUNT
+    if (tid == 0) atomicAdd(&g_lh_slow, 1);
+#endif
+    __syncthreads();
+    S.t.hb[tid] = 0, S.t.hb[tid + 1024] = 0;   // (lt_body waits for all of them before it counts)
+    if (nv <= 1024) lt_body<1>(S.t, st, nv, out);
+    else if (nv <= 4096) lt_body<4>(S.t, st, nv, out);
+    else lt_body<16>(S.t, st, nv, out);
+}
+
 // a lane's 4 values (columns lane + 32 i of a vector of 128): idx_prep_head's norm, weight and turn
 __device__ __forceinline__ void lq_norm4(float (&v)[4], const float (&wn)[4], float2 r, float eps) {
     float s[4];
@@ -165,6 +292,69 @@ __device__ __forceinline__ void lq_norm4(float (&v)[4], const float (&wn)[4], fl
     v[1] = fmaf(r.y, x, __fmul_rn(y, r.x));
 }
 
+// ---- (1 Jan 2027, Q4E_ON=lidx) the index's projection, k_bbf16's sums: LP_R rows of N BF16 weights, a warp a row and a block an SM, a row's 4 KB in flight at once (k_bbf16 asks for a quarter at a
+// time and stages x as often), x staged once. Blocks (LP_B) of LP_W warps
+constexpr int LP_R = 640, LP_W = 12, LP_B = (LP_R + LP_W - 1) / LP_W;
+template <int TT>
+__global__ void __launch_bounds__(LP_W * 32, 1) k_l_proj(const uint16_t* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, const int* __restrict__ ppos = nullptr,
+                                                         const __half* __restrict__ Kraw = nullptr, __half* __restrict__ tail = nullptr) {
+    constexpr int KP = N + N / 8, NT = LP_W * 32, NX = TT * (N / 4), NI = (NX + NT - 1) / NT;
+    if (blockIdx.x == LP_B) {   // one block more: the raw keys of the open block of four positions, from host memory while the others work; k_l_score finds them on the card
+        const int pos0 = ppos[0], m = threadIdx.x >> 4, p = (pos0 & ~3) + m;
+        if (m < 3 && p < pos0) ((uint4*) tail)[threadIdx.x] = ((const uint4*) (Kraw + (size_t) p * 128))[threadIdx.x & 15];
+        return;
+    }
+    __shared__ __align__(16) float xs[TT * KP];
+    const int tid = threadIdx.x, lane = tid & 31, r = blockIdx.x * LP_W + (tid >> 5);
+    const bool mine = r < LP_R;
+    const uint2* const p = (const uint2*) (W + (size_t) min(r, LP_R - 1) * N) + lane;
+    uint2 q[4][4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+#pragma unroll
+        for (int u = 0; u < 4; ++u) q[c][u] = p[128 * c + 32 * u];
+    {
+        float4 v[NI];
+#pragma unroll
+        for (int j = 0; j < NI; ++j)
+            if (tid + j * NT < NX) v[j] = ((const float4*) X)[tid + j * NT];
+#pragma unroll
+        for (int j = 0; j < NI; ++j) {
+            const int e = tid + j * NT, c4 = e & 511;
+            if (e < NX) *(float4*) (xs + (e >> 9) * KP + 4 * c4 + 4 * (c4 >> 3)) = v[j];
+        }
+    }
+    __syncthreads();
+    const float* const xb = xs + 4 * lane + 4 * (lane >> 3);
+    float a[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) a[t] = 0.f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float4 wv[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+            wv[u] = make_float4(__uint_as_float(q[c][u].x << 16), __uint_as_float(q[c][u].x & 0xFFFF0000u), __uint_as_float(q[c][u].y << 16), __uint_as_float(q[c][u].y & 0xFFFF0000u));
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            float s = 0.f;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float4 x0 = *(const float4*) (xb + t * KP + 576 * c + 144 * u);
+                s = __fadd_rn(s, fmaf(wv[u].w, x0.w, fmaf(wv[u].z, x0.z, fmaf(wv[u].x, x0.x, __fmul_rn(wv[u].y, x0.y)))));
+            }
+            a[t] += s;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) a[t] += __shfl_xor_sync(0xffffffffu, a[t], o);
+    if (lane == 0 && mine)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) Y[(size_t) t * LP_R + r] = a[t];
+}
+
 // ---- the layer's norms and the scores. iqk [t][640]: the index's projection (q 4 x 128, k 128); qkv [t][4608]: the attention's (its q are turned in place). Blocks (LQ_NB) of LS_W warps:
 // warps 0 .. LS_S - 1 score 16 keys at a time (lanes 0 - 15 heads 0 and 1, 16 - 31 heads 2 and 3), warp LS_S makes the window's new keys, the last one the attention's q (or its K / V row)
 constexpr int LS_S = 12, LS_W = LS_S + 2, LS_KR = 68, LS_QR = 132;   // scoring warps, warps, halves a staged row of 64 columns, floats a q
@@ -172,8 +362,20 @@ struct LongBuf {   // the layer's caches and norms
     const float *iqn, *ikn, *aqn, *akn;
     __half *Kraw, *Kpool, *K, *V;
 };
-template <int TT>
-__global__ void __launch_bounds__(LS_W * 32, 1) k_l_score(const float* iqk, float* qkv, LongBuf L, const float2* rot, const int* ppos, float eps, float* sc, int scs) {
+// PREP false (1 Jan 2027, Q4E_ON=lidx): without the attention's q, K and V: the index's part alone, for the side stream of any window (two tiers too); rot null: the turns made here
+// (idx_prep_head's own expression), so no launch before this one has to make them
+__device__ __forceinline__ float2 lq_turn(const float2* rot, int row, int pos, int p, float base) {
+    if (rot) return rot[row * 32 + p];
+    const float th = (float) rot_pos(pos, p, rot_tab()) * powf(base, -(float) (2 * p) / 64.f);
+    float sn, cs;
+    sincosf(th, &sn, &cs);
+    return make_float2(cs, sn);
+}
+// PREP 2 (1 Jan 2027, Q4E_ON=lline): the index's part and the attention's q, K and V (two tiers too: a position's block has its slot already), the turns made here: no stream beside the other
+template <int TT, int PREP = 1>
+__global__ void __launch_bounds__((LS_S + 1 + (PREP != 0)) * 32, 1) k_l_score(const float* iqk, float* qkv, LongBuf L, const float2* rot, const int* ppos, float eps, float* sc, int scs, float base = 0.f,
+                                                                         int* hist = nullptr, const __half* tail = nullptr, KvTier kt = KvTier{}) {   // hist: k_l_pick's; tail: k_l_proj's raw keys
+    constexpr int LS_W = LS_S + 1 + (PREP != 0);
     constexpr int NN = (TT + 3) / 4;   // new keys at most
     __shared__ __align__(16) float qs[TT * 4 * LS_QR];
     __shared__ __align__(16) __half ks[LS_S][16 * LS_KR];
@@ -197,7 +399,7 @@ __global__ void __launch_bounds__(LS_W * 32, 1) k_l_score(const float* iqk, floa
         float v[4], wn[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = p[32 * i], wn[i] = L.iqn[32 * i + lane];
-        lq_norm4(v, wn, rot[((n >> 2) + 3) * 32 + lane], eps);
+        lq_norm4(v, wn, lq_turn(PREP == 1 ? rot : nullptr, (n >> 2) + 3, pos0 + (n >> 2), lane, base), eps);
 #pragma unroll
         for (int i = 0; i < 4; ++i) qs[n * LS_QR + 32 * i + lane] = v[i];
     }
@@ -205,24 +407,25 @@ __global__ void __launch_bounds__(LS_W * 32, 1) k_l_score(const float* iqk, floa
     if (w == LS_S) {   // the blocks of positions that this window completes, and its raw keys
 #pragma unroll 1
         for (int j = nold; j < nvl; ++j) {
+            if ((j >> 4) % LQ_NB != b) continue;   // (1 Jan 2027: the block that scores it, alone: the raw keys lie in host memory, and 56 blocks asking for them took 90 us)
             float k4[4][4], v[4], wn[4];
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 const int p = 4 * j + m;
                 const bool mine = p >= pos0;
                 const float* const pf = iqk + (size_t) (mine ? p - pos0 : 0) * 640 + 512 + lane;
-                const __half* const ph = L.Kraw + (size_t) p * 128 + lane;
+                const __half* const ph = (tail ? tail + m * 128 : L.Kraw + (size_t) p * 128) + lane;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) k4[m][i] = mine ? f16r(pf[32 * i]) : __half2float(ph[32 * i]);
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) v[i] = (((k4[0][i] + k4[1][i]) + k4[2][i]) + k4[3][i]) * 0.25f, wn[i] = L.ikn[32 * i + lane];
-            lq_norm4(v, wn, rot[(4 * j - pos0 + 3) * 32 + lane], eps);
+            lq_norm4(v, wn, lq_turn(PREP == 1 ? rot : nullptr, 4 * j - pos0 + 3, 4 * j, lane, base), eps);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const __half a = __float2half_rn(v[i]);
                 nk[j - nold][32 * i + lane] = a;
-                if (b == 0) L.Kpool[(size_t) j * 128 + 32 * i + lane] = a;
+                L.Kpool[(size_t) j * 128 + 32 * i + lane] = a;
             }
         }
         if (b == 0)
@@ -296,13 +499,20 @@ __global__ void __launch_bounds__(LS_W * 32, 1) k_l_score(const float* iqk, floa
             for (int t = 0; t < TT; ++t) {
                 constexpr float C = 0.08838834764831845f;
                 const float lo = fmaf(fmaxf(d[t][1], 0.f), C, fmaf(fmaxf(d[t][0], 0.f), C, 0.f)), z = __shfl_xor_sync(0xffffffffu, lo, 16);
-                if (hg && j < (pos0 + t + 1) >> 2) sc[(size_t) t * scs + j] = fmaf(fmaxf(d[t][1], 0.f), C, fmaf(fmaxf(d[t][0], 0.f), C, z));
+                if (hg && j < (pos0 + t + 1) >> 2) {
+                    const float v = fmaf(fmaxf(d[t][1], 0.f), C, fmaf(fmaxf(d[t][0], 0.f), C, z));
+                    sc[(size_t) t * scs + j] = v;
+                    if constexpr (PREP != 1) {
+                        const int hb = lh_bin(v);
+                        if (hb > 0) atomicAdd(hist + t * LH_BINS + hb, 1);
+                    }
+                }
             }
             go = more;
             Q4E_ST(4);
         }
         Q4E_ST(5);
-    } else if (w == LS_W - 1)
+    } else if (PREP && w == LS_W - 1)
 #pragma unroll 1
         for (int n = b; n < 9 * TT; n += LQ_NB) {   // k_w_attn_prep
             const int t = n / 9, h = n - 9 * t;
@@ -311,19 +521,201 @@ __global__ void __launch_bounds__(LS_W * 32, 1) k_l_score(const float* iqk, floa
             float v[8], wn[8], x[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) v[i] = p[32 * i], wn[i] = pn[32 * i], x[i] = p[256 + 32 * i];   // (a head's: its gate, not needed)
-            a1_norm(v, wn, rot[(t + 3) * 32 + lane], eps);
+            a1_norm(v, wn, lq_turn(PREP == 1 ? rot : nullptr, t + 3, pos0 + t, lane, base), eps);
             if (h < 8)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) p[32 * i] = v[i];
-            else
+            else {
+                const int p0 = pos0 + t, r = PREP == 2 && kt.bt ? 4 * kt.bt[p0 >> 2] + (p0 & 3) : p0;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const size_t o = (size_t) (pos0 + t) * 256 + 32 * i + lane;
+                    const size_t o = (size_t) r * 256 + 32 * i + lane;
                     L.K[o] = __float2half_rn(v[i]), L.V[o] = __float2half_rn(x[i]);
                 }
+                if (PREP == 2 && kt.bt)   // (.. and host memory's)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const size_t o = (size_t) p0 * 256 + 32 * i + lane;
+                        kt.Kh[o] = __float2half_rn(v[i]), kt.Vh[o] = __float2half_rn(x[i]);
+                    }
+            }
             Q4E_ST(6);
         }
     Q4E_ST_SYNC();
+}
+
+// ---- (1 Jan 2027, Q4E_ON=a3f) the parts of the attention for any window, one K / V tier or two: k_w_attn3p's products and sums in the same order, into the same slots. There a warp a head
+// reads q and every row of a tile from shared memory for its own products and widens the row's f16 values again: eight times the same work, and that memory's width is what the launch waits for.
+// Here a block takes two tiles of a token at once, two warps with four heads each (as 404 Engine's k_l_att has them):
+//   - scores: a lane has two positions and four heads, so a column's q is read once for two products a head and a K value twice, not eight times;
+//   - values: a lane has 8 columns and four heads; a row comes straight from global memory, eight rows ahead;
+//   - the tiles i and i + 56 (behind 1,792 positions), one part, always lie in one block, in its order.
+// Positions come in blocks of four (QSA's lists and the dense ones), so a row number for four is enough. Blocks (LP_GX, tokens) of 64. MS: a window of several conversations
+constexpr int LP_GX = 33;
+template <bool MS>
+__global__ void __launch_bounds__(64, 4) k_l_parts(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V, const int* __restrict__ ppos,
+                                                   const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale, float* __restrict__ part, const int* __restrict__ pT, KvTier kt,
+                                                   const MTab* __restrict__ mt, const SPtr* __restrict__ sp) {
+    constexpr int SR = 68, G = ATT_G;   // halves a staged row of 64 columns (4 more: other banks)
+    __shared__ __align__(16) float qs[8][256];
+    __shared__ __align__(16) __half ks[64 * SR];
+    __shared__ __align__(16) float es[2][32][4];
+    __shared__ int gs[2][8];
+    const int t = blockIdx.y, x = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int T = pT[0], c = pl ? pln[t] : 0;
+    int pos;
+    if constexpr (MS) {
+        if (t >= T) return;
+        const int e = mt->re[t], z = mt->slot[e];
+        pos = mt->pos[e] + t - mt->o[e];
+        K = sp[z].Kc, V = sp[z].Vc;
+        kt = sp[z].kt;
+    } else {
+        pos = ppos[0] + t;
+    }
+    const int idn = kt.bt ? *(volatile int*) kt.idn : 1;
+    float4 q4[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q4[i] = ((const float4*) (qkv + (size_t) t * 4608 + 512 * i))[tid];
+    if (t >= T) return;
+    const bool sparse = c > 0;
+    const int n = sparse ? c : pos + 1, ntile = (n + 31) >> 5;
+    const bool pairs = ntile > G, each = ntile <= LP_GX;   // 0 and 56, 1 and 57 .. 8 and 64, then 9 and 10 ..; up to 33 tiles a block each
+    const int ta = each || (pairs && x < 9) ? x : pairs ? 2 * x - 9 : 2 * x, tb = pairs && x < 9 ? x + G : ta + 1;
+    if (ta >= ntile) return;
+    const bool two = !each && tb < (pairs && x >= 9 ? G : ntile), join = two && tb >= G;
+    // where the positions are: a row of the card's, or ~position in host memory; past the list its last ones again, never used
+    if (tid < 16) {
+        const int j = min(32 * (tid < 8 ? ta : tb) + 4 * (tid & 7), (n - 1) & ~3);
+        int r = sparse ? pl[(size_t) t * plstride + j] : j;
+        if (!idn) {
+            const int b = kt.bt[r >> 2];
+            if (b >= 0 && kt.ref) kt.ref[b] = 1;
+            r = b >= 0 ? 4 * b : ~r;
+        }
+        gs[tid >> 3][tid & 7] = r;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) ((float4*) qs[i])[tid] = q4[i];
+    __syncthreads();
+    auto row = [&](const __half* C, const __half* H, int z, int i) {   // positions 4 i .. 4 i + 3 of tile z
+        const int r = gs[z][i];
+        return (const uint4*) (r >= 0 ? C + (size_t) r * 256 : H + (size_t) ~r * 256);
+    };
+    const uint4* kp[8];   // a warp brings a tile's rows, 64 columns at a time: a lane 16 bytes of eight rows
+#pragma unroll
+    for (int i = 0; i < 8; ++i) kp[i] = row(K, kt.Kh, w, i) + 32 * (lane >> 3) + (lane & 7);
+    uint4 kr[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) kr[i] = kp[i][0];
+    float v[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll 1
+    for (int u = 0; u < 4; ++u) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint2* const o = (uint2*) (ks + (32 * w + 4 * i + (lane >> 3)) * SR + 8 * (lane & 7));
+            o[0] = make_uint2(kr[i].x, kr[i].y), o[1] = make_uint2(kr[i].z, kr[i].w);
+        }
+        if (u < 3)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kr[i] = kp[i][8 * (u + 1)];
+        __syncthreads();
+        const __half *const k0 = ks + lane * SR, *const k1 = k0 + 32 * SR;
+        const float* const qp = qs[4 * w] + 64 * u;
+#pragma unroll 4
+        for (int d = 0; d < 64; d += 4) {
+            const uint2 h0 = *(const uint2*) (k0 + d), h1 = *(const uint2*) (k1 + d);
+            float4 y[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) y[e] = *(const float4*) (qp + 256 * e + d);
+            const float4 a0 = h4f(h0), a1 = h4f(h1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) v[0][e] = i == 0 ? fmaf(y[e].x, a0.x, v[0][e]) : i == 1 ? fmaf(y[e].y, a0.y, v[0][e]) : i == 2 ? fmaf(y[e].z, a0.z, v[0][e]) : fmaf(y[e].w, a0.w, v[0][e]);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) v[1][e] = i == 0 ? fmaf(y[e].x, a1.x, v[1][e]) : i == 1 ? fmaf(y[e].y, a1.y, v[1][e]) : i == 2 ? fmaf(y[e].z, a1.z, v[1][e]) : fmaf(y[e].w, a1.w, v[1][e]);
+            }
+        }
+        if (u < 3) __syncthreads();
+    }
+    uint4 vr[8];
+    auto askv = [&](int z, int i) {   // rows 4 i .. 4 i + 7
+        const uint4 *const o0 = row(V, kt.Vh, z, i) + lane, *const o1 = row(V, kt.Vh, z, i + 1) + lane;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) vr[k] = o0[32 * k], vr[4 + k] = o1[32 * k];
+    };
+    askv(0, 0);
+    float m[4], l[4], acc[4][8];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        m[e] = -INFINITY, l[e] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[e][i] = 0.f;
+    }
+#pragma unroll 1
+    for (int z = 0; z < 2; ++z) {
+        const int tile = z ? tb : ta, jn = min(32, n - 32 * tile);
+        const bool in = lane < jn;
+        float a[4], mx[4], lt[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) a[e] = z ? v[1][e] : v[0][e];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) mx[e] = a[e] = in ? __fmul_rn(a[e], scale) : -INFINITY;
+#pragma unroll
+        for (int o = 16; o; o >>= 1)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) mx[e] = fmaxf(mx[e], __shfl_xor_sync(0xffffffffu, mx[e], o));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) lt[e] = a[e] = in ? __expf(a[e] - mx[e]) : 0.f;
+#pragma unroll
+        for (int o = 16; o; o >>= 1)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) lt[e] = __fadd_rn(lt[e], __shfl_xor_sync(0xffffffffu, lt[e], o));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float nm = fmaxf(m[e], mx[e]), fo = __expf(m[e] - nm), fc = __expf(mx[e] - nm);
+            l[e] = fmaf(l[e], fo, __fmul_rn(lt[e], fc));
+            m[e] = nm;
+            a[e] = __fmul_rn(a[e], fc);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[e][i] = __fmul_rn(acc[e][i], fo);
+        }
+        *(float4*) es[w][lane] = make_float4(a[0], a[1], a[2], a[3]);
+        __syncwarp();
+#pragma unroll 1
+        for (int j0 = 0; j0 < 32; j0 += 8) {
+            uint4 r[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {   // (a row past the list: zeros of the sign that changes no sum; its share is 0)
+                const uint4 none = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
+                r[j] = j0 + j < jn ? vr[j] : none;
+            }
+            if (j0 < 24) askv(z, (j0 >> 2) + 2);
+            else if (two && z == 0) askv(1, 0);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float4 e4 = *(const float4*) es[w][j0 + j], y0 = h4f(make_uint2(r[j].x, r[j].y)), y1 = h4f(make_uint2(r[j].z, r[j].w));
+                const float y[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w}, e[4] = {e4.x, e4.y, e4.z, e4.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) acc[h][i] = fmaf(e[h], y[i], acc[h][i]);
+            }
+        }
+        if (join && z == 0) continue;   // the pair goes on
+        float* const pp = part + ((size_t) t * G + (tile >= G ? tile - G : tile)) * 8 * 258 + 4 * w * 258;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float2* const o = (float2*) (pp + 258 * h + 2 + 8 * lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o[i] = make_float2(acc[h][2 * i], acc[h][2 * i + 1]);
+            if (lane == 0) *(float2*) (pp + 258 * h) = make_float2(m[h], l[h]);
+        }
+        if (!two || z) break;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) m[e] = -INFINITY;   // the other tile is a part of its own (its share of what was: 0)
+    }
 }
 
 // ---- the parts of the attention, as k_w_attn3p's: [t][LQ_NB][8 heads][m, l, 256]. Grid (LQ_NB, LA::NG): a block has tiles s and s + LQ_NB of each of its up to three tokens (s another one for

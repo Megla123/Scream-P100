@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 namespace q4e {
-struct HeadCopy { uint32_t* P = nullptr; float4* se = nullptr; int M = 0; };   // the rows in 4 (the output matrix) or 2 bits (the draft list)
+struct HeadCopy { uint32_t* P = nullptr; float4* se = nullptr; int M = 0; float* cv = nullptr; };   // the rows in 4 (the output matrix) or 2 bits (the draft list); cv: the columns' sizes (q4e_head_col.h; the output matrix)
 size_t head_copy_bytes(int M, bool draft);
 HeadCopy head_copy(const uint8_t* W, int M, const int* ids, bool draft, cudaStream_t st);   // W: Q6_K rows as q4e.cu keeps them; ids: the rows' words (null: the row)
 void head_put(const HeadCopy& c, const uint8_t* W, int r, int word, bool draft, cudaStream_t st);   // row r of W has changed
@@ -12,6 +12,8 @@ constexpr size_t HEAD_WORDS = 2 * 7 * 5 * 56 + 2 * 7 * 5 + 2 + 64 + 16;   // a l
 void head_reset(unsigned* words);
 struct HeadCall {
     HeadCopy c; const uint8_t* W; int base; const float* X; float *out, *hx; unsigned *words, *peer; unsigned long long* best; unsigned* done; const int* pos; const void* nk;
+    unsigned long long* top = nullptr; int top_k = 0, top_cap = 0; float top_d = 1e30f;   // a sampled reply (1 Jan 2027, q4e_head.cuh's TOP): every row's words among the top_k best of both cards that are at most top_d under the best, [token][top_cap + 1]: the smallest value's bits << 32 | how many, keys
 };
+constexpr int HEAD_TOPK = 112, HEAD_TOPC = 255;   // the most top_k, top_cap
 bool head_go(int T, const HeadCall& h, bool draft, cudaStream_t st);   // windows of 1 to 5 on a card of 56 SMs; false: nothing was launched
 }  // namespace q4e

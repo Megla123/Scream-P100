@@ -141,7 +141,12 @@ bool leap_att_out(int T, const AttCall& a, cudaStream_t st) {
         constexpr int TT = decltype(t)::value;
         auto run = [&](auto put) {
             constexpr bool PUT = decltype(put)::value;
-            lk::k_w_att_out<TT, PUT><<<lk::GO_BLOCKS, lk::GS_THREADS, lk::GoT<TT, PUT>::SM, st>>>(a.part, a.ppos, a.pl, a.pln, a.qkv, a.ax, a.q, (const __half*) a.d, a.Y, a.ldy, a.xout, a.gf);
+            if (a.mt)
+                lk::k_w_att_out<TT, PUT, true><<<lk::GO_BLOCKS, lk::GS_THREADS, lk::GoT<TT, PUT>::SM, st>>>(a.part, a.ppos, a.pl, a.pln, a.qkv, a.ax, a.q, (const __half*) a.d, a.Y, a.ldy, a.xout,
+                                                                                                          a.gf, (const lk::MTab*) a.mt);
+            else
+                lk::k_w_att_out<TT, PUT><<<lk::GO_BLOCKS, lk::GS_THREADS, lk::GoT<TT, PUT>::SM, st>>>(a.part, a.ppos, a.pl, a.pln, a.qkv, a.ax, a.q, (const __half*) a.d, a.Y, a.ldy, a.xout, a.gf,
+                                                                                                    nullptr);
         };
         if (a.xout) run(std::true_type{});
         else run(std::false_type{});

@@ -17,6 +17,9 @@ In order, on a card (`enqueue_wpart`, attention sublayer):
 | two tiers: slots for the window's blocks, selected blocks from host memory | `k_kv_claim` (third stream), `k_kv_fill`, `k_kv_copy` | main | only once the conversation no longer fits the cache (`idn` 0) |
 | attention over the selected positions, combine | `k_w_attn3`, `k_w_attn3c` | main | no (2,048 positions) |
 
+Since 1 Jan 2027 the configs for two P100 run these steps in fewer launches and in the main line (`Q4E_ON=a3f,lidx,lline`, `src/q4e_long.cuh`): keys, scores and
+selection in three, the attention as `k_l_parts` ([docs/Q4E.md](../docs/Q4E.md#faster-again-reading-and-writing-1-jan-2027)). The table is the chain without them.
+
 ## Switches (each off by default; with all off the bits and the kernels are the base's)
 
 All of them keep the bits: the same kernels' values, lists and sums in another order of launches or reads.

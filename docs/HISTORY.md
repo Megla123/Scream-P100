@@ -106,6 +106,14 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **1 Jan 2027:** ⚡ **Qwen4-35B-A3B on q4e reads and writes faster again, with the same answers.** Two P100 at 125 W, UD-Q4_K_XL, through Strata's server, against 30 December's numbers.
+  - **Reading:** `bench.py`'s long prompt (38.8k tokens) at 2,032 -> 2,173 tok/s. At 125 W the power limit sets the pace, so the read got faster by leaving work out: each card makes only its own rows of a chunk and sends the other what it needs, the experts of a short chunk go through in one pass,
+    the recurrence sits on 16 SMs and leaves the other 40 to the big products. 50 new tokens behind 20,480 read ones take 77 ms instead of 132, 200 take 177 instead of 251, 2,000 take 1.00 s instead of 1.09.
+  - **Writing:** a file edited at 356 / 360 -> 420 / 426 tok/s, new code 312 -> 324, right after a 38.8k read 213 -> 232. Fresh answers take as long as before (244; 30 December's 250 were other words, with more drafts accepted). Copied text is checked in windows of 5 rows, the conversation's newest words are on the draft layer's list,
+    the sparse attention's index takes fewer launches, and a sampled reply's words come from short lists with a proof. Two and four fresh answers at once 243 / 274 -> 285 / 331 in all, code edits 326 / 333 -> 363 / 371.
+  - Kernels of ours beside those of Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine), with ideas from Jesús Gulfo's [Basalt](https://github.com/jesdga95/basalt). Every prompt of 33 to 137,446 tokens and every test reply, sampled ones too, is the same as with the build of 31 December, bit for bit.
+  - For two P100 with UD-Q4_K_XL. Pull, rebuild, run `setup.sh` again; a config from before needs [a few lines](Q4E.md#faster-again-reading-and-writing-1-jan-2027) for the writing, the read comes with the build.
+
 - **31 Dec 2026 (evening):** ⚡ **Qwen4-35B-A3B on q4e stops reading the same prompt again, and the cards encode its pictures.** Strata's server, two P100 at 125 W (185 W during long reads), against the build of 30 December.
   - **Prompts that go back.** Most of the model's layers are recurrent, so the engine can go back in a conversation only to a place where it saved their states. A prompt had one, right before its last token, and one every 65,536 tokens. A program that changed the
     last few tokens had everything read again: an assistant on our server did it with each of its steps, 41,000 tokens and 17 s. Now the states are saved before the opening of the reply and at points along the read, 4,096 tokens apart near the end and farther

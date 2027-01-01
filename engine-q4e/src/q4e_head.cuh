@@ -7,21 +7,36 @@
 //   E covers what the 4 bits leave out; the half precision's own rounding is covered by QH_SLACK (measured: the largest error ever seen is a quarter of E)
 //   The draft head (DRAFT): 2 bits, E a quarter of the bound (a draft may be wrong, the window checks it), and the sum of exp over the words that are not computed exactly comes from their c
 // With the reply's noise (q4e_noise.hpp) the winner is that of l + T G; the logits themselves are not kept: who needs them asks k_w_head for them (q4e.cu, need_logits)
+// TOP (1 Jan 2027, switch `qtop`): for a sampled reply, whose host draws from every row's best k words. The same two steps, without the noise in the first: L is now a value that k words of both cards
+//   reach at least (the k-th largest of the blocks' favourites on the card, or what k / 2 of them reach on each card, whichever is larger), every row with c + E >= L gets the stock's sums, and the
+//   words with l >= L go to the host's list (QhTop), ~25 a row for k = 20. Above the larger of the two cards' L every word of the 248,320 is in a list, bit for bit. The launch's winner is that of l + T G among them
+//   A row's 20th word may lie 20 logits under its best, where tens of thousands of rows pass the bound, and a sampler with top_p < 1 never draws it: L is also not lower than the best less `d`. The host then
+//   knows every word down to L and that the others are smaller, which settles where top_p cuts (Picker::draw) in all but one row of some hundreds; for that one it asks for the logits
+// The bound (1 Jan 2027): |x (w - w4)| <= sqrt(sum x_i^2 / v_i) sqrt(sum v_i (w - w4)_i^2) for any v > 0 (Cauchy and Schwarz again), the smallest on average for v_i = the size that x's column i mostly has
+//   (q4e_head_col.h: the columns differ by a factor of fifteen). A third of the rows of v = 1 is left. Any v is right, a v that does not fit only costs rows
+// The cut (1 Jan 2027, NoiseKey::cut): a reply with top_p .95 never takes a word outside the top 95 %, but the noise made the cards guess one in every seventh row: the draft layer then ran again after the
+//   right word, and such a draft fell. With a cut the draft head looks for its best word without the noise first, then takes the best of l + T G among the words at most `cut` below it (no other word counts in
+//   its probability), and TOP's winner is taken among those too
 #pragma once
 #include "q4e_couple.cuh"
 #include "q4e_mix5.cuh"
 namespace q4e {
 constexpr int QH_NB = 56, QH_W = 14, QH_T = 5, QH_G = 32, QH_CAP = 90;   // blocks, warps a block, tokens, rows a group (a lane a row), groups a block may take (5 tokens: 71)
-constexpr float QH_SLACK = 1.05f, QH_FAR = 500.f, QH_DRAFT = 0.25f;   // |x| from which on the half precision may overflow: every row is then computed exactly
+constexpr float QH_SLACK = 1.05f, QH_ABS = .05f, QH_FAR = 500.f, QH_DRAFT = 0.25f;   // QH_ABS: the sums' own rounding, in logits; QH_FAR: |x| from which on the half precision may overflow: every row is then computed exactly
 constexpr int QH_GR = 7;                                               // groups of eight blocks, each with its own copy of the words all blocks wait for
 struct QhWords { unsigned *lo, *mf, *tk; float* sum; unsigned zero; unsigned *mine, *peer; };      // lo [2][QH_GR][QH_T][QH_NB]: XNONE at first; mf [QH_NB]: launches made; tk: groups given out, 0; sum [QH_T]: 0; mine [2][QH_GR][QH_T]: the other
                                                                        // card's largest, which writes it there, XNONE at first; peer: that card's `mine`
+struct QhTop { unsigned long long* list; unsigned* cnt; int k, cap; float d; };   // TOP: list [QH_T][cap + 1]: L's bits << 32 | how many, then the words as q4e_top.cuh's keys, in no order (more than cap: the host asks for the logits); cnt [QH_T]: 0;
+                                                                                  // d: no word more than d below the row's best is wanted (infinite: all k are)
+__device__ __forceinline__ unsigned qh_two(float a, float b) { return (unsigned) __half_as_ushort(__float2half_rd(a)) << 16 | __half_as_ushort(__float2half_rd(b)); }   // two values rounded down in one word
+__device__ __forceinline__ float qh_half(unsigned w) { return __half2float(__ushort_as_half((unsigned short) w)); }
+constexpr int QH_TOPK = 2 * QH_NB;                                       // the most k (each card's k / 2-th favourite must exist)
 template <int BITS> constexpr int qh_chunks = 64 * BITS / 4;           // 16 bytes a row: 32 columns of 4 bits, 64 of 2
 
 // ---------------------------------------------------------------- the copy: a block a row, a thread 32 columns
 // P [group][chunk][row of 32][4 words]; se [row]: the scale, |w - copy|, the word's number (ids, null: the row)
 template <int BITS>
-__global__ void k_qh_pack(const uint8_t* W, int M, uint32_t* P, float4* se, const int* ids, int r0, int word) {   // from row r0 on; word: this row's (-1: by ids)
+__global__ void k_qh_pack(const uint8_t* W, int M, uint32_t* P, float4* se, const int* ids, int r0, int word, const float* cv) {   // from row r0 on; word: this row's (-1: by ids); cv [N]: the columns' sizes (null: 1)
     constexpr int CW = 128 / BITS, HALF = 1 << (BITS - 1);
     const int r = r0 + blockIdx.x, i = threadIdx.x;   // 64 threads
     __shared__ float acc[64];
@@ -46,14 +61,13 @@ __global__ void k_qh_pack(const uint8_t* W, int M, uint32_t* P, float4* se, cons
     const float sd = sqrtf(total(q) / N);
     float be = 1e30f, bs = 1.f;
     auto level = [&](float x, float s) { return min(2 * HALF - 1, max(0, (int) floorf(x / s) + HALF)); };
-    for (int t = 0; t < 24 && sd > 0.f; ++t) {
-        const float s = sd * (BITS == 4 ? .25f : .8f) * (1.f + .03f * t);
+    for (int t = 0; t < (sd > 0.f ? 24 : 1); ++t) {
+        const float s = sd > 0.f ? sd * (BITS == 4 ? .25f : .8f) * (1.f + .03f * t) : 1.f;
         float e = 0.f;
-        for (int l = 0; l < 32; ++l) { const float y = v[l] - s * ((float) level(v[l], s) - HALF + .5f); e += y * y; }
+        for (int l = 0; l < 32; ++l) { const float y = v[l] - s * ((float) level(v[l], s) - HALF + .5f); e += cv ? cv[32 * i + l] * y * y : y * y; }
         e = total(e);
         if (e < be) be = e, bs = s;
     }
-    if (!(sd > 0.f)) be = bs * bs * .25f * N;
     uint32_t o[4] = {0u, 0u, 0u, 0u};
     for (int l = 0; l < 32; ++l) {
         const int c = 32 * i + l, a = c & (CW - 1), u = a & (32 / BITS - 1);   // column of the chunk, of the word: the pair's halves are neighbours
@@ -132,14 +146,15 @@ struct QhShape {
     static constexpr size_t SM = LIST + RB * 2 + CAP * 2;   // (behind the list: which group lies in which place)
 };
 // P, se: the copy (NG groups); W: the file's rows, M of them; X [t][N]; out: k_w_head's (value, word) or k_d_head's (value, row, sum) a token; hx: x once more for need_logits (null: not)
-template <int TT, bool DRAFT, int DC = 2>
+template <int TT, bool DRAFT, bool TOP = false, int DC = 2>
 __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, const float4* se, const uint8_t* W, int M, int base, const float* X, float* out, float* hx, QhWords ws, unsigned long long* best,
-                                                         unsigned* done, const int* pos, const NoiseKey* nk) {
+                                                         unsigned* done, const int* pos, const NoiseKey* nk, QhTop tp) {
+    static_assert(!(DRAFT && TOP), "k_q_head: the draft head has no list");
     using S = QhShape<TT, DRAFT>;
     constexpr int BITS = DRAFT ? 2 : 4, CH = qh_chunks<BITS>, UN = CH / 2, NT = QH_W * 32, NX = TT * (N / 4), NI = (NX + NT - 1) / NT, KP = S::KP, RB = S::RB, WC = 32 / BITS, NP = WC / 2;
-    static_assert(TT <= QH_T && S::SM + 4 * qh_max(2 * QH_W * TT, 32 * TT) + 12 * TT + 16 <= BLK_SM, "k_q_head: more shared memory than a block may take");
+    static_assert(TT <= QH_T && S::SM + 4 * qh_max(2 * QH_W * TT, 32 * TT) + 16 * TT + 16 <= BLK_SM, "k_q_head: more shared memory than a block may take");
     extern __shared__ __align__(16) float xs[];
-    __shared__ float pool[qh_max(2 * QH_W * TT, 32 * TT)], nx[TT], x0[TT], lt[TT];   // pool: at first the squares and sums of x's sixteenths [2][token][16], later the warps' best values and rows
+    __shared__ float pool[qh_max(2 * QH_W * TT, 32 * TT)], nx[TT], x0[TT], lt[TT], fl[TT];   // pool: at first the squares and sums of x's sixteenths [2][token][16], later the warps' best values and rows; fl: TOP's floor for the winner
     float (*const sq)[16] = (float (*)[16]) pool, (*const mv)[TT] = (float (*)[TT]) pool;
     int (*const mi)[TT] = (int (*)[TT]) (pool + QH_W * TT);
     __shared__ unsigned left, slots;
@@ -153,16 +168,19 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
     unsigned* const lo = ws.lo + (size_t) (mh & 1u) * QH_GR * QH_T * QH_NB;
     const NoiseKey key = cp_key(nk);
     const int p0 = *pos;
+    const bool cut = key.temp > 0.f && key.cut > 0.f, early = !TOP && key.temp > 0.f && !(DRAFT && cut);   // early: the noise is in the first step already
 
     // ---- x as halves, its length and its sum
     auto group = [&](int g) { return (const int4*) P + (size_t) min(g, NG - 1) * CH * QH_G + lane; };
     int g = w * QH_NB + b, at = w;   // the warp's group and its place in the block; the first two are given, the others come from a counter of the card, drawn a group ahead
     int4 u[2][2];
-    float4 v[NI];
+    float4 v[NI], iv[DRAFT ? 1 : NI];   // iv: 1 / the columns' sizes, behind the M rows' se
+    float (*const sw)[16] = (float (*)[16]) ((char*) xs + S::U);   // the sixteenths' sums of x^2 / v (where pass 1 puts its bounds later)
 #pragma unroll
     for (int j = 0; j < NI; ++j) {
         const int e = min(tid + j * NT, NX - 1);
         v[j] = f4i(m2_ld4<0>(X + 4 * e));
+        if (!DRAFT) iv[j] = f4i(m2_ld4<0>(se + M + (e & 511)));
     }
     u[0][0] = m2_ld4<0>(group(g)), u[0][1] = m2_ld4<QH_G * 16>(group(g));
 #pragma unroll
@@ -176,6 +194,12 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
 #pragma unroll
         for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o), c += __shfl_xor_sync(0xffffffffu, c, o);
         if (lane == 0 && on) sq[e >> 9][(e >> 5) & 15] = a, sq[TT + (e >> 9)][(e >> 5) & 15] = c;
+        if constexpr (!DRAFT) {
+            float d = on ? v[j].x * v[j].x * iv[j].x + v[j].y * v[j].y * iv[j].y + v[j].z * v[j].z * iv[j].z + v[j].w * v[j].w * iv[j].w : 0.f;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            if (lane == 0 && on) sw[e >> 9][(e >> 5) & 15] = d;
+        }
     }
     __syncthreads();
     if (w < TT) {
@@ -183,7 +207,14 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
 #pragma unroll
         for (int o = 8; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o), c += __shfl_xor_sync(0xffffffffu, c, o);
         a = sqrtf(a);
-        if (lane == 0) nx[w] = a < QH_FAR ? a * QH_SLACK * (DRAFT ? QH_DRAFT : 1.f) : INFINITY, x0[w] = c * (BITS == 4 ? 7.5f : 1.5f);
+        float d = a;
+        if constexpr (!DRAFT) {
+            d = sw[w][lane & 15];
+#pragma unroll
+            for (int o = 8; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            d = sqrtf(d);
+        }
+        if (lane == 0) nx[w] = a < QH_FAR ? d * QH_SLACK * (DRAFT ? QH_DRAFT : 1.f) : INFINITY, x0[w] = c * (BITS == 4 ? 7.5f : 1.5f);
     }
     if (tid == 0) left = 0u, slots = 2 * QH_W;
     if (tid < S::CAP) gid[tid] = tid < QH_W && tid * QH_NB + b < NG ? tid * QH_NB + b : 0xFFFF;
@@ -248,9 +279,9 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
             for (int t = 0; t < TT; ++t) {
                 const float e = sr.y * nl[t];
                 float c = sr.x * fmaf(s[t], 131072.f, -xl[t]);
-                if (key.temp > 0.f) c += key.temp * gumbel(z[t], base + __float_as_int(sr.z));
+                if (early) c += key.temp * gumbel(z[t], base + __float_as_int(sr.z));
                 if (!(e < 1e30f)) c = 0.f;   // (out of range: everything is left over)
-                const float up = r >= M ? -INFINITY : DRAFT ? c : c + e + 1e-3f;
+                const float up = r >= M ? -INFINITY : DRAFT ? c : c + e + QH_ABS;
                 us[t * RB + ia] = __half_as_ushort(__float2half_ru(up));
                 if (r < M && c > lb[t]) lb[t] = c, li[t] = r;
             }
@@ -283,18 +314,36 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
             if (c2 > m || (c2 == m && i2 < r)) m = c2, r = i2;
         }
         m = qh_logit(W, min(r, M - 1), X + (size_t) w * N, lane);   // (all blocks have a row: the first group of block b)
-        if (key.temp > 0.f) m += key.temp * gumbel(noise_row(key, p0 + w + 1), base + (DRAFT ? __float_as_int(se[min(r, M - 1)].z) : r));
+        if (early) m += key.temp * gumbel(noise_row(key, p0 + w + 1), base + (DRAFT ? __float_as_int(se[min(r, M - 1)].z) : r));
         m -= .01f;
         if (lane < QH_GR) lo[(lane * QH_T + w) * QH_NB + b] = __float_as_uint(m);
         const uint4* const pl = (const uint4*) (lo + ((b >> 3) * QH_T + w) * QH_NB) + min(lane, QH_NB / 4 - 1);
         uint4 y[1];
         m5_poll(y, [&](uint4 (&q)[1]) { q[0] = m2_cv(pl); });
         const float4 f = as_f4(y[0]);
-        m = fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w));
+        float own = -INFINITY, top1 = -INFINITY;   // TOP: what k of this card's blocks reach; the largest
+        if constexpr (TOP) {
+            int n0 = 0, n1 = 0, n2 = 0, n3 = 0;   // how many of the card's 56 are as large as the lane's four (the lanes past the 14th hold the last four again)
+#pragma unroll 1
+            for (int j = 0; j < QH_NB / 4; ++j) {
+                const float a0 = __shfl_sync(0xffffffffu, f.x, j), a1 = __shfl_sync(0xffffffffu, f.y, j), a2 = __shfl_sync(0xffffffffu, f.z, j), a3 = __shfl_sync(0xffffffffu, f.w, j);
+                n0 += (a0 >= f.x) + (a1 >= f.x) + (a2 >= f.x) + (a3 >= f.x), n1 += (a0 >= f.y) + (a1 >= f.y) + (a2 >= f.y) + (a3 >= f.y);
+                n2 += (a0 >= f.z) + (a1 >= f.z) + (a2 >= f.z) + (a3 >= f.z), n3 += (a0 >= f.w) + (a1 >= f.w) + (a2 >= f.w) + (a3 >= f.w);
+            }
+            auto rank = [&](int r) {   // the r-th largest: the largest that r of them reach
+                float v = fmaxf(fmaxf(n0 >= r ? f.x : -INFINITY, n1 >= r ? f.y : -INFINITY), fmaxf(n2 >= r ? f.z : -INFINITY, n3 >= r ? f.w : -INFINITY));
 #pragma unroll
-        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+                for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+                return v;
+            };
+            m = rank((tp.k + 1) / 2), own = rank(tp.k), top1 = rank(1);
+        } else {
+            m = fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w));
+#pragma unroll
+            for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        }
         unsigned* const pm = ws.mine + ((mh & 1u) * QH_GR + (b >> 3)) * QH_T + w;
-        if ((b & 7) == 0 && lane == 0) ws.peer[((mh & 1u) * QH_GR + (b >> 3)) * QH_T + w] = __float_as_uint(m);
+        if ((b & 7) == 0 && lane == 0) ws.peer[((mh & 1u) * QH_GR + (b >> 3)) * QH_T + w] = TOP ? qh_two(m, top1) : __float_as_uint(m);
         unsigned q = m2_cv(pm);
 #pragma unroll 1
         for (unsigned n = 0; !__all_sync(0xffffffffu, q != XNONE); ++n) {
@@ -302,8 +351,10 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
             m2_pause(100u);
             q = m2_cv(pm);
         }
-        m = fmaxf(m, __uint_as_float(q));
-        if (lane == 0) lt[w] = m;
+        if (TOP) top1 = fmaxf(top1, qh_half(q & 0xFFFFu));
+        m = TOP ? fmaxf(fmaxf(fminf(m, qh_half(q >> 16)), own), top1 - tp.d) : fmaxf(m, __uint_as_float(q));
+        if (DRAFT && cut) m -= key.cut;   // (.. and down to here the words count)
+        if (lane == 0) lt[w] = m, fl[w] = TOP && cut ? top1 - key.cut : -INFINITY;
     }
     if (w < QH_T && (b & 7) == 0 && lane == 0) ws.mine[((~mh & 1u) * QH_GR + (b >> 3)) * QH_T + w] = XNONE;   // (between two of these launches the cards wait for each other's words many times)
     if (w < QH_T && lane < QH_GR) ws.lo[((size_t) (~mh & 1u) * QH_GR + lane) * QH_T * QH_NB + w * QH_NB + b] = XNONE;   // (the launch before has ended; it may have had more tokens)
@@ -331,7 +382,7 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
         const bool real = gg != 0xFFFF && gg * QH_G + (i & 31) < M;
         in = in && real;
         if (in) list[atomicAdd(&left, 1u)] = (unsigned short) i;
-        else if (DRAFT && real)
+        else if (DRAFT && real && !cut)
 #pragma unroll
             for (int t = 0; t < TT; ++t) rest[t] += __expf(c[t]);
     }
@@ -361,6 +412,12 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
 #pragma unroll
                 for (int t = 0; t < TT; ++t) {
                     float y = a[t];
+                    if constexpr (TOP) {
+                        if (!(y >= lb[t])) continue;
+                        const unsigned at = atomicAdd(tp.cnt + t, 1u), u = __float_as_uint(y);
+                        if (at < (unsigned) tp.cap) tp.list[(size_t) t * (tp.cap + 1) + 1 + at] = ((unsigned long long) (u >> 31 ? ~u : u | 0x80000000u) << 32) | (unsigned long long) (~(unsigned) id);
+                    }
+                    if (cut && !(y >= (DRAFT ? lb[t] : fl[t]))) continue;
                     if (key.temp > 0.f) y += key.temp * gumbel(z[t], id);
                     if (DRAFT) rest[t] += __expf(y - lb[t]);
                     if (y > bv[t] || (y == bv[t] && r < bi[t])) bv[t] = y, bi[t] = r;
@@ -407,9 +464,10 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
         if (tid < TT) {
             const unsigned long long k = __ldcg(best + tid);
             const unsigned kf = (unsigned) (k >> 32), f = kf >> 31 ? kf & 0x7FFFFFFFu : ~kf;
-            const float y = k ? __uint_as_float(f) : lt[tid];   // (no row left: the winner is the other card's, and lt a little under it)
+            const float y = k ? __uint_as_float(f) : TOP || (DRAFT && cut) ? -INFINITY : lt[tid];   // (no row left: the winner is the other card's, and lt a little under it)
+            if constexpr (TOP) tp.list[(size_t) tid * (tp.cap + 1)] = (unsigned long long) __float_as_uint(lt[tid]) << 32 | __ldcg(tp.cnt + tid), tp.cnt[tid] = 0u;
             const int ix = k ? (int) (0xFFFFFFFFu - (unsigned) k) : 0;
-            if (DRAFT) out[3 * tid] = y, out[3 * tid + 1] = __int_as_float(ix), out[3 * tid + 2] = __ldcg(ws.sum + tid) * __expf(lt[tid] - y), ws.sum[tid] = 0.f;
+            if (DRAFT) out[3 * tid] = y, out[3 * tid + 1] = __int_as_float(ix), out[3 * tid + 2] = k || !cut ? __ldcg(ws.sum + tid) * __expf(lt[tid] - y) : 0.f, ws.sum[tid] = 0.f;
             else out[2 * tid] = y, out[2 * tid + 1] = __int_as_float(base + ix);
             best[tid] = 0ull;
         }

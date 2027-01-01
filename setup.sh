@@ -558,6 +558,8 @@ if [ -f "$CFG" ]; then
   [ -z "$GPU" ] || [ "$GPU" = "$had" ] || say "WARNING: the kept run config names cards $had, not $GPU (--gpu); set \"gpu\" in it or delete it"
   if [ "$ENGINE" = q4e ] && [ "$P5000" = 0 ] && ! grep -qs '"auto_pin"' "$CFG"; then
     say "$CFG is from before 31 Dec 2026: its pictures are encoded on the CPU, and each new conversation reads its instructions again. For two P100 delete it and profile-one.json and run this again, or add the lines of docs/Q4E.md, \"Pictures\""
+  elif [ "$ENGINE" = q4e ] && [ "$P5000" = 0 ] && grep -qs '"Q4E_ON"' "$CFG" && ! grep -qs 'a3f' "$CFG"; then
+    say "$CFG is from before 1 Jan 2027: it works, and writes as it did then. For the faster writing delete it and profile-one.json and run this again, or change the lines of docs/Q4E.md, \"Faster again\""
   fi
 elif [ "$CHECK" = 1 ]; then
   todo "the run config $CFG"

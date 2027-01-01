@@ -32,7 +32,7 @@
   "--spec",
   "7",
   "--lookup",
-  "7",
+  "4",
   "--conversation-cache-mib",
   "0",
   "--vision"
@@ -47,9 +47,10 @@
   "Q4E_PF_GDNSIDE": "2",
   "Q4E_SELR": "2",
   "Q4E_PF_QSA2": "1",
-  "Q4E_ON": "qhead,rec,att1,joint,gdns,leap,leapflow@1-5,mix5,moez,solo,ehw,khead,dhead,kdense,kple,i2f@2-8,routerw,ehtwo,couple",
+  "Q4E_ON": "qhead,rec,att1,joint,gdns,leap,leapflow@1-5,mix5,moez,solo,ehw,khead,dhead,kdense,kple,i2f@2-8,routerw,ehtwo,couple,gidle,a3f,lidx,lline,qtop,mleap,mnoise",
   "Q4E_COUPLE": "1",
   "Q4E_DRAFT_RATE": "1",
+  "Q4E_DRAFT_DYN": "64",
   "Q4E_VIT": "{{MODELS}}/mmproj-F16.gguf"
  }
 }

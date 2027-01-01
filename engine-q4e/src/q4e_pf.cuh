@@ -2252,6 +2252,9 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
 // chains from 0, add.f32 of the slices from 0, mul / selp / sub / ex2 a head, l = fma(l, fo, lt fc), acc *= fo, acc = fma(e, v, acc)),
 // so the parts are the same bits (bench/mb_qsa2.cu: one tier, two tiers through kt, staged segments whole and gathered, G 1-4).
 // 16 KB of shared memory and <= 255 registers (sm_60: 252, no spills): four blocks an SM
+// RT (1 Jan 2027, k_pf_miss): kt.bt is the piece's own table, a block's slot in the card's cache or -1 - its place among the blocks staged
+// from host memory at kt.Kh / kt.Vh
+template <bool RT = false>
 __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                    const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
                                                    float* __restrict__ part, KvTier kt = KvTier{}, int seg0 = 0, int seg1 = 1 << 20,
@@ -2319,6 +2322,11 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
         Q4E_ASSERT(!Ks || (pos >= sg * QSA_SEG && pos < (sg + 1) * QSA_SEG), "q4e chk: k_pf_qsa2 token %d entry %d of %d position %d segment %d\n",
                    t, j0 + lane, n, pos, sg);
         Q4E_ASSERT(pos >= 0 && pos < (1 << 21), "q4e chk: k_pf_qsa2 position %d\n", pos);
+        if constexpr (RT) {
+            if (lane >= jn) return 0;   // (the padding: any row)
+            const int sl = kt.bt[pos >> 2];
+            return sl >= 0 ? sl * 4 + (pos & 3) : ~(~sl * 4 + (pos & 3));
+        }
         if (Ks) return (int) seg_row(smap, pos, sg);
         if (!kt.bt) return pos;
         const int sl = kt.bt[pos >> 2];
@@ -2501,7 +2509,7 @@ inline bool qsa2_on() {   // k_pf_qsa2 with Q4E_PF_QSA2=1, before Q4E_PF_QSAP (1
 template <class... A>
 inline void pf_qsa(dim3 grid, cudaStream_t st, A... a) {
     if (qsa2_on()) {
-        k_pf_qsa2<<<grid, 64, 0, st>>>(a...);
+        k_pf_qsa2<false><<<grid, 64, 0, st>>>(a...);
         return;
     }
     if (qsa_pf()) {

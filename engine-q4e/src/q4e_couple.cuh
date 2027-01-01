@@ -2,6 +2,7 @@
 //   k_w_head_n   k_w_head: the same logits; the winner is that of l + T G, G the noise of (this token's place, the word). Temperature 0: k_w_head's winner
 //   k_d_head_n   k_d_head: the draft is the winner of l + T G with the SAME noise, and its probability that of the noisy logits (the gate asks how far the winner is ahead of the
 //                others, and with one noise for both layers that is what decides whether they agree)
+// ROWS (Q4E_ON=mnoise, 1 Jan 2027): a window of several conversations: pos is null and nk a table with a NoiseRow for each of its rows (MTab::nz), each with its own reply's temperature and key
 // The eight lanes of a row all hold its sums (the last shuffles add the same numbers), so lane t of the eight looks after token t: one noise a lane instead of T one after another
 #pragma once
 #include "q4e_chain.cuh"
@@ -18,11 +19,16 @@ __device__ __forceinline__ float cp_mine(const float (&a)[TT], int tl) {   // a[
 __device__ __forceinline__ NoiseKey cp_key(const NoiseKey* nk) {
     const uint4 q = *(const uint4*) nk;
     NoiseKey k;
-    k.temp = __uint_as_float(q.x), k.k0 = q.y, k.k1 = q.z, k.pad = 0;
+    k.temp = __uint_as_float(q.x), k.k0 = q.y, k.k1 = q.z, k.cut = __uint_as_float(q.w);
     return k;
 }
+template <bool ROWS>
+__device__ __forceinline__ void cp_load(const int* pos, const NoiseKey* nk, int t, NoiseKey& key, int& p0, NoiseRow& z) {
+    if constexpr (ROWS) z = ((const NoiseRow*) nk)[t];
+    else key = cp_key(nk), p0 = *pos;
+}
 // k_w_head's arguments, then pos: the place of the window's first token, nk: the reply's noise
-template <int TT, int WPB = 20, int DC = 2, bool ROLL = true>
+template <int TT, int WPB = 20, int DC = 2, bool ROLL = true, bool ROWS = false>
 __global__ void __launch_bounds__(WPB * 32) k_w_head_n(const uint8_t* W, const float* __restrict__ X, int ldx, float* __restrict__ Y, int ldy, int M, int base,
                                                        float* __restrict__ out, unsigned long long* best, unsigned* done, const int* pos, const NoiseKey* nk) {
     constexpr int KP = (N / 64) * 68, NT = WPB * 32, NX = TT * (N / 4), NI = (NX + NT - 1) / NT;
@@ -32,8 +38,10 @@ __global__ void __launch_bounds__(WPB * 32) k_w_head_n(const uint8_t* W, const f
     __shared__ int mi[WPB][TT];
     __shared__ bool last;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, t0 = blockIdx.y * TT, tl = lane & 7;
-    const NoiseKey key = cp_key(nk);
-    const int p0 = *pos;
+    NoiseKey key;
+    NoiseRow z;
+    int p0;
+    cp_load<ROWS>(pos, nk, t0 + tl, key, p0, z);
     X += (size_t) t0 * ldx, Y += (size_t) (t0 + tl) * ldy;
     {
         float4 v[NI];
@@ -48,7 +56,7 @@ __global__ void __launch_bounds__(WPB * 32) k_w_head_n(const uint8_t* W, const f
             if (e < NX) *(float4*) (xs + (e >> 9) * KP + 68 * (4 * (c4 >> 6) + 2 * ((c4 >> 5) & 1) + ((c4 >> 3) & 1)) + 32 * ((c4 >> 4) & 1) + 4 * (c4 & 7)) = v[j];
         }
     }
-    const NoiseRow z = noise_row(key, p0 + t0 + tl + 1);
+    if constexpr (!ROWS) z = noise_row(key, p0 + t0 + tl + 1);
     __syncthreads();
     float bv = -INFINITY;
     int bi = 0;
@@ -93,7 +101,7 @@ __global__ void __launch_bounds__(WPB * 32) k_w_head_n(const uint8_t* W, const f
 }
 // k_d_head's arguments, then ids: the words of this card's rows of the draft list, pos and nk as above. A warp takes at most CP_TURNS x 4 rows (their words wait in two registers a lane)
 constexpr int CP_TURNS = 16;
-template <int TT, int WPB = 20, int DC = 2, bool ROLL = true>
+template <int TT, int WPB = 20, int DC = 2, bool ROLL = true, bool ROWS = false>
 __global__ void __launch_bounds__(WPB * 32) k_d_head_n(const uint8_t* W, const float* __restrict__ X, int ldx, int M, float* __restrict__ out, float* tab, unsigned* done,
                                                        const int* __restrict__ ids, const int* pos, const NoiseKey* nk) {
     constexpr int KP = (N / 64) * 68, NT = WPB * 32, NX = TT * (N / 4), NI = (NX + NT - 1) / NT;
@@ -105,8 +113,10 @@ __global__ void __launch_bounds__(WPB * 32) k_d_head_n(const uint8_t* W, const f
     __shared__ bool last;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, t0 = blockIdx.y * TT, tl = lane & 7, rs = lane >> 3;
     const int g0 = blockIdx.x * WPB + w, step = gridDim.x * WPB;
-    const NoiseKey key = cp_key(nk);
-    const int p0 = *pos;
+    NoiseKey key;
+    NoiseRow z;
+    int p0;
+    cp_load<ROWS>(pos, nk, t0 + tl, key, p0, z);
     int word[CP_TURNS / 8];   // lane (row rs, k): the words of the rows rs of the warp's turns k, 8 + k, ..
 #pragma unroll
     for (int j = 0; j < CP_TURNS / 8; ++j) word[j] = ids[min(4 * (g0 + (tl + 8 * j) * step) + rs, M - 1)];
@@ -124,7 +134,7 @@ __global__ void __launch_bounds__(WPB * 32) k_d_head_n(const uint8_t* W, const f
             if (e < NX) *(float4*) (xs + (e >> 9) * KP + 68 * (4 * (c4 >> 6) + 2 * ((c4 >> 5) & 1) + ((c4 >> 3) & 1)) + 32 * ((c4 >> 4) & 1) + 4 * (c4 & 7)) = v[j];
         }
     }
-    const NoiseRow z = noise_row(key, p0 + t0 + tl + 1);
+    if constexpr (!ROWS) z = noise_row(key, p0 + t0 + tl + 1);
     __syncthreads();
     float bv = DH_NONE, bs = 0.f;
     int bi = 0x7FFFFFFF, turn = 0;

@@ -1790,6 +1790,7 @@ struct MTab {
     int r0, p0;            // engine slot 0's rows (0: not in the window), its first position: its two tiers' kernels
     int slot[TMAX], o[TMAX], r[TMAX], b[TMAX], pos[TMAX];   // entry e: its slot, first row, rows, first snapshot row, first position
     int re[TMAX];          // row t's entry
+    unsigned nz[TMAX][3];  // (Q4E_ON=mnoise, 1 Jan 2027) row t's noise, a NoiseRow (q4e_noise.hpp; temperature 0: none)
 };
 // ---- K/V in two tiers (5 Dec, long contexts): every position's K and V (f16, this card's head) in mapped host memory, and on the card
 // a cache of blocks of 4 positions. bt [(npos + 3) / 4]: a block's slot in the cache (-1: host memory only, -2: being filled), own
