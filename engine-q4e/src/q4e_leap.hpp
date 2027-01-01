@@ -39,13 +39,17 @@ struct AttCall {
     const void* mt = nullptr;  // windows of several conversations: their layout on the card (MTab), where each row's position is
 };
 bool leap_att_out(int T, const AttCall& a, cudaStream_t st);
+#ifndef Q4E_V100
+#define Q4E_V100 0
+#endif
+constexpr int MOEZ_WORDS = Q4E_V100 ? 136 : 64;   // q4e_moe_z.cuh's mf words (MZ_BASE + 8)
 // the experts' gate | up and down in one launch (windows of 1 .. 8), the types as q4e.cu has them (T_Q4_K, T_Q5_K, T_Q6_KX); sms: the card's
 struct MoeCall {
     int gu_type, d_type; const uint8_t *G, *U, *Dw; const int* sel; const float *wsel, *x; float *h, *y; const int8_t* shq; const void* shd; const float *shh, *gs; int gstride;
     unsigned *cnt, *mb;
     float* hx; unsigned* mf;   // without a meeting: h's two buffers, all XNONE at first, and the blocks' launch counters (null: h and mb with a meeting)
     bool merge;                // an expert that several tokens have picked is read once (k_moe_m; windows of 2 to 8 tokens; needs hx)
-    float* hz; unsigned* mz;   // q4e_moe_z.cuh's own words (its h as hx; 64 words, 0 at first; null: not that launch)
+    float* hz; unsigned* mz;   // q4e_moe_z.cuh's own words (its h as hx; MOEZ_WORDS words, 0 at first; null: not that launch)
 };
 bool leap_moe(int T, const MoeCall& m, int sms, cudaStream_t st);
 }  // namespace q4e

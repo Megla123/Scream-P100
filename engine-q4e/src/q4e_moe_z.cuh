@@ -12,7 +12,11 @@
 //     Flags in shared memory say what is there. One token (TS 1): the row warps, who have nothing else to do then, stage h.
 #pragma once
 #include "q4e_moe_y.cuh"
+#ifndef Q4E_V100
+#define Q4E_V100 0
+#endif
 namespace q4e {
+constexpr int MZ_BASE = Q4E_V100 ? 128 : 56;   // max SM blocks for k_moe_z's per-block counters; group counters sit at MZ_BASE..MZ_BASE+5
 struct MoezPlan { int T0, NB0; };   // the first group's tokens and blocks
 inline MoezPlan moez_plan(int T, int blocks) {
     MoezPlan p; p.T0 = T <= 4 ? T : (T + 1) / 2, p.NB0 = T <= 4 ? blocks : (blocks * p.T0 + T / 2) / T;
@@ -129,7 +133,7 @@ __global__ void __launch_bounds__((RW + 1) * 32) k_moe_z(const uint8_t* G, const
         const int e = (int) m5_ld1<0>(sel + 8 * t0 + l8);
         const uint32_t a = m5_ld1<0>(wsel + 8 * t0 + l8), c = m5_ld1<0>(gs + (size_t) (t0 + min(lane, Tg - 1)) * gstride);
         const unsigned m0 = m5_ld1<0>(mf + bk);
-        const uint2 bs = m2_ld2<0>(mf + 58 + 2 * gp);
+        const uint2 bs = m2_ld2<0>(mf + MZ_BASE + 2 + 2 * gp);
         if (lane < 4) fs[lane] = 0, fh[lane] = 0;
         cur[lane] = lane < RW ? 0 : GU;
         if (lane == 0) nst = 0, fp = 0;
@@ -169,11 +173,11 @@ __global__ void __launch_bounds__((RW + 1) * 32) k_moe_z(const uint8_t* G, const
 #pragma unroll
             for (int k = 0; k < 3; ++k) {
                 const int i = bk * 74 + lane + 32 * k;
-                if (lane + 32 * k < 74 && i < LEAP_T * N / 4) ((uint4*) (h + (m0 & 1u ? (size_t) LEAP_T * N : 0)))[i] = make_uint4(XNONE, XNONE, XNONE, XNONE);
+                if (lane + 32 * k < 74 && i < LEAP_T * N / 4) q4e_stcg_u4(((uint4*) (h + (m0 & 1u ? (size_t) LEAP_T * N : 0))) + i, make_uint4(XNONE, XNONE, XNONE, XNONE));
             }
             if (lane == 0) mf[bk] = m0 + 1u;
-            if (lane == 0 && b == 0) mf[58 + 2 * gp + (m0 & 1u ? 0 : 1)] = ((m0 & 1u ? bs.y : bs.x) + (unsigned) (ALL - FIX)) & 0x7FFFFFFFu;   // where the counter will stand then
-            if (lane == 0 && b == 0 && !gp && pn.NB0 == (int) gridDim.x) mf[60 + (m0 & 1u ? 0 : 1)] = m2_cv(mf + 60 + (m0 & 1u));   // one group: the other one's counter stays where it is
+            if (lane == 0 && b == 0) mf[MZ_BASE + 2 + 2 * gp + (m0 & 1u ? 0 : 1)] = ((m0 & 1u ? bs.y : bs.x) + (unsigned) (ALL - FIX)) & 0x7FFFFFFFu;   // where the counter will stand then
+            if (lane == 0 && b == 0 && !gp && pn.NB0 == (int) gridDim.x) mf[MZ_BASE + 4 + (m0 & 1u ? 0 : 1)] = m2_cv(mf + MZ_BASE + 4 + (m0 & 1u));   // one group: the other one's counter stays where it is
         }
         {
             int4 v[8];
@@ -230,7 +234,7 @@ __global__ void __launch_bounds__((RW + 1) * 32) k_moe_z(const uint8_t* G, const
     int n = b * RW + w, id = gid(n);   // the item in hand
     int e8 = (int) m5_ld1<0>(sel + 8 * (t0 + (id >> 11)) + (lane & 7));
     const unsigned m0 = m5_ld1<0>(mf + bk);
-    const uint2 bs = m2_ld2<0>(mf + 58 + 2 * gp);
+    const uint2 bs = m2_ld2<0>(mf + MZ_BASE + 2 + 2 * gp);
     int4 v4[TS];
 #pragma unroll
     for (int t = 0; t < TS; ++t) v4[t] = m2_ld4<0>(x + (size_t) (t0 + min(t, Tg - 1)) * N + 4 * min(tid, 511));
@@ -268,7 +272,7 @@ __global__ void __launch_bounds__((RW + 1) * 32) k_moe_z(const uint8_t* G, const
         for (int t = 0; t < TS; ++t) put_x(min(t, Tg - 1), tid, v4[t]);
     Q4E_ST(13);
     const unsigned base = m0 & 1u ? bs.y : bs.x;
-    unsigned* const cnt = mf + 56 + gp;
+    unsigned* const cnt = mf + MZ_BASE + gp;
     const unsigned from = base - (unsigned) FIX;   // ticket k: item FIX + k - from. The second item: as if it had been drawn
     unsigned tk = from + (unsigned) n;
     auto next = [&](uint32_t f) {   // the item drawn one item ago; and (if that is one) a ticket for the one behind it, in front of the loads that come now. f: 0, there when all of the warp's loads are
@@ -352,7 +356,7 @@ __global__ void __launch_bounds__((RW + 1) * 32) k_moe_z(const uint8_t* G, const
         v += __shfl_xor_sync(0xffffffffu, v, 2);
         v += __shfl_xor_sync(0xffffffffu, v, 1);
         const float o = __shfl_xor_sync(0xffffffffu, v, 16), r = my_silu(v) * o;
-        if (lane == 0) hn[now] = r;
+        if (lane == 0) q4e_stcg_f32(hn + now, r);
 #ifdef Q4E_STAMP
         if (first) Q4E_ST(6);
 #endif

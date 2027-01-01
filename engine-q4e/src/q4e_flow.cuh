@@ -43,7 +43,7 @@ struct FlowTail {
             const float f = (pm + __uint_as_float(th)) * 2.f;
 #pragma unroll
             for (int g = 0; g < HC; ++g) res[(size_t) t * D + g * N + col] = fmaf(f, gsh[t * HC + g], r[g]);
-            xin[(size_t) t * N + col] = XNONE;
+            q4e_stcg_u32(xin + (size_t) t * N + col, XNONE);
         }
     }
 };
@@ -80,7 +80,7 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
 #pragma unroll
         for (int j = 0; j < NI; ++j) {
             const int e = tid + j * NT, t = p0 + (e >> 9);
-            if (j >= j0 && e < NX && t < TT) th[j] = __ldcv((const uint4*) (xin + (size_t) t * N) + (e & 511));
+            if (j >= j0 && e < NX && t < TT) th[j] = q4e_ldcv_u4((const uint4*) (xin + (size_t) t * N) + (e & 511));
         }
     };
     auto ask = [&](int p0, bool r_, bool p_) {   // the residual's, this card's
@@ -92,8 +92,13 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
         }
     };
     if (own)
+#if defined(Q4E_V100) && Q4E_V100
+#pragma unroll
+        for (int t = 0; t < TT; ++t) q4e_stcg_u32((unsigned*) mixed + t * N + ic, XNONE);
+#else
 #pragma unroll
         for (int t = 0; t < TT; ++t) ((volatile unsigned*) mixed)[t * N + ic] = XNONE;
+#endif
     ask(0, true, true);
     unsigned uc[TT];   // mixed's words read back: they are XNONE in the L2 before this block sends anything to lip
     auto back = [&] {
@@ -125,14 +130,14 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
 #pragma unroll
         for (int j = 0; j < 4; ++j) wa[j] = p[32 * j];
     }
-    if (!SENT && pq < TT * (N / 32)) xout[32 * pq + lane] = ps;
+    if (!SENT && pq < TT * (N / 32)) q4e_stwt_f32(xout + 32 * pq + lane, ps);
     if (tid < TT * HC) gsh[tid] = sigm(ig);
     if constexpr (WS)
         if (tid < N / 4) ((float4*) ws)[tid] = nv[0];
     Q4E_ST(1);
     if (w == JW - 1)   // one warp looks out for the first of the other card's words, 32 of them far apart; the block asks for all of them when there is something to get
 #pragma unroll 1
-        for (unsigned n = 0; !__any_sync(0xffffffffu, come(__ldcv(xin + lane * (TT * (N / 32))))); ++n)
+        for (unsigned n = 0; !__any_sync(0xffffffffu, come(q4e_ldcv_u32(xin + lane * (TT * (N / 32))))); ++n)
             if (n == FLOW_TRIES) __trap();
     __syncthreads();   // the gates, the norm's weights
     Q4E_ST(2);
@@ -184,7 +189,7 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
             if (in && (lane & 7) == 0) {
                 const float q = rsqrtf(a / N + eps);
                 rsq[t * HC + s] = q;
-                if (blockIdx.x == 0) rsm[t * HC + s] = __float_as_uint(q);
+                if (blockIdx.x == 0) q4e_stcg_u32(rsm + t * HC + s, __float_as_uint(q));
             }
         }
     };
@@ -263,7 +268,7 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
         if (lane == 0 && r < M)
 #pragma unroll
             for (int t = 0; t < TP; ++t)
-                if (p0 + t < TT) lip[((p0 + t) * LH + r) * HC + s] = __float_as_uint(0.f + 1.f * (1.f / HC) * a[t]);
+                if (p0 + t < TT) q4e_stcg_u32(lip + ((p0 + t) * LH + r) * HC + s, __float_as_uint(0.f + 1.f * (1.f / HC) * a[t]));
         if (p0 + TP < TT) __syncthreads();   // every warp has read this pass's x
     }
 
@@ -278,10 +283,10 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
         for (int j = 0; j < NL; ++j) {
             const int e = tid + j * NT;
             u4[j] = make_uint4(0u, 0u, 0u, 0u);
-            if (e < NLO) u4[j] = __ldcv((const uint4*) lip + (e >> 8) * LH + (e & 255));
+            if (e < NLO) u4[j] = q4e_ldcv_u4((const uint4*) lip + (e >> 8) * LH + (e & 255));
         }
-        if (inj) ui = __ldcv((const uint4*) lip + (tid / HC) * LH + LR + tid % HC);
-        if (nrm) un = __ldcv(rsm + tid);
+        if (inj) ui = q4e_ldcv_u4((const uint4*) lip + (tid / HC) * LH + LR + tid % HC);
+        if (nrm) un = q4e_ldcv_u32(rsm + tid);
     };
     parts();
     float r1[TT], p1[TT], rn[TT], wc = 0.f;
@@ -365,7 +370,7 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
         }
     if (own)
 #pragma unroll
-        for (int t = 0; t < TT; ++t) mixed[t * N + ic] = m[t] * (1.f / HC);
+        for (int t = 0; t < TT; ++t) q4e_stcg_f32(mixed + t * N + ic, m[t] * (1.f / HC));
 
     Q4E_ST(11);
 
@@ -377,10 +382,10 @@ __device__ __forceinline__ void flow_run(float* res, const float* nw, float eps,
         tail.done(res, xin, gsh);
         if (lane == 0 && r < M)
 #pragma unroll
-            for (int t = 0; t < TT; ++t) lip[(t * LH + r) * HC + s] = XNONE;
+            for (int t = 0; t < TT; ++t) q4e_stcg_u32(lip + (t * LH + r) * HC + s, XNONE);
         if (blockIdx.x == 0 && tid < TP * 8 && (tid & 7) == 0)   // (the threads that wrote them)
 #pragma unroll
-            for (int t = tid >> 3; t < TT; t += TP) rsm[t * HC + s] = XNONE;
+            for (int t = tid >> 3; t < TT; t += TP) q4e_stcg_u32(rsm + t * HC + s, XNONE);
     });
 }
 template <int TT, class NX, bool SENT = false, int DC = -1>

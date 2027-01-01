@@ -80,6 +80,9 @@ bool leap_dense(int T, const JointCall& j, const DenseNext& n, cudaStream_t st) 
     });
 }
 bool leap_route(int T, const JointCall& j, const RouteNext& n, cudaStream_t st) {
+#if defined(Q4E_V100) && Q4E_V100
+    if (!j.xout && (!j.mix5 || T > MIX5_T)) return false;
+#endif
     return with_rows(T, [&](auto t) {
         constexpr int TT = decltype(t)::value;
         const lk::NextRouteArgs a{n.W, n.q, (const __half*) n.d, n.gate, n.gstride, n.lg, n.sel, n.wsel, n.hsh};
@@ -119,7 +122,11 @@ bool leap_gdn_out(int T, const GdnCall& g, cudaStream_t st) {
         constexpr int TT = decltype(t)::value;
         auto run = [&](auto put) {
             constexpr bool PUT = decltype(put)::value;
+#if defined(Q4E_V100) && Q4E_V100
+            if constexpr (TT > 1 && TT <= lk::RC_T)
+#else
             if constexpr (PUT && TT > 1 && TT <= lk::RC_T)
+#endif
                 if (g.oc) {
                     lk::k_w_rec<TT><<<lk::GO_BLOCKS, lk::RC_W * 32, lk::REC_SM<TT>, st>>>(g.qkvz, g.cw, g.cst, g.csnap, g.S, g.dt_bias, g.ssm_a, g.nw, g.oc, g.eps, g.snap, g.psnap, g.xw, g.xn, g.q,
                                                                                           (const __half*) g.d, g.Y, g.ldy, g.xout, g.gr, 0u);
@@ -152,23 +159,26 @@ bool leap_att_out(int T, const AttCall& a, cudaStream_t st) {
         else run(std::false_type{});
     });
 }
+static_assert(MOEZ_WORDS == lk::MZ_BASE + 8, "q4e_leap.hpp: MOEZ_WORDS mismatch");
 bool leap_moe(int T, const MoeCall& m, int sms, cudaStream_t st) {
     if (T < 1 || T > 8 || sms < T) return false;
     auto run = [&](auto g, auto d) {
         constexpr int TG = decltype(g)::value, TD = decltype(d)::value;
-        if (m.hz && sms == 56) {
+        if (m.hz && sms >= 56 && sms <= lk::MZ_BASE) {
             const lk::MoezPlan p = lk::moez_plan(T, sms);
             with_rows(p.T0, [&](auto t) {
                 constexpr int TS = decltype(t)::value;
                 if constexpr (TS <= 4)
                     lk::k_moe_z<TG, TD, TS><<<sms, 17 * 32, lk::moez_sm(p), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hz, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, p, 0u, m.mz);
             });
-        } else if (m.merge && m.hx && T > 1 && sms >= lk::LEAP_T * lk::N / 512 && sms <= 56)
-            lk::k_moe_m<TG, TD><<<sms, 512, lk::moem_sm(T), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T),
-                                                                  lk::moem_n0(T), lk::moem_nb0(T, sms), m.cnt, m.mf);
-        else if (m.hx && sms >= lk::LEAP_T * lk::N / 512 && sms <= 64)
-            lk::k_moe_x<TG, TD, true, true><<<sms, 512, 0, st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T), m.cnt, m.mf);
-        else
+        } else if (m.merge && m.hx && T > 1 && sms >= lk::LEAP_T * lk::N / 512) {
+            const int nb = std::min(sms, 56);
+            lk::k_moe_m<TG, TD><<<nb, 512, lk::moem_sm(T), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T),
+                                                                 lk::moem_n0(T), lk::moem_nb0(T, nb), m.cnt, m.mf);
+        } else if (m.hx && sms >= lk::LEAP_T * lk::N / 512) {
+            const int nb = std::min(sms, 64);
+            lk::k_moe_x<TG, TD, true, true><<<nb, 512, 0, st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T), m.cnt, m.mf);
+        } else
             lk::k_moe_x<TG, TD, true, false><<<sms, 512, 0, st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.h, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T), m.cnt, m.mb);
     };
     const std::integral_constant<int, lk::T_Q4_K> g4{};

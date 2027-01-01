@@ -42,13 +42,17 @@
 #ifndef Q4E_P5000
 #define Q4E_P5000 0
 #endif
+// 1 in the Tesla V100 build (engine-q4e/build.sh --v100, sm_70): HMMA.884 Tensor Core prefill + 80-SM decode
+#ifndef Q4E_V100
+#define Q4E_V100 0
+#endif
 // 1 on sm_61 unless the comparison build asks for the P100's f16 path: the prompt products and tiles follow it. Titan Xp has
-// its own f32 prompt path (Q4E_TITAN, build.sh ARCH=sm_61): the two are never on together.
+// its own f32 prompt path (Q4E_TITAN, build.sh ARCH=sm_61): the two are never on together. Volta (sm_70) has fast FP16 + Tensor Cores.
 #ifndef Q4E_F32
 #if defined(Q4E_TITAN)
 #define Q4E_F32 0
 #else
-#define Q4E_F32 (Q4E_ARCH >= 61 && !Q4E_F16)
+#define Q4E_F32 (Q4E_ARCH == 61 && !Q4E_F16)
 #endif
 #endif
 
@@ -1647,8 +1651,8 @@ void load_card(Card& k, const GgufMin& g) {
     CK(cudaMemset(k.m_mf, 0, 64 * 4));
     CK(cudaMalloc(&k.m_hz, (size_t) 2 * 8 * N * 4));
     CK(cudaMemset(k.m_hz, 0xff, (size_t) 2 * 8 * N * 4));
-    CK(cudaMalloc(&k.m_mz, 64 * 4));
-    CK(cudaMemset(k.m_mz, 0, 64 * 4));
+    CK(cudaMalloc(&k.m_mz, MOEZ_WORDS * 4));
+    CK(cudaMemset(k.m_mz, 0, MOEZ_WORDS * 4));
     CK(cudaMalloc(&k.d_dtab, (TMAX * DH_BLOCKS * 4 + 32) * 4));
     CK(cudaMemset(k.d_dtab, 0, (TMAX * DH_BLOCKS * 4 + 32) * 4));
     CK(cudaMalloc(&k.d_hmc, 128));
@@ -3194,10 +3198,10 @@ struct Engine {
                         const size_t sm = (size_t) TN * (N + N / 8) * 4;
                         k_w_dense<TN, WPB, RPW, false, dc_of(TN), true><<<g, WPB * 32, sm, kc.st>>>(m.q8, m.q8d, X, ldx, Y, ldy, m.nrows, nullptr);
                     };
-                    // warps a block so that the rows come out in whole turns on 56 SMs: the output matrices' 2,048 (one turn), the attention's 4,608 (two), the
-                    // recurrence's 6,176 (two)
-                    if (m.nrows <= 56 * 38) go(std::integral_constant<int, 19>{});
-                    else if (m.nrows <= 56 * 84) go(std::integral_constant<int, 21>{});
+                    // warps a block so that the rows come out in whole turns on nsm() SMs: the output matrices' 2,048 (one turn), the attention's 4,608, the
+                    // recurrence's 6,176
+                    if (m.nrows <= nsm() * 38) go(std::integral_constant<int, 19>{});
+                    else if (m.nrows <= nsm() * 84) go(std::integral_constant<int, 21>{});
                     else go(std::integral_constant<int, 28>{});
                 }
             });
@@ -3417,7 +3421,11 @@ struct Engine {
     static bool flow() { return on("leapflow"); }
     // Q4E_ON=solo (28 Dec, with mix5): the mixers without an exchange in front of them (the first layer's, the one behind PLE, the draft layer's first) and the two in front of a head in
     // k_w_mix5 as well, and the draft layer's last exchange in its mixer's launch
-    static bool solo_on(const Card& kc) { return s_T >= 1 && s_T <= MIX5_T && (!s_multi || on("mleap")) && on("solo") && on("mix5") && flow() && leap("leapin") && joint_on(kc) && kc.f_none && nsm() == 56; }
+#if defined(Q4E_V100) && Q4E_V100
+    static bool solo_on(const Card& kc) { return s_T >= 1 && s_T <= MIX5_T && (!s_multi || on("mleap")) && on("solo") && on("mix5") && flow() && leap("leapin") && (joint_on(kc) || (!kc.x_fw && !skip("hc"))) && kc.f_none && nsm() >= 56; }
+#else
+    static bool solo_on(const Card& kc) { return s_T >= 1 && s_T <= MIX5_T && (!s_multi || on("mleap")) && on("solo") && on("mix5") && flow() && leap("leapin") && joint_on(kc) && kc.f_none && nsm() >= 56; }
+#endif
     static inline bool s_rot[2] = {false, false}, s_lrot[2] = {false, false};    // the graph being made has made its rotations (k_w_rot; k_l_rot)
     static inline bool s_sent[2] = {false, false};   // the coming joint launch finds its card's rows sent on already
     static void w_exchange_combine(const Card& kc, const Mat* next = nullptr, bool mixer_next = false) {
@@ -3556,12 +3564,22 @@ struct Engine {
         }
         const bool cb = s_cb;
         s_cb = false;
+#if defined(Q4E_V100) && Q4E_V100
+        if (solo_on(kc) && !cb && di.q8 && up.q8) {
+            const JointCall j{kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed, kc.f_none, nullptr, (unsigned*) kc.f_none, kc.c, kc.d_jb, false,
+                              kc.f_lip, kc.f_rsm, kc.f_mix5};
+            if (dn && leap_dense(s_T, j, *dn, kc.st)) return true;
+            if (rn && leap("leaprt") && leap_route(s_T, j, *rn, kc.st)) return true;
+            if (!rn && leap_mix(s_T, j, kc.st)) return false;
+        }
+#else
         if (solo_on(kc) && !cb && !rn && di.q8 && up.q8) {
             const JointCall j{kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed, kc.f_none, nullptr, (unsigned*) kc.f_none, kc.c, kc.d_jb, false,
                               kc.f_lip, kc.f_rsm, kc.f_mix5};
             if (dn && leap_dense(s_T, j, *dn, kc.st)) return true;
             if (leap_mix(s_T, j, kc.st)) return false;
         }
+#endif
         // Q4E_ON=hcm (28 Dec, 404 Engine; the same bits): both halves in one launch, 52 blocks of 20 rows, an SM each. hcm2: its loops unrolled and up's
         // rows asked for earlier (tools/sim: 1 - 2 us a mixer less)
         if (s_T && s_T <= TS && !cb && (on("hcm") || on("hcm2")) && di.q8 && up.q8 && di.nrows <= 260 && nsm() >= 13 * HC) {
@@ -3955,9 +3973,14 @@ struct Engine {
                 bool out_done = false;   // Q4E_ON=leapout: k_w_gdn_out, the rows sent on when the joint launch comes next (leapput)
                 if (gdnf && !skip("gdn") && !skip("moe") && gdn_log(kc) && leap("leapout") && L.ssm_out.q8 && L.ssm_out.nrows == N && L.ssm_out.ncols == N && nsm() >= 56) {
                     const bool put = joint_on(kc) && leap("leapput");
+#if defined(Q4E_V100) && Q4E_V100
+                    const bool rec_ok = on("rec") && s_T >= 2 && s_T <= 5 && flow() && (put || !kc.x_fw);
+#else
+                    const bool rec_ok = on("rec") && s_T >= 2 && s_T <= 5 && put && flow();
+#endif
                     const GdnCall g{kc.w_qkvz, L.conv_w, L.conv_st, L.snapC, stS, L.dt_bias, L.ssm_a, L.ssm_norm, kc.w_go, EPS, stN, kc.d_snap, kc.g_xw, kc.g_xn, L.ssm_out.q8,
                                     L.ssm_out.q8d, kc.w_part, N, put ? kc.x_fw + (size_t) (s_part % XR) * TMAX * N : nullptr, kc.d_gb, flow() ? kc.g_ox : nullptr,
-                                    kc.g_gf, on("rec") && s_T >= 2 && s_T <= 5 && put && flow() ? kc.g_or : nullptr, kc.g_gr};
+                                    kc.g_gf, rec_ok ? kc.g_or : nullptr, kc.g_gr};
                     s_nrec += g.oc != nullptr;
                     out_done = leap_gdn_out(s_T, g, kc.st);
                     if (out_done) s_sent[kc.c] = put;
@@ -6103,7 +6126,7 @@ struct Engine {
         s_rot[kc.c] = s_lrot[kc.c] = false;
         k_mtp_in<<<dim3(HC + 1, tg()), 256, 0, kc.st>>>(kc.m_e, kc.m_h, kc.enorm, kc.hnorm, kc.m_x, EPS, kc.d_T, one || two ? 1 : 0);
         // Q4E_ON=ehw (28 Dec, q4e_eh.cuh; the same bits): the four streams' common half once, all rows in one wave (3 rows: 182 -> 43 us)
-        const bool ehw = (one || two) && kc.eh.q8 && kc.eh.nrows == N && kc.eh.ncols == 2 * N && nsm() == 56 && on("ehw") && leap_eh(s_T, kc.eh.q8, kc.eh.q8d, kc.m_x, kc.w_res, kc.st);
+        const bool ehw = (one || two) && kc.eh.q8 && kc.eh.nrows == N && kc.eh.ncols == 2 * N && nsm() >= 56 && on("ehw") && leap_eh(s_T, kc.eh.q8, kc.eh.q8d, kc.m_x, kc.w_res, kc.st);
         if (ehw) {
         } else if (one)
             with_T([&](auto tt) {

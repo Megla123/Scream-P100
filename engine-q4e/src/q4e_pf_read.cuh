@@ -25,10 +25,13 @@
 #endif
 
 #include "q4e_pf.cuh"
-#if !Q4E_F32 && !defined(Q4E_TITAN)   // the P100's f16 prompt path
+#if !Q4E_F32 && !defined(Q4E_TITAN)   // the P100's f16 prompt path (and V100 fallback when Q4E_V100_TC=0)
 #include "q4e_g3.cuh"
 #include "q4e_pf2.cuh"
 #define Q4E_G3 1
+#endif
+#if Q4E_V100
+#include "q4e_v100.cuh"
 #endif
 
 namespace q4e {
@@ -435,6 +438,9 @@ inline void dense8(const Mat& m, int M, int K, int splits, const __half* X, int 
 #endif
     const Dense8 p{m.q8 + col0, m.q8d + col0 / 32, M, K, m.ncols, X, ldx, T, Y, ldy, ysplit, scale, acc, gs, gstride};
     cfg = cfg < 0 ? g_cfg : cfg;
+#if Q4E_V100
+    if (dense8_v100(p, splits, st)) return;
+#endif
 #ifdef Q4E_G3
     if (dense8_g3(m, p, splits, st)) return;
 #endif
@@ -693,6 +699,9 @@ struct Chunk {
 #if Q4E_F32
         run_gemm<HcUp, 256, 32, 4, 4>(p, dim3(D / 128, cdiv(T, 32)), b.st);
 #else
+#if Q4E_V100
+        if (hcup_v100(p, b.st)) return;
+#endif
 #ifdef Q4E_G3
         if (hcup_g3(up, p, b.st)) return;
 #endif
@@ -784,6 +793,12 @@ struct Chunk {
             const int gms = ss / SEL_G;
             for (int t0 = 0; t0 < Tq; t0 += qd) {
                 const int tn = std::min(qd, Tq - t0);
+#if Q4E_V100
+                if (v100_idx_on())
+                    k_pf_idx_score_tc<<<dim3(cdiv((r0 + t0 + tn) / 4, 64), cdiv(tn, 64)), 256, 0, b.st>>>(b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool,
+                                                                                                           r0 + t0, tn, b.isc, ss, gm, gms);
+                else
+#endif
                 if (sc8_on())
                     k_pf_idx_score<8><<<dim3(cdiv((r0 + t0 + tn) / 4, 128), cdiv(tn, 64)), 256, 0, b.st>>>(b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool,
                                                                                                            r0 + t0, tn, b.isc, ss, gm, gms);
@@ -1028,6 +1043,9 @@ struct Chunk {
             else if (tsh == 3) k_gemm32<MoeGU<TY>, 64, 8, 8, 1><<<dim3(maxt, FFH / 32), 64, 0, b.st>>>(p);
             else if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
 #else
+#if Q4E_V100
+            if (moe_gu_v100(p, maxt, g_mbt, b.st)) return;
+#endif
 #ifdef Q4E_G3
             if constexpr (g3_ty<TY>())
                 if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.gate_e)) {
@@ -1066,6 +1084,9 @@ struct Chunk {
             else if (tsh == 3) k_gemm32<MoeDown<TY>, 64, 8, 8, 1><<<dim3(maxt, N / 64), 64, 0, b.st>>>(p);
             else if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
 #else
+#if Q4E_V100
+            if (moe_down_v100(p, maxt, g_mbt, b.st)) return;
+#endif
 #ifdef Q4E_G3
             if constexpr (g3_ty<TY>())
                 if ((g_g3 & 4) && g_mbt == 32 && g3_fit(L.down_e)) {

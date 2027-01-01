@@ -272,7 +272,7 @@ __device__ __forceinline__ void moe_gu_run(int (&ps)[8], const uint8_t* G, const
         v += __shfl_xor_sync(0xffffffffu, v, 2);
         v += __shfl_xor_sync(0xffffffffu, v, 1);
         const float o = __shfl_xor_sync(0xffffffffu, v, 16);
-        if (lane == 0) h[(size_t) t * NR + row] = silu(v) * o;
+        if (lane == 0) q4e_stcg_f32(h + (size_t) t * NR + row, silu(v) * o);
 #ifdef Q4E_STAMP
         if (row == j + warp * nb) Q4E_ST(3);
 #endif
@@ -425,7 +425,7 @@ __device__ __forceinline__ void moe_gum_run(float* xs, uint8_t* pk, const uint8_
             z += __shfl_xor_sync(0xffffffffu, z, 2);
             z += __shfl_xor_sync(0xffffffffu, z, 1);
             const float o = __shfl_xor_sync(0xffffffffu, z, 16);
-            if (lane == 0) h[(size_t) (t0 + p) * NR + 256 * k + row] = silu(z) * o;
+            if (lane == 0) q4e_stcg_f32(h + (size_t) (t0 + p) * NR + 256 * k + row, silu(z) * o);
         } while (!last);
     }
 }
