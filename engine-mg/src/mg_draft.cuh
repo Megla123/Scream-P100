@@ -251,7 +251,10 @@ struct Drafter {
         E.lr_T(K, Engine::D2FCK, d.fc, d.lx, n, d.half, N / 2);
         if (nw) {
             const unsigned k = K.jk++;
-            k_d2_fcq<SG_D2FC><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv, k, c, d.encn, K.lx, K.meet, K.mk++);
+            if (E.xdma_win && M.p2p)
+                k_d2_fcq<SG_D2FC, false><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv, k, c, d.encn, K.lx, K.meet, K.mk++);
+            else
+                k_d2_fcq<SG_D2FC, true><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv, k, c, d.encn, K.lx, K.meet, K.mk++);
         } else {
             k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part, E.seg[Engine::D2FCK], (size_t) n * (N / 2));
             joinp<1>(K, n, nullptr, nullptr, d.x, d.encn, d.xn);
@@ -372,7 +375,19 @@ struct Drafter {
     }
     void joinq(Card& K, Dev& d, const float* b, const float* wn) {
         const unsigned k = K.jk++;
-        k_d2_joinq<LWP><<<dim3(R, LWP), XQT, 0, K.st>>>(K.part, (size_t) R * N, (uint4*) K.XF.send, (uint4*) K.XF.recv, k, d.dyn, b, d.x, wn, d.xn, K.meet, K.mk++);
+        const unsigned mk = K.mk++;
+        if (E.xdma_win && M.p2p) {
+            if (R >= E.xdma_min_t) {
+                const int slot = (int) (k % XSLOTS);
+                k_d2_part_conv_xnil_q<LWP><<<dim3(R, LWP), XQT, 0, K.st>>>(K.part, (size_t) R * N, d.dyn, b, K.xa);
+                CK(cudaMemcpyAsync(K.XF.send + (size_t) slot * WMAXB * N, K.xa, (size_t) R * N * 4, cudaMemcpyDefault, K.st));
+                k_d2_join_xnil_wait_q<<<dim3(R, LWP), XQT, 0, K.st>>>(K.xa, K.XF.recv, slot, k, K.c, d.x, wn, d.xn, K.meet, mk);
+                return;
+            }
+            k_d2_join_sm_q<LWP><<<dim3(R, LWP), XQT, 0, K.st>>>(K.part, (size_t) R * N, K.XF.send, K.XF.recv, k, K.c, d.dyn, b, d.x, wn, d.xn, K.meet, mk);
+            return;
+        }
+        k_d2_joinq<LWP><<<dim3(R, LWP), XQT, 0, K.st>>>(K.part, (size_t) R * N, (uint4*) K.XF.send, (uint4*) K.XF.recv, k, d.dyn, b, d.x, wn, d.xn, K.meet, mk);
     }
     void block_nw(Card& K, Dev& d, int P) {
         k_wrot<<<R, 64, 0, K.st>>>(P, THETA, K.rot), K.rotp = M.rope_base == THETA ? P : -1, K.rotn = R;   // (also for the window that begins here)

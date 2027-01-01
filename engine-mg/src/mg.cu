@@ -158,6 +158,7 @@ struct Model {
     int ctx = 8192, tmax = 512;
     float rope_base = 500000.f, logit_scale = 0.196f, softcap = 20.f;
     int swa_window = 2048;
+    bool p2p = false;
     Card cards[NC];
     const uint8_t* embd = nullptr;   // token_embd rows in the mapping
     explicit Model(const std::string& p) : g(p) {}
@@ -418,6 +419,7 @@ static void setup_xch(Model& M) {
         }
         for (int c = 0; c < NC; ++c) M.cards[c].XF = XchF{in[1 - c], in[c]};
     }
+    M.p2p = p2p;
     std::fprintf(stderr, "mg: exchange %s\n", p2p ? "card to card (P2P)" : "through mapped host memory");
 }
 
@@ -665,9 +667,23 @@ struct Engine {
     }
     int xw = env("MG_XW") ? std::atoi(env("MG_XW")) : 2;   // floats a store of the windows' exchange (1: k_join's words)
     int jq = env("MG_JQ") ? std::atoi(env("MG_JQ")) : 1;   // 1: the exchange of eight 15-bit values a word (mg_xq.cuh); only with nw: its vectors have a scale a column part, which k_lr does not read
+    int xdma_win = env("MG_XDMA_WIN") ? std::atoi(env("MG_XDMA_WIN")) : 0;   // 1: copy-engine DMA + XNIL bit-exact f32 window/drafter exchange (P2P & nw)
+    int xdma_min_t = env("MG_XDMA_MIN_T") ? std::max(1, std::atoi(env("MG_XDMA_MIN_T"))) : 2;
     void joinp(Card& K, int T, const float* pw, const float* wn) {
         const size_t ss = (size_t) T * N;
         const unsigned k = K.jk++;
+        if (nw && xdma_win && M.p2p) {
+            const unsigned mk = K.mk++;
+            if (T >= xdma_min_t) {
+                const int slot = (int) (k % XSLOTS);
+                k_part_reduce_xnil_q<LWP><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, K.xa);
+                CK(cudaMemcpyAsync(K.XF.send + (size_t) slot * WMAXB * N, K.xa, (size_t) T * N * 4, cudaMemcpyDefault, K.st));
+                k_join_xnil_wait_q<<<dim3(T, LWP), XQT, 0, K.st>>>(K.xa, K.XF.recv, slot, k, K.c, K.x, pw, wn, K.lx, K.meet, mk);
+                return;
+            }
+            k_join_sm_q<LWP><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, K.XF.send, K.XF.recv, k, K.c, K.x, pw, wn, K.lx, K.meet, mk);
+            return;
+        }
         if (jq && nw) return (void) (k_joinq<SG_O><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, (uint4*) K.XF.send, (uint4*) K.XF.recv, k, K.x, pw, wn, K.lx, K.meet, K.mk++));
         if (xw == 4) k_joinp<4, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
         else if (xw == 2) k_joinp<2, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
