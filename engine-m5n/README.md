@@ -358,6 +358,9 @@ with ggml-org's current upload (Q8_0 dense weights) and the host CPU at its full
   front of it: the GGUF's own Jinja chat template, llama.cpp's tokenizer as a resident process (`serve/m5n_tok.cpp`),
   `[THINK]` as `reasoning_content`, `[TOOL_CALLS]name[ARGS]{...}` as tool calls, and llama-server's `/health`, `/props`,
   `/slots`, `/tokenize`, `/apply-template`.
+- **Monitor:** `/` and `/monitor` serve `serve/monitor.html` (Model state, Speed graphs, Context fill, Disk read per whole disk
+  from `/proc/diskstats`), fed by `/monitor/data` every 1 s; `--no-webui` turns off the page, feed and sampler. The page is re-read
+  when its mtime changes, so editing it needs no restart.
 - **Pictures** (`--mmproj`; on the cards since 24 Dec, `src/m5n_vit.cuh`). `data:` URL pictures in the messages go to `serve/m5n_vis`, which scales and normalizes them as llama.cpp's mtmd does. The engine
   runs the model's Pixtral-style encoder over them (30 blocks of width 2,048): a picture becomes its encoder rows (each row of the grid, then an `[IMG_BREAK]` row) and `[IMG_END]`. The server puts a
   run of `[IMG]` tokens in its place and sends the rows with q4e's GENI request; the engine reads a picture cell's row as that position's input vector. Each picture is encoded once (cached by its
