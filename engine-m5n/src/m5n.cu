@@ -515,7 +515,7 @@ struct Card {
     std::vector<GSeg> wsegs[TWMAX + 1];   // 21 Dec night (M5N_WGRAPH): the verify window of T tokens as graphs, the same way
     size_t vram = 0;
     Xch X8{};                  // phase 2: the exchange in 8-byte words (P2P or mapped host memory)
-    Xch X9{};                  // M5N_LATX: a window's latents, an inbox of their own (P2P only)
+    Xch X9{};                  // M5N_LATX: a window's latents, an inbox of their own (4-byte words with P2P, else 8-byte ones in mapped host memory)
     std::map<const float*, std::vector<float>> hcv;   // the HC constants on the card -> their values (k_join2 takes them as arguments)
     uint8_t* states = nullptr;     // serving: every GDP block's S and conv state one after the other, as in a snapshot (the blocks' S / conv_st point into it)
     std::vector<float*> snapbuf;   // serving: snapshots of the recurrent states (every GDP block's S, then its conv state)
@@ -1086,7 +1086,7 @@ static void setup_x8(Model& M) {
             const cudaError_t e = cudaDeviceEnablePeerAccess(1 - c, 0);
             if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError(), p2p = false, why = cudaGetErrorString(e);
         }
-    unsigned long long* inbox[NC] = {};
+    unsigned long long *inbox[NC] = {}, *lat[NC] = {};   // (lat: M5N_LATX's inboxes where there is no P2P, in 8-byte words too)
     if (p2p) {
         for (int c = 0; c < NC; ++c) {
             CK(cudaSetDevice(c));
@@ -1114,9 +1114,10 @@ static void setup_x8(Model& M) {
     }
     if (!p2p) {
         unsigned long long* h;
-        CK(cudaHostAlloc((void**) &h, NC * bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-        std::memset(h, 0, NC * bytes);
-        for (int c = 0; c < NC; ++c) inbox[c] = h + c * words;
+        constexpr size_t lw = (size_t) XR8 * XS;
+        CK(cudaHostAlloc((void**) &h, NC * (bytes + lw * 8), cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(h, 0, NC * (bytes + lw * 8));
+        for (int c = 0; c < NC; ++c) inbox[c] = h + c * words, lat[c] = h + NC * words + c * lw;
         for (int c = 0; c < NC; ++c) {   // the reader's peer copies through host memory (above)
             CK(cudaSetDevice(c));
             const cudaError_t e = cudaDeviceDisablePeerAccess(1 - c);
@@ -1173,9 +1174,11 @@ static void setup_x8(Model& M) {
                 x->recv4 = (unsigned*) dalloc(K, none.size() * 4);
                 CK(cudaMemcpy(x->recv4, none.data(), none.size() * 4, cudaMemcpyHostToDevice));
             }
-            K.X9.cnt = (unsigned*) dalloc(K, 64);
-            CK(cudaMemset(K.X9.cnt, 0, 64));
         }
+        K.X9.send = lat[1 - c];
+        K.X9.recv = lat[c];
+        K.X9.cnt = (unsigned*) dalloc(K, 64);
+        CK(cudaMemset(K.X9.cnt, 0, 64));
         K.lsend = inbox[1 - c] + (size_t) XR8 * XS, K.lrecv = inbox[c] + (size_t) XR8 * XS;
         K.lmine = (unsigned long long*) dalloc(K, (size_t) ITOP * 8);
     }
@@ -1265,12 +1268,14 @@ struct Engine {
     float am[NC][2] = {};
     std::vector<std::vector<float>> lay;   // dumps: [block] -> rows of the token's streams in ggml's layout
 
-    // k_gdp_go's and k_sd_go's 56 blocks wait for each other, so all of them have to be on the card at once: an SM each. A GP102 has 30 SMs and a GP104 20: there the launches before (k_gwr goes with them)
+    // k_gdp_go's and k_sd_go's 56 blocks wait for each other, so all of them have to be on the card at once: an SM each. A GP102 has 30 SMs and a GP104 20: there the launches before. Of k_gwr's blocks
+    // only the first ones, a token each, wait for the others' rows of the router, and the others wait for nobody: it runs anywhere. Without the other two it is a little slower than the launches before
+    // it, so there it is on only where the processors compute experts (M5N_CPU), who need the picks and the latents as early as it has them
     bool whole = true;
     explicit Engine(Model& m) : M(m) {
         for (int c = 0, n = 0; c < NC; ++c)
             if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, c) != cudaSuccess || n < 56) whole = false;
-        if (!whole) std::fprintf(stderr, "m5n: fewer than 56 SMs a card: a window's joined launches (M5N_GDPS=2, M5N_SJ, M5N_GWR) stay off\n");
+        if (!whole) std::fprintf(stderr, "m5n: fewer than 56 SMs a card: a window's joined launches (M5N_GDPS=2, M5N_SJ; M5N_GWR without M5N_CPU) stay off\n");
         CK(cudaHostAlloc((void**) &hemb, N * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc((void**) &hlog, (size_t) VOCAB * 4, cudaHostAllocPortable));
     }
@@ -2203,7 +2208,7 @@ struct Engine {
         for (int c = 0; own && c < NC; ++c)
             if (const size_t n = node_cpus(c).size(); n < 8) why[0] = "M5N_CPU=auto: card " + std::to_string(c) + " has " + std::to_string(n) + " cores beside it, 8 wanted";
         std::vector<float> act;
-        if (!CpuExperts::supported()) why[0] = "no AVX-512";
+        if (!CpuExperts::supported()) why[0] = CpuExperts::wants();
         else if (!why[0].empty()) {}
         else if (!M.cards[0].win.on || !g_dnc) why[0] = "no windows, or M5N_DNCOL=0";
         else {
@@ -2501,7 +2506,7 @@ struct Engine {
         put(mix, q.m, 9), put(hw, q.h, 3), put(r1.w, q.w1, 3);
         if (r2.y) put(r2.w, q.w2, 3);
         if (jn >= 2 && X.recv4) k_join2<1><<<T, 1024, 0, K.st>>>(part, X, K.c, st, q, r1.nw, r1.y, r2.nw, r2.y, eps, part2);
-        else k_join2<0><<<T, 1024, 0, K.st>>>(part, X, K.c, st, q, r1.nw, r1.y, r2.nw, r2.y, eps);
+        else k_join2<0><<<T, 1024, 0, K.st>>>(part, X, K.c, st, q, r1.nw, r1.y, r2.nw, r2.y, eps, part2);
     }
     // 30 Dec (M5N_GWR), the same bits: a GDP block's router, latents' DOWN, picks and input product in one launch (k_gwr): the picks are known ~20 us after the block's start, not 87, and the host
     // reads them where the card writes them (picks_wait), so a missing expert's way from the RAM is hidden behind the product. bench/mb_gwr.cu
@@ -2510,7 +2515,7 @@ struct Engine {
     bool gwr_on(const Card& K, const Block& b) {
         const bool gdp = b.kind == K_GDP;
         const Mat16& m = gdp ? b.gw : b.aw;
-        return whole && gwr >= (gdp ? 1 : 2) && (gdp || xsep) && K.gcap && wmir_on() && wovl && rt4 && nk && b.moe && b.router16.d && b.ldown.q && m.q && m.cols == N && m.rows % 2 == 0 && b.ldown.rows == LAT;
+        return (whole || cpu_on(K)) && gwr >= (gdp ? 1 : 2) && (gdp || xsep) && K.gcap && wmir_on() && wovl && rt4 && nk && b.moe && b.router16.d && b.ldown.q && m.q && m.cols == N && m.rows % 2 == 0 && b.ldown.rows == LAT;
     }
     bool gwr_go(Card& K, const Block& b, int il, int T) {   // true: the only one of a window (a few blocks of a model): nobody sets its count back
         Win& W = K.win;
@@ -5153,7 +5158,7 @@ struct Engine {
     // made where they are sent (k_join2). The latents have an inbox of their own, and both cards launch the two exchanges in the same order: no card can wait
     // for a kernel the other one has behind its own waiting one
     int latx = 1;
-    bool lat_x(const Card& K) const { return latx && K.X9.recv4 && jn >= 2 && wovl && wmir_on(); }
+    bool lat_x(const Card& K) const { return latx && (K.X9.recv4 || K.X9.recv) && jn >= 2 && wovl && wmir_on(); }
     void window_moe(Card& K, const Block& b, int T, bool wm = false) {   // a MoE block's routed experts, on xst (wovl) or in K.st
         if (!wovl) {
             experts_w(K, b, T, K.st);
@@ -5164,8 +5169,12 @@ struct Engine {
         if (wm && lat_x(K)) {
             Win& W = K.win;
             if (b.kind == K_GDP || !xsep) CK(cudaStreamWaitEvent(K.xst, K.evdy, 0));   // (else their graph ran on xst itself)
-            if (K.cx && K.cx->mask) k_join_lat3<1><<<T, LAT, 0, K.xst>>>(W.ey, K.X9, K.c, b.rnorm, W.latn, M.eps_rms, K.cx->mask, K.cx->dout + (size_t) K.cx->r * CX_MAXJ * LAT, K.cx->dof + K.cx->r * CX_FLAGS, K.cx->ticket, W.wsel), K.cx->mask = 0;
-            else k_join_lat2<1><<<T, LAT, 0, K.xst>>>(W.ey, K.X9, K.c, b.rnorm, W.latn, M.eps_rms);
+            if (K.cx && K.cx->mask) {
+                const auto join3 = K.X9.recv4 ? k_join_lat3<1> : k_join_lat3<0>;
+                join3<<<T, LAT, 0, K.xst>>>(W.ey, K.X9, K.c, b.rnorm, W.latn, M.eps_rms, K.cx->mask, K.cx->dout + (size_t) K.cx->r * CX_MAXJ * LAT, K.cx->dof + K.cx->r * CX_FLAGS, K.cx->ticket, W.wsel);
+                K.cx->mask = 0;
+            } else if (K.X9.recv4) k_join_lat2<1><<<T, LAT, 0, K.xst>>>(W.ey, K.X9, K.c, b.rnorm, W.latn, M.eps_rms);
+            else k_join_lat2<0><<<T, LAT, 0, K.xst>>>(W.ey, K.X9, K.c, b.rnorm, W.latn, M.eps_rms);
             if (!sj_on(K, b)) mvT(K, b.lup, W.latn + LATC * K.c, LAT, T, W.part2, N, 0, 0, K.xst);
         } else if (!ran) return;   // (M5N_WMIR: every pick was in VRAM, nothing to wait for)
         CK(cudaEventRecord(K.evexp, K.xst));

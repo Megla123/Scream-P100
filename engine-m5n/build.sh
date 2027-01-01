@@ -2,6 +2,7 @@
 # build.sh [--p5000] [OUT] : build engine-m5n (Mistral 5 Nano on two P100s, or on two Quadro P5000s with --p5000) with nvcc.
 #   bash engine-m5n/build.sh                # sm_60, engine-m5n/m5n (the P100 build, unchanged)
 #   ARCH=sm_61 bash engine-m5n/build.sh     # Titan Xp and other GP102 / GP104 cards (README.md, "Other cards")
+#   AVX2=1 bash engine-m5n/build.sh         # the processors' experts (M5N_CPU) in AVX2, 0: in AVX-512; unset: what this machine has (the same bits)
 #   bash engine-m5n/build.sh --p5000        # sm_61 (M5N_ARCH=61, M5N_P5000=1), engine-m5n/build-p5000/m5n
 # The engine knows what it was built for: only an sm_60 build reads prompts in FP16 by default (serve/run_server.sh).
 # The m5n kernels already compute in f32 throughout (f16 only for K/V storage, cublasSgemm for the dense prompt GEMMs); the
@@ -27,6 +28,8 @@ ARCH=${ARCH:-sm_60}
 [[ "$ARCH" =~ ^sm_[0-9]+$ ]] || { echo "build: ARCH=$ARCH: sm_60 (the default) or sm_61"; exit 1; }
 FIX=${SASSFIX:-$D/../engine-mg/tools/sassfix.py}
 if [ "$ARCH" != sm_60 ] || [ "${M5N_SASSFIX:-1}" = 0 ] || [ ! -f "$FIX" ] || ! command -v "$PY" > /dev/null; then FIX=; fi
+if [ -z "${AVX2:-}" ]; then AVX2=0; for f in avx512f avx512bw avx512dq avx512vl; do grep -qw "$f" /proc/cpuinfo || AVX2=1; done; fi
+CPU_DEF=; if [ "$AVX2" = 1 ]; then CPU_DEF=-DM5N_AVX2; fi
 W=$(mktemp -d "${TMPDIR:-/tmp}/m5nbuild.XXXXXX"); trap 'rm -rf "$W"' EXIT
 NV=(nvcc -O3 -std=c++17 -arch="$ARCH" -DM5N_ARCH="${ARCH#sm_}" $P5000_DEF -ccbin "$CXX" -diag-suppress 177 -lineinfo ${M5N_NVFLAGS:-})
 # The CUDA translation unit gets a toolchain probe first (M5N_NVFLAGS are optional extra CUDA-side flags):
@@ -115,7 +118,7 @@ steps() {
   fi
   "${NV[@]}" -c -o "$W/gguf_min.o" "$D/src/gguf_min.cpp"
   "${NV[@]}" -c -o "$W/q4e_serve.o" "$D/src/q4e_serve.cpp"
-  "$CXX" -O3 -std=c++17 -Wall -c -o "$W/m5n_cpu.o" "$D/src/m5n_cpu.cpp"   # (M5N_CPU: the file asks for AVX-512 itself, and the engine looks at the processor before it uses it)
+  "$CXX" -O3 -std=c++17 -Wall $CPU_DEF -c -o "$W/m5n_cpu.o" "$D/src/m5n_cpu.cpp"   # (M5N_CPU: the file asks for AVX-512 or AVX2 itself, and the engine looks at the processor before it uses it)
   nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/m5n.o" "$W/gguf_min.o" "$W/q4e_serve.o" "$W/m5n_cpu.o" -lcublas
 }
 rm -f "$OUT.new"

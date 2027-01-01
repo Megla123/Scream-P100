@@ -1,4 +1,5 @@
-// m5n_cpu.cpp (29 Dec 2026): see m5n_cpu.hpp. No -m flags: only the functions between the two pragmas are AVX-512 code, so the program still starts on a processor without it
+// m5n_cpu.cpp (29 Dec 2026): see m5n_cpu.hpp. No -m flags: only the functions between the two pragmas are AVX-512 code
+// (with -DM5N_AVX2: AVX2 and FMA, the same results bit for bit), so the program still starts on a processor without it
 #include "m5n_cpu.hpp"
 #include <immintrin.h>
 #include <pthread.h>
@@ -10,7 +11,11 @@
 #include <new>
 
 #pragma GCC push_options
+#ifdef M5N_AVX2
+#pragma GCC target("avx2,fma,bmi,bmi2,tune=haswell")
+#else
 #pragma GCC target("avx512f,avx512bw,avx512dq,avx512vl,fma,bmi,bmi2,prefer-vector-width=256,tune=skylake-avx512")
+#endif
 namespace m5n {
 namespace {
 constexpr int LAT = CX_LAT, FEC = CX_FEC, UPB = LAT / 32, DNB = FEC / 32;
@@ -18,7 +23,37 @@ constexpr size_t UP_QS = (size_t) FEC * UPB * 16, UP_SC = (size_t) FEC * UPB, DN
 // MXFP4's 16 numbers (e2m1), with the sign of a zero as the card has it
 alignas(32) const float LUT[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 #define CX_INL inline __attribute__((always_inline))
+#ifdef M5N_AVX2
+CX_INL unsigned cmp_le(__m256 a, __m256 b) { return (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(a, b, _CMP_LE_OQ)); }
+CX_INL unsigned cmp_ge(__m256 a, __m256 b) { return (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(a, b, _CMP_GE_OQ)); }
+CX_INL unsigned cmp_ne(__m256 a, __m256 b) { return (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(a, b, _CMP_NEQ_UQ)); }
+CX_INL unsigned cmp_eq(__m256i a, __m256i b) { return (unsigned) _mm256_movemask_epi8(_mm256_cmpeq_epi32(a, b)); }
+// AVX2 has no lookup in 16 floats. But the upper two bytes hold all the bits of MXFP4's numbers, and the byte shuffle looks up in 16 bytes: once for each of the two, then they are put side by
+// side. 27 instructions for the 8 numbers in each lane's word; a lookup in 8 floats by the lower three bits, with the sign beside it, takes 40
+struct Nums {
+    __m256i w[4];
+    CX_INL explicit Nums(__m256i x) {
+        const __m256i th = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0x3f, 0x3f, 0x3f, 0x40, 0x40, 0x40, 0x40, -0x80, -0x41, -0x41, -0x41, -0x40, -0x40, -0x40, -0x40));
+        const __m256i tl = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, -0x80, -0x40, 0, 0x40, -0x80, -0x40, 0, 0, -0x80, -0x40, 0, 0x40, -0x80, -0x40));
+        const __m256i m = _mm256_set1_epi8(15), u = _mm256_set1_epi16((short) 0xff00);
+        const __m256i e = _mm256_and_si256(x, m), o = _mm256_and_si256(_mm256_srli_epi16(x, 4), m);
+        const __m256i eh = _mm256_shuffle_epi8(th, e), el = _mm256_shuffle_epi8(tl, e), oh = _mm256_shuffle_epi8(th, o), ol = _mm256_shuffle_epi8(tl, o);
+        w[0] = _mm256_or_si256(_mm256_slli_epi16(eh, 8), _mm256_andnot_si256(u, el));   // the nibbles 0 (lower half) and 4
+        w[1] = _mm256_or_si256(_mm256_slli_epi16(oh, 8), _mm256_andnot_si256(u, ol));   // 1 and 5
+        w[2] = _mm256_or_si256(_mm256_and_si256(eh, u), _mm256_srli_epi16(el, 8));      // 2 and 6
+        w[3] = _mm256_or_si256(_mm256_and_si256(oh, u), _mm256_srli_epi16(ol, 8));      // 3 and 7
+    }
+    CX_INL __m256 v(int n) const {
+        return _mm256_castsi256_ps(n < 4 ? _mm256_slli_epi32(w[n], 16) : _mm256_and_si256(w[n - 4], _mm256_set1_epi32((int) 0xffff0000u)));
+    }
+};
+#else
+CX_INL unsigned cmp_le(__m256 a, __m256 b) { return _mm256_cmp_ps_mask(a, b, _CMP_LE_OQ); }
+CX_INL unsigned cmp_ge(__m256 a, __m256 b) { return _mm256_cmp_ps_mask(a, b, _CMP_GE_OQ); }
+CX_INL unsigned cmp_ne(__m256 a, __m256 b) { return _mm256_cmp_ps_mask(a, b, _CMP_NEQ_UQ); }
+CX_INL unsigned cmp_eq(__m256i a, __m256i b) { return _mm256_cmpeq_epi32_mask(a, b); }
 CX_INL __m256 num(__m256i idx, __m256 lo, __m256 hi) { return _mm256_permutex2var_ps(lo, idx, hi); }
+#endif
 
 // ------------------------------------------------------------------ UP: a row is 24 blocks of 32 columns, a block a chain of 32 FMAs in the order of its nibbles (0, 16, 1, 17, ..)
 // Eight chains a register: the lanes 0 .. 7 are the blocks 0 2 4 6 1 3 5 7 of a group of 8, so that the four words of a block are picked out of memory by masked loads
@@ -51,9 +86,15 @@ void spread(const float* lat, Xt& X) {
 }
 CX_INL __m256i word(const uint32_t* p, int d) {   // the word d of 8 blocks
     __m256i w = _mm256_loadu_si256((const __m256i*) (p + d));
+#ifdef M5N_AVX2
+    w = _mm256_blend_epi32(w, _mm256_loadu_si256((const __m256i*) (p + d + 7)), 0x22);   // (all of it within the 8 blocks)
+    w = _mm256_blend_epi32(w, _mm256_loadu_si256((const __m256i*) (p + d + 14)), 0x44);
+    return _mm256_blend_epi32(w, _mm256_loadu_si256((const __m256i*) (p + d + 21)), 0x88);
+#else
     w = _mm256_mask_loadu_epi32(w, 0x22, p + d + 7);
     w = _mm256_mask_loadu_epi32(w, 0x44, p + d + 14);
     return _mm256_mask_loadu_epi32(w, 0x88, p + d + 21);
+#endif
 }
 CX_INL __m256 scale8(const uint8_t* s) {   // 2^(e + 26 - 127) of 8 blocks in the lanes' order
     const __m128i o = _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -62,7 +103,9 @@ CX_INL __m256 scale8(const uint8_t* s) {   // 2^(e + 26 - 127) of 8 blocks in th
 }
 // S[j][r]: the 24 block sums of row r for token j, folded as the card's first two shuffles do: (group 0 + group 2) + group 1
 template <int J, int R> CX_INL void rows(const uint8_t* q, const uint8_t* sc, const Xt* const* X, __m256 (*S)[R]) {
+#ifndef M5N_AVX2
     const __m256 lo = _mm256_load_ps(LUT), hi = _mm256_load_ps(LUT + 8);
+#endif
     __m256 a[J][R][3];
 #pragma GCC unroll 4
     for (int j = 0; j < J; ++j)
@@ -72,6 +115,20 @@ template <int J, int R> CX_INL void rows(const uint8_t* q, const uint8_t* sc, co
             for (int g = 0; g < 3; ++g) a[j][r][g] = _mm256_setzero_ps();
 #pragma GCC unroll 1
     for (int d = 0; d < 4; ++d) {
+#ifdef M5N_AVX2   // (16 registers: a word's numbers are used up before the next one's are made)
+#pragma GCC unroll 4
+        for (int r = 0; r < R; ++r)
+#pragma GCC unroll 4
+            for (int g = 0; g < 3; ++g) {
+                const Nums N(word((const uint32_t*) (q + r * 384 + g * 128), d));
+#pragma GCC unroll 8
+                for (int n = 0; n < 8; ++n) {
+                    const __m256 v = N.v(n);
+#pragma GCC unroll 4
+                    for (int j = 0; j < J; ++j) a[j][r][g] = _mm256_fmadd_ps(v, _mm256_load_ps(X[j]->v[g][8 * d + n]), a[j][r][g]);
+                }
+            }
+#else
         __m256i w[R][3];
 #pragma GCC unroll 4
         for (int r = 0; r < R; ++r)
@@ -87,6 +144,7 @@ template <int J, int R> CX_INL void rows(const uint8_t* q, const uint8_t* sc, co
 #pragma GCC unroll 4
                     for (int j = 0; j < J; ++j) a[j][r][g] = _mm256_fmadd_ps(v, _mm256_load_ps(X[j]->v[g][8 * d + n]), a[j][r][g]);
                 }
+#endif
     }
 #pragma GCC unroll 4
     for (int r = 0; r < R; ++r) {
@@ -116,7 +174,7 @@ CX_INL __m256 act(__m256 e, const float* tab) {   // relu(16 tanh(e / 16))^2 as 
     p = _mm256_fmadd_ps(p, t, z);
     const __m256 r = _mm256_max_ps(_mm256_mul_ps(_mm256_fmadd_ps(p, a, a), _mm256_set1_ps(16.f)), z);
     __m256 y = _mm256_mul_ps(r, r);
-    if (unsigned big = _mm256_cmp_ps_mask(e, _mm256_castsi256_ps(_mm256_set1_epi32((int) CX_T0)), _CMP_GE_OQ); __builtin_expect(big, 0)) {
+    if (unsigned big = cmp_ge(e, _mm256_castsi256_ps(_mm256_set1_epi32((int) CX_T0))); __builtin_expect(big, 0)) {
         alignas(32) float v[8]; alignas(32) uint32_t b[8];
         _mm256_store_ps(v, y), _mm256_store_si256((__m256i*) b, _mm256_castps_si256(e));
         for (; big; big &= big - 1) {
@@ -125,7 +183,12 @@ CX_INL __m256 act(__m256 e, const float* tab) {   // relu(16 tanh(e / 16))^2 as 
         }
         y = _mm256_load_ps(v);
     }
-    if (unsigned neg = _mm256_cmp_ps_mask(a, _mm256_set1_ps(-0x1.333334p-1f), _CMP_LE_OQ); __builtin_expect(neg, 0)) y = _mm256_mask_mov_ps(y, (__mmask8) neg, z);   // (the polynomial is not meant for them)
+    const __m256 low = _mm256_set1_ps(-0x1.333334p-1f);   // (the polynomial is not meant for what is below)
+#ifdef M5N_AVX2
+    if (__builtin_expect(cmp_le(a, low), 0)) y = _mm256_andnot_ps(_mm256_cmp_ps(a, low, _CMP_LE_OQ), y);
+#else
+    if (unsigned neg = cmp_le(a, low); __builtin_expect(neg, 0)) y = _mm256_mask_mov_ps(y, (__mmask8) neg, z);
+#endif
     return y;
 }
 constexpr int UT = 32, UR = FEC / UT;   // an expert's UP: 32 tasks of 64 rows
@@ -151,7 +214,7 @@ template <int J> void up(const uint8_t* half, int r0, const Xt* const* X, float*
         for (int j = 0; j < J; ++j) {
             const __m256 y = act(fold(S[j]), tab);
             _mm256_store_ps(h[j] + r0 + r, y);
-            m[j] |= (uint32_t) _mm256_cmp_ps_mask(y, _mm256_setzero_ps(), _CMP_NEQ_UQ) << (r & 31);
+            m[j] |= (uint32_t) cmp_ne(y, _mm256_setzero_ps()) << (r & 31);
             if ((r & 31) == 24) nz[j][(r0 + r) >> 5] = m[j], m[j] = 0;
         }
     }
@@ -163,7 +226,9 @@ constexpr int DT = 8, DB = DNB / DT;
 const uint8_t REV[64] = {0, 32, 16, 48, 8, 40, 24, 56, 4, 36, 20, 52, 12, 44, 28, 60, 2, 34, 18, 50, 10, 42, 26, 58, 6, 38, 22, 54, 14, 46, 30, 62,
                          1, 33, 17, 49, 9, 41, 25, 57, 5, 37, 21, 53, 13, 45, 29, 61, 3, 35, 19, 51, 11, 43, 27, 59, 7, 39, 23, 55, 15, 47, 31, 63};
 struct Sub { alignas(64) __m256 v[6][16]; };   // [128 rows][2 x 8]: lane l of register (a, k) is row 64 a + 8 l + k
+#ifndef M5N_AVX2
 CX_INL __m256 fma_1(__m256 v, const float* x, __m256 a) { __asm__("vfmadd231ps %2%{1to8%}, %1, %0" : "+v"(a) : "v"(v), "m"(*x)); return a; }
+#endif
 // 64 rows at a time through the task's 8 blocks: the tree's lower two rounds stay in registers, and a column's next line is asked for a whole round before its use, one by one (a core has 12
 // places for lines under way: a block's all at once stood in line there). 9.4 -> 6.7 us a task out of the RAM
 CX_INL void leaf(const uint8_t* const* W, const float* hx, int c0, int c1, int o, const uint8_t* e, __m256 lo, __m256 hi, __m256* __restrict a, __m256i* __restrict ev) {
@@ -173,8 +238,15 @@ CX_INL void leaf(const uint8_t* const* W, const float* hx, int c0, int c1, int o
         const uint8_t* p = W[c] + o;
         _mm_prefetch((const char*) p + 64, _MM_HINT_T0);
         const __m256i w = _mm256_loadu_si256((const __m256i*) p);
+#ifdef M5N_AVX2
+        const Nums N(w);
+        const __m256 x = _mm256_broadcast_ss(hx + c);
+#pragma GCC unroll 8
+        for (int k = 0; k < 8; ++k) a[k] = _mm256_fmadd_ps(N.v(k), x, a[k]);
+#else
 #pragma GCC unroll 8
         for (int k = 0; k < 8; ++k) a[k] = fma_1(num(k ? _mm256_srli_epi32(w, 4 * k) : w, lo, hi), hx + c, a[k]);
+#endif
     }
     _mm_prefetch((const char*) e + 128, _MM_HINT_T0);   // the scales: byte k of the quad word l is row 8 l + k
     const __m256i c26 = _mm256_set1_epi8(26), ord = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
@@ -271,7 +343,7 @@ bool CpuExperts::wait(const float* p, size_t n, uint32_t word) {
     const __m256i w = _mm256_set1_epi32((int) word);
     size_t spins = 0;
     for (size_t i = 0; i < n; i += 8)
-        while (_mm256_cmpeq_epi32_mask(_mm256_loadu_si256((const __m256i*) (p + i)), w)) {
+        while (cmp_eq(_mm256_loadu_si256((const __m256i*) (p + i)), w)) {
             _mm_pause();
             if (++spins > 30000000) return false;
             __asm__ volatile("" ::: "memory");
@@ -314,8 +386,19 @@ struct CpuExperts::Work {
     alignas(64) float h[CX_MAXJ][FEC];
     alignas(64) uint32_t nz[CX_MAXJ][DNB];
 };
+const char* CpuExperts::wants() {
+#ifdef M5N_AVX2
+    return "no AVX2 with FMA and BMI2";
+#else
+    return "no AVX-512 (AVX2=1 bash engine-m5n/build.sh does without)";
+#endif
+}
 bool CpuExperts::supported() {
+#ifdef M5N_AVX2
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
+#else
     return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("bmi2");
+#endif
 }
 static double now_us() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 CpuExperts::CpuExperts(std::vector<int> cpus, int threads, const float* tab) : cpus_(std::move(cpus)), nt_(threads), tab_(tab) {
