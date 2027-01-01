@@ -89,8 +89,8 @@ __global__ void k_d2_conv(const float* __restrict__ y, const float* __restrict__
 // heads 0 .. nq - 1 are q's (in place), then D2KV of k. row: q | k | v floats (nq = 0: k | v only, the layers' rows one after another), stride apart.
 // The model rotates dims (i, i + 64); its q and k rows lie here as i, i + 64, i + 1, i + 65 .. (up_cat's neox), so the pairs are neighbours as the target's
 template <int NSEG>
-__global__ void __launch_bounds__(HD) k_d2_heads(float* __restrict__ qkv, int stride, int nq, const float* __restrict__ qw, const float* __restrict__ kw,
-                                                 int pos0, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, size_t ss = 0) {
+__device__ __forceinline__ void k_d2_heads_body(float* __restrict__ qkv, int stride, int nq, const float* __restrict__ qw, const float* __restrict__ kw,
+                                                int pos0, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, size_t ss) {
     __shared__ float red[32], sv[HD];
     const int h = blockIdx.x, t = threadIdx.x, pos = pos0 + blockIdx.y, il = blockIdx.z;
     float* row = qkv + (size_t) blockIdx.y * stride + il * 2 * D2KV * HD;
@@ -121,6 +121,16 @@ __global__ void __launch_bounds__(HD) k_d2_heads(float* __restrict__ qkv, int st
         Kc[r] = __float2half(val);
         Vc[r] = __float2half(pt((nq + D2KV + g) * HD + t));
     }
+}
+template <int NSEG>
+__global__ void __launch_bounds__(HD) k_d2_heads(float* __restrict__ qkv, int stride, int nq, const float* __restrict__ qw, const float* __restrict__ kw,
+                                                 int pos0, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, size_t ss = 0) {
+    k_d2_heads_body<NSEG>(qkv, stride, nq, qw, kw, pos0, base, Kc, Vc, ss);
+}
+template <int NSEG>
+__global__ void __launch_bounds__(HD) k_d2_heads(float* __restrict__ qkv, int stride, int nq, const float* __restrict__ qw, const float* __restrict__ kw,
+                                                 const int* __restrict__ dpos, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, size_t ss = 0) {
+    k_d2_heads_body<NSEG>(qkv, stride, nq, qw, kw, *dpos, base, Kc, Vc, ss);
 }
 // the exchange of R rows of partials (words of value and count, as k_join), then: conv (the output side of a sublayer): x += conv(s);
 // else x = s. xn = rms(x) * wn. Grid R blocks of 1024
@@ -313,20 +323,26 @@ __global__ void k_d2_half(const float* __restrict__ h, int T, int c, float* __re
     part[i] = a;
 }
 // the features of tap k: x [T][N] -> f [T][5][N] (f32 for a window, f16 for a read chunk)
-__global__ void k_d2_feat(const float* __restrict__ x, int T, int k, float* __restrict__ f, __half* __restrict__ f16) {
+__device__ __forceinline__ void k_d2_feat_body(const float* __restrict__ x, int T, int k, float* __restrict__ f, __half* __restrict__ f16) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t) T * N) return;
     const size_t o = (i / N * 5 + k) * N + i % N;
     if (f) f[o] = x[i];
     if (f16) f16[o] = __float2half(x[i]);
 }
+__global__ void k_d2_feat(const float* __restrict__ x, int T, int k, float* __restrict__ f, __half* __restrict__ f16) {
+    k_d2_feat_body(x, T, k, f, f16);
+}
+__global__ void k_d2_feat(const float* __restrict__ x, int T, int k, float* __restrict__ f, __half* __restrict__ f16, const int* __restrict__ dwfrow) {
+    k_d2_feat_body(x, T, k, f ? f + (size_t) (*dwfrow) * D2FC : nullptr, f16);
+}
 // ---- 30 Dec 2026: the block through the windows' new kernels (k_lw, k_at1, k_silup). What is its own is of k_joinq's kind (mg_xq.cuh): a row's columns in LWP blocks, a column part of
 // the next product each, that meet once. A card has the convolutions' projections of one tap only (half of 2 x 22 MB a layer to read) and gets the other tap's from the other card
 constexpr int D2GB = QK / D2G;   // groups a superblock
 // the input side: tap c of both sides (dp: [D2SEG][R][2 sides][D2NG]) summed and sent as plain floats, the other tap's received: both to d (for the output side); then the convolution
 // of the rows y straight into the product's vectors. Grid (R, LWP) blocks of XQT
-__global__ void __launch_bounds__(XQT) k_d2_convq(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b, float* __restrict__ d,
-                                                  uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, LrX P) {
+__device__ __forceinline__ void k_d2_convq_body(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b, float* __restrict__ d,
+                                                uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, LrX P) {
     constexpr int GP = D2GB * ((NBN + LWP - 1) / LWP);
     __shared__ __align__(16) float ds[2][GP];   // the input side's taps, this part's groups
     __shared__ float redm[XQT / 32];
@@ -367,6 +383,14 @@ __global__ void __launch_bounds__(XQT) k_d2_convq(const float* __restrict__ y, c
     }
     lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
 }
+__global__ void __launch_bounds__(XQT) k_d2_convq(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b, float* __restrict__ d,
+                                                  uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, LrX P) {
+    k_d2_convq_body(y, dp, R, b, d, send, recv, k, c, P);
+}
+__global__ void __launch_bounds__(XQT) k_d2_convq(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b, float* __restrict__ d,
+                                                  uint4* __restrict__ send, uint4* __restrict__ recv, const unsigned* __restrict__ djk, unsigned off, int c, LrX P) {
+    k_d2_convq_body(y, dp, R, b, d, send, recv, *djk + off, c, P);
+}
 // a token's LWP blocks meet: the sum of their a (meet, n: as k_joinq)
 __device__ __forceinline__ float d2_meet(float a, uint4* meet, unsigned n, int t, int kp, unsigned k, float* red) {
     const int tid = threadIdx.x;
@@ -385,8 +409,8 @@ __device__ __forceinline__ float d2_meet(float a, uint4* meet, unsigned n, int t
 // the end of a sublayer: each card convolves its own partial (the convolution is linear), then the exchange of k_joinq; x += the sum, xn = rms(x) wn (f32, for the next projections).
 // Grid (R, LWP) blocks of XQT
 template <int NSEG>
-__global__ void __launch_bounds__(XQT) k_d2_joinq(const float* __restrict__ part, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, const float* __restrict__ d,
-                                                  const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
+__device__ __forceinline__ void k_d2_joinq_body(const float* __restrict__ part, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, const float* __restrict__ d,
+                                                const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
     __shared__ float red[32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu;
@@ -429,6 +453,18 @@ __global__ void __launch_bounds__(XQT) k_d2_joinq(const float* __restrict__ part
         *(float4*) (xn + row + base + 32) = make_float4(xx[4] * sc * wq[4], xx[5] * sc * wq[5], xx[6] * sc * wq[6], xx[7] * sc * wq[7]);
     }
 }
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_joinq(const float* __restrict__ part, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, const float* __restrict__ d,
+                                                  const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
+    k_d2_joinq_body<NSEG>(part, ss, send, recv, k, d, b, x, wn, xn, meet, n);
+}
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_joinq(const float* __restrict__ part, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv,
+                                                  const unsigned* __restrict__ djk, unsigned off, const float* __restrict__ d,
+                                                  const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet,
+                                                  const unsigned* __restrict__ dmk, unsigned moff) {
+    k_d2_joinq_body<NSEG>(part, ss, send, recv, *djk + off, d, b, x, wn, xn, meet, *dmk + moff);
+}
 // MG_XDMA_WIN=1 (opt-in): copy-engine DMA + XNIL bit-exact f32 drafter sublayer exchange (R >= MG_XDMA_MIN_T) and SM P2P fallback (R < MG_XDMA_MIN_T)
 template <int NSEG>
 __global__ void __launch_bounds__(XQT) k_d2_part_conv_xnil_q(const float* __restrict__ part, size_t ss, const float* __restrict__ d,
@@ -462,9 +498,9 @@ __global__ void __launch_bounds__(XQT) k_d2_part_conv_xnil_q(const float* __rest
     *(float4*) (xa + row + base) = make_float4(xnil_canon(v[0]), xnil_canon(v[1]), xnil_canon(v[2]), xnil_canon(v[3]));
     *(float4*) (xa + row + base + 32) = make_float4(xnil_canon(v[4]), xnil_canon(v[5]), xnil_canon(v[6]), xnil_canon(v[7]));
 }
-__global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
-                                                             float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
-                                                             uint4* __restrict__ meet, unsigned n) {
+__device__ __forceinline__ void k_d2_join_xnil_wait_q_body(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
+                                                           float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
+                                                           uint4* __restrict__ meet, unsigned n) {
     __shared__ float red[32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu;
@@ -497,10 +533,21 @@ __global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __rest
         *(float4*) (xn + row + base + 32) = make_float4(xx[4] * sc * wq[4], xx[5] * sc * wq[5], xx[6] * sc * wq[6], xx[7] * sc * wq[7]);
     }
 }
+__global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
+                                                             float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
+                                                             uint4* __restrict__ meet, unsigned n) {
+    k_d2_join_xnil_wait_q_body(xa, recv, slot, k, c, x, wn, xn, meet, n);
+}
+__global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot,
+                                                             const unsigned* __restrict__ djk, unsigned off, int c,
+                                                             float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
+                                                             uint4* __restrict__ meet, const unsigned* __restrict__ dmk, unsigned moff) {
+    k_d2_join_xnil_wait_q_body(xa, recv, slot, *djk + off, c, x, wn, xn, meet, *dmk + moff);
+}
 template <int NSEG>
-__global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
-                                                      unsigned k, int c, const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
-                                                      const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
+__device__ __forceinline__ void k_d2_join_sm_q_body(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                    unsigned k, int c, const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
+                                                    const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
     __shared__ float red[32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu;
@@ -553,16 +600,29 @@ __global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ 
         *(float4*) (xn + row + base + 32) = make_float4(xx[4] * sc * wq[4], xx[5] * sc * wq[5], xx[6] * sc * wq[6], xx[7] * sc * wq[7]);
     }
 }
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                      unsigned k, int c, const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
+                                                      const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
+    k_d2_join_sm_q_body<NSEG>(part, ss, send, recv, k, c, d, b, x, wn, xn, meet, n);
+}
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                      const unsigned* __restrict__ djk, unsigned off, int c, const float* __restrict__ d,
+                                                      const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn,
+                                                      float* __restrict__ xn, uint4* __restrict__ meet, const unsigned* __restrict__ dmk, unsigned moff) {
+    k_d2_join_sm_q_body<NSEG>(part, ss, send, recv, *djk + off, c, d, b, x, wn, xn, meet, *dmk + moff);
+}
 // fc's halves (h: [NSEG][T][N / 2], card c has the rows c N / 2 ..) to both cards; the vector rms(x) wn of the K / V rows into P. Two of a token's LWP blocks are this card's own
 static_assert(LWP == 4 && lw_b(NBN, 2) * QK == N / 2, "k_d2_fcq: a column part lies in one card's half");
-template <int NSEG, bool Q = true>
-__global__ void __launch_bounds__(XQT) k_d2_fcq(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, const float* __restrict__ wn,
-                                                LrX P, uint4* __restrict__ meet, unsigned n) {
+template <int NSEG, bool Q = true, bool SLOT2 = false>
+__device__ __forceinline__ void k_d2_fcq_body(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, const float* __restrict__ wn,
+                                              LrX P, uint4* __restrict__ meet, unsigned n) {
     __shared__ float red[32], redm[XQT / 32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu, mine = (kp >> 1) == c;
     const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7);
-    const size_t sbase = (size_t) (k % XSLOTS) * WMAXB * XQF4 + (size_t) t * XQF4;
+    const size_t sbase = (size_t) (SLOT2 ? XSLOTS : (int) (k % XSLOTS)) * WMAXB * XQF4 + (size_t) t * XQF4;
     const uint4 nil = make_uint4(XNIL, XNIL, XNIL, XNIL);
     const F8 ww = f8ld(wn, base);
     float v[8], wq[8], sq = 0.f, mx = 0.f;
@@ -603,6 +663,17 @@ __global__ void __launch_bounds__(XQT) k_d2_fcq(const float* __restrict__ h, siz
 #pragma unroll
     for (int i = 0; i < 8; ++i) v[i] *= sc * wq[i], mx = fmaxf(mx, fabsf(v[i]));
     lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
+}
+template <int NSEG, bool Q = true>
+__global__ void __launch_bounds__(XQT) k_d2_fcq(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, const float* __restrict__ wn,
+                                                LrX P, uint4* __restrict__ meet, unsigned n) {
+    k_d2_fcq_body<NSEG, Q, false>(h, ss, send, recv, k, c, wn, P, meet, n);
+}
+template <int NSEG, bool Q = true>
+__global__ void __launch_bounds__(XQT) k_d2_fcq(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv,
+                                                const unsigned* __restrict__ djk, unsigned off, int c, const float* __restrict__ wn,
+                                                LrX P, uint4* __restrict__ meet, const unsigned* __restrict__ dmk, unsigned moff) {
+    k_d2_fcq_body<NSEG, Q, true>(h, ss, send, recv, *djk + off, c, wn, P, meet, *dmk + moff);
 }
 
 // a top-16 (values descending, ties: the smaller id first) of the entries [p * span, min(n, (p + 1) * span)) of row r (r = blockIdx.x,

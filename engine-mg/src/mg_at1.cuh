@@ -44,14 +44,25 @@ struct At1 {
     int from = 0;         // no position below it
     bool all = false;     // every token sees the whole window; no gate; the window's rows are not kept in the ring
 };
+// dynamic per-launch parameters for MG_WGRAPH=1 CUDA graphs (SWA, global, and DFlash 2 drafter)
+struct At1GraphDyn {
+    int pw, from;
+    int zb_swa, S_swa;
+    int zb_g0, S_g0;
+    int zb_g1, S_g1;
+    int G_g;
+    unsigned come0;
+};
 constexpr size_t AT1P = 4 * 32 * 4 * WMAXB * 2 + 4 * AMS * 4 * WMAXB * 32 * 4;
 // (cos, sin) of the window's places, as k_qkw makes them; one block of 64 threads a token
-__global__ void __launch_bounds__(64) k_wrot(int pos0, float base, float2* rot) {
+__device__ __forceinline__ void k_wrot_body(int pos0, float base, float2* rot) {
     const float ts = powf(base, -2.0f / HD);
     float th = (float) (pos0 + blockIdx.x);
     for (int i = 0; i < threadIdx.x; ++i) th *= ts;
     rot[blockIdx.x * 64 + threadIdx.x] = make_float2(cosf(th), sinf(th));
 }
+__global__ void __launch_bounds__(64) k_wrot(int pos0, float base, float2* rot) { k_wrot_body(pos0, base, rot); }
+__global__ void __launch_bounds__(64) k_wrot(const int* __restrict__ dpos, float base, float2* rot) { k_wrot_body(*dpos, base, rot); }
 __device__ __forceinline__ float4 ldg4(const float* p) { return __ldg((const float4*) p); }
 template <int NP>
 __device__ __forceinline__ void at1_fetch(float4 (&a)[NP], const float* p, size_t ss) {   // a lane's four dims of a row, its column parts
@@ -97,8 +108,21 @@ __device__ __forceinline__ void at1_wait(const unsigned* cnt, unsigned goal) {
 #ifndef AT1_LOOPS
 #define AT1_LOOPS(TT, ONE) ((TT) > 4 || (!(ONE) && (TT) > 2))
 #endif
-template <int TT, int WPB, int NP, bool ONE>
-__global__ void __launch_bounds__(WPB * 32) k_at1(const At1 A) {
+template <int TT, int WPB, int NP, bool ONE, bool G = false, class... Args>
+__global__ void __launch_bounds__(WPB * 32) k_at1(At1 A, Args... args) {
+    if constexpr (G) {
+        auto apply = [&](const At1GraphDyn* __restrict__ dyn, int kind, int n_swa, int n_g0, int n_g1) {
+            A.S = kind == 0 ? dyn->S_swa : kind == 1 ? dyn->S_g0 : dyn->S_g1;
+            if ((int) blockIdx.x >= A.S) return false;
+            A.pw = dyn->pw;
+            A.from = dyn->from;
+            A.zb = kind == 0 ? dyn->zb_swa : kind == 1 ? dyn->zb_g0 : dyn->zb_g1;
+            A.G = (ONE || kind == 0) ? 1 : dyn->G_g;
+            A.goal = dyn->come0 + (unsigned) (n_swa * dyn->S_swa + n_g0 * dyn->S_g0 + n_g1 * dyn->S_g1);
+            return true;
+        };
+        if (!apply(args...)) return;
+    }
     constexpr int NQ = 4 * TT, NR = p2ceil(NQ), NT = WPB * 32, PQ = (NQ + 7) / 8, WQ = (NR + 3) / 4, RN = (NQ + WPB - 1) / WPB, KN = (2 * WMAXB + WPB - 1) / WPB;
     constexpr int QS = (RN * WPB) | 1;                                           // (odd: a warp's stores meet in no bank)
     constexpr int KV0 = 16 * QS, PS0 = KV0 + 2 * WMAXB * 16, HS0 = PS0 + NT * PQ;   // (uint4s)
@@ -477,6 +501,10 @@ __global__ void __launch_bounds__(WPB * 32) k_at1(const At1 A) {
 #ifndef MG_DEVICE_ONLY   // (prevod.sh: single kernels)
 template <int TT, int WPB, bool ONE>
 void at1_go(const At1& A, cudaStream_t st) { k_at1<TT, WPB, LWP, ONE><<<dim3(A.S, 4), WPB * 32, 0, st>>>(A); }
+template <int TT, int WPB, bool ONE>
+void at1_go_graph(const At1& A, const At1GraphDyn* dyn, int kind, int n_swa, int n_g0, int n_g1, cudaStream_t st) {
+    k_at1<TT, WPB, LWP, ONE, true><<<dim3(AMS, 4), WPB * 32, 0, st>>>(A, dyn, kind, n_swa, n_g0, n_g1);
+}
 // the window's attention (A without t0, T, zb, S, G, goal): tokens on both sides of a change of the splits' size go in two launches. come: the splits so far (the host's side of cnt)
 inline void at1_launch(At1 A, unsigned& come, cudaStream_t st) {
     for (int a = 0; a < A.Tw;) {
@@ -501,6 +529,36 @@ inline void at1_launch(At1 A, unsigned& come, cudaStream_t st) {
         else if (A.T == 2) at1_go<2, 8, false>(A, st);
         else at1_go<4, 8, false>(A, st);
         a = b;
+    }
+}
+inline void at1_launch_graph(At1 A, bool one, const At1GraphDyn* dyn, int kind0, int& n_swa, int& n_g0, int& n_g1, cudaStream_t st) {
+    if (one) {
+        A.t0 = 0, A.T = A.Tw;
+        if (kind0 == 0) ++n_swa;
+        else ++n_g0;
+        switch (A.T) {
+            case 1: at1_go_graph<1, 5, true>(A, dyn, kind0, n_swa, n_g0, n_g1, st); break;
+            case 2: at1_go_graph<2, 5, true>(A, dyn, kind0, n_swa, n_g0, n_g1, st); break;
+            case 3: at1_go_graph<3, 5, true>(A, dyn, kind0, n_swa, n_g0, n_g1, st); break;
+            case 4: at1_go_graph<4, 5, true>(A, dyn, kind0, n_swa, n_g0, n_g1, st); break;
+            case 5: case 6: at1_go_graph<6, 5, true>(A, dyn, kind0, n_swa, n_g0, n_g1, st); break;
+            default: at1_go_graph<8, 5, true>(A, dyn, kind0, n_swa, n_g0, n_g1, st); break;
+        }
+        return;
+    }
+    const int n0 = A.Tw > 4 ? 4 : A.Tw;
+    A.t0 = 0, A.T = n0;
+    ++n_g0;
+    if (n0 == 1) at1_go_graph<1, 8, false>(A, dyn, 1, n_swa, n_g0, n_g1, st);
+    else if (n0 == 2) at1_go_graph<2, 8, false>(A, dyn, 1, n_swa, n_g0, n_g1, st);
+    else at1_go_graph<4, 8, false>(A, dyn, 1, n_swa, n_g0, n_g1, st);
+    if (A.Tw > 4) {
+        const int n1 = A.Tw - 4;
+        A.t0 = 4, A.T = n1;
+        ++n_g1;
+        if (n1 == 1) at1_go_graph<1, 8, false>(A, dyn, 2, n_swa, n_g0, n_g1, st);
+        else if (n1 == 2) at1_go_graph<2, 8, false>(A, dyn, 2, n_swa, n_g0, n_g1, st);
+        else at1_go_graph<4, 8, false>(A, dyn, 2, n_swa, n_g0, n_g1, st);
     }
 }
 #endif

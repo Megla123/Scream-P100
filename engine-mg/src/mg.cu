@@ -140,6 +140,16 @@ struct Card {
     int* dtok = nullptr;    // on the card: a token's position and first exchange count (graphs)
     int* htok = nullptr;    // page-locked: the same, copied to dtok at the start of every token
     cudaGraphExec_t g1 = nullptr;   // one token, captured at the first
+    struct WParam {
+        int pos0;
+        unsigned jk0;
+        unsigned mk0;
+        int wfrow;
+        At1GraphDyn at1;
+    };
+    WParam* dwp = nullptr;
+    WParam* hwp = nullptr;
+    cudaGraphExec_t wg[WMAX + 1][2][2] = {};   // [T][global long][has_wfeat] (MG_WGRAPH=1, MG_NW=1)
     float* dinbox = nullptr;        // reading's exchange: the other card's partials, XSLOTS x the largest chunk x N (f32)
     cudaEvent_t evx[XSLOTS] = {};   // this card's copy of exchange k done (slot k % XSLOTS)
     cudaStream_t st2{};             // reading's copies of a split product
@@ -399,8 +409,9 @@ static void setup_xch(Model& M) {
         K.X.recv = inbox[c];
         K.X.slot = slot;
     }
-    if (g_il) {   // the windows' inboxes, all XNIL
-        const size_t nf = (size_t) XSLOTS * WMAX * N;
+    if (g_il) {   // the windows' inboxes, all XNIL (+1 dedicated slot 2 for graphed k_d2_fcq when MG_WGRAPH=1 so K.jk stays even)
+        const int xslots = (env("MG_WGRAPH") && std::atoi(env("MG_WGRAPH"))) ? XSLOTS + 1 : XSLOTS;
+        const size_t nf = (size_t) xslots * WMAX * N;
         float* in[NC] = {};
         float* h = nullptr;
         if (!p2p) {
@@ -669,8 +680,24 @@ struct Engine {
     int jq = env("MG_JQ") ? std::atoi(env("MG_JQ")) : 1;   // 1: the exchange of eight 15-bit values a word (mg_xq.cuh); only with nw: its vectors have a scale a column part, which k_lr does not read
     int xdma_win = env("MG_XDMA_WIN") ? std::atoi(env("MG_XDMA_WIN")) : 0;   // 1: copy-engine DMA + XNIL bit-exact f32 window/drafter exchange (P2P & nw)
     int xdma_min_t = env("MG_XDMA_MIN_T") ? std::max(1, std::atoi(env("MG_XDMA_MIN_T"))) : 2;
-    void joinp(Card& K, int T, const float* pw, const float* wn) {
+    void joinp(Card& K, int T, const float* pw, const float* wn,
+               const unsigned* djk = nullptr, unsigned off = 0, const unsigned* dmk = nullptr, unsigned moff = 0) {
         const size_t ss = (size_t) T * N;
+        if (djk) {
+            if (nw && xdma_win && M.p2p) {
+                if (T >= xdma_min_t) {
+                    const int slot = (int) (off & 1u);
+                    k_part_reduce_xnil_q<LWP><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, K.xa);
+                    CK(cudaMemcpyAsync(K.XF.send + (size_t) slot * WMAXB * N, K.xa, (size_t) T * N * 4, cudaMemcpyDefault, K.st));
+                    k_join_xnil_wait_q<<<dim3(T, LWP), XQT, 0, K.st>>>(K.xa, K.XF.recv, slot, djk, off, K.c, K.x, pw, wn, K.lx, K.meet, dmk, moff);
+                    return;
+                }
+                k_join_sm_q<LWP><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, K.XF.send, K.XF.recv, djk, off, K.c, K.x, pw, wn, K.lx, K.meet, dmk, moff);
+                return;
+            }
+            k_joinq<SG_O><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, (uint4*) K.XF.send, (uint4*) K.XF.recv, djk, off, K.x, pw, wn, K.lx, K.meet, dmk, moff);
+            return;
+        }
         const unsigned k = K.jk++;
         if (nw && xdma_win && M.p2p) {
             const unsigned mk = K.mk++;
@@ -692,11 +719,25 @@ struct Engine {
     // ---- 30 Dec: a window through k_lw (mg_lw.cuh), k_at1 (mg_at1.cuh) and k_joinq (mg_xq.cuh). MG_NW=0: the launches of 21-22 Dec (also the drafter's); cards with fewer
     // SMs than k_at1's blocks (P5000: 20) keep those too
     int nw = env("MG_NW") ? std::atoi(env("MG_NW")) : 1;
+    int wgraph = env("MG_WGRAPH") ? std::atoi(env("MG_WGRAPH")) : 0;   // 1: startup CUDA graphs + cudaGraphUpload for MG_NW=1 windows & DFlash 2
     int nsm[NC] = {};
+    int n_swa_layers = 0, n_glob_layers = 0;
+    bool wgraph_ok() const { return wgraph && g_il && nw && !(nw & 6) && (jq || (xdma_win && M.p2p)) && M.swa_window > 0; }
+    static void ensure_wgraph_bufs(Card& K) {
+        if (K.dwp) return;
+        K.dwp = (Card::WParam*) dalloc(K, sizeof(Card::WParam));
+        CK(cudaHostAlloc((void**) &K.hwp, sizeof(Card::WParam), cudaHostAllocPortable));
+        std::memset(K.hwp, 0, sizeof(Card::WParam));
+    }
     void sms() {
         for (int c = 0; c < NC; ++c) {
             CK(cudaDeviceGetAttribute(&nsm[c], cudaDevAttrMultiProcessorCount, c));
             if (nsm[c] < 4 * AMS) nw = 0;
+        }
+        n_swa_layers = n_glob_layers = 0;
+        for (const auto& L : M.cards[0].L) {
+            if (L.swa) ++n_swa_layers;
+            else ++n_glob_layers;
         }
     }
     template <int TT, int RL, int WPB>
@@ -727,26 +768,37 @@ struct Engine {
         at1_launch(At1{K.qkvg, (size_t) T * QKVG, QKVG, L.qn, L.kn, (const float4*) (L.swa ? K.rot : K.rot1), L.K, L.V, L.cap, pos0, T, 0, 0, L.swa ? M.swa_window : 0, 0, 0, 0,
                        1.f / sqrtf((float) HD), K.at1p, K.acnt, 0u, K.lx, L.o.nb}, K.come, K.st);
     }
-    void layers_nw(Card& K, int pos0, int T) {
-        if (K.rotp != pos0 || K.rotn < T) k_wrot<<<T, 64, 0, K.st>>>(pos0, M.rope_base, K.rot), K.rotp = pos0, K.rotn = T;   // (the drafter's block at pos0 has made them)
+    void layers_nw(Card& K, int pos0, int T, const Card::WParam* dwp = nullptr, int sb = 0) {
+        if (dwp) k_wrot<<<T, 64, 0, K.st>>>(&dwp->pos0, M.rope_base, K.rot);
+        else if (K.rotp != pos0 || K.rotn < T) k_wrot<<<T, 64, 0, K.st>>>(pos0, M.rope_base, K.rot), K.rotp = pos0, K.rotn = T;   // (the drafter's block at pos0 has made them)
+        const unsigned* const djk = dwp ? &dwp->jk0 : nullptr;
+        const unsigned* const dmk = dwp ? &dwp->mk0 : nullptr;
+        int n_swa = 0, n_g0 = 0, n_g1 = 0;
         for (int il = 0; il < NL; ++il) {
             Layer& L = K.L[(size_t) il];
             if (K.wfeat)
                 for (int k = 0; k < 5; ++k)
-                    if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat + (size_t) wfrow * D2FC, nullptr);
+                    if (FEAT_L[k] == il) {
+                        if (dwp) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat, nullptr, &dwp->wfrow);
+                        else k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat + (size_t) wfrow * D2FC, nullptr);
+                    }
             lw_T(K, QKV, L.qkvg, K.lx, T, K.qkvg, QKVG);
             if (nw & 2) {   // (for tests: the attention's four launches of 21 Dec)
                 k_qkw<LWP><<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, (size_t) T * QKVG);
                 window_attn(K, L, pos0, T, L.swa ? M.swa_window : 0, 1.f / sqrtf((float) HD));
                 k_lrprep<0, NBD, 1><<<T, 1024, 0, K.st>>>(K.o, QC, L.o.nb, K.lx, (size_t) T * QC);
+            } else if (dwp) {
+                At1 A{K.qkvg, (size_t) T * QKVG, QKVG, L.qn, L.kn, (const float4*) (L.swa ? K.rot : K.rot1), L.K, L.V, L.cap, pos0, T, 0, 0, L.swa ? M.swa_window : 0, 0, 0, 0,
+                      1.f / sqrtf((float) HD), K.at1p, K.acnt, 0u, K.lx, L.o.nb};
+                at1_launch_graph(A, L.swa || sb == 0, &dwp->at1, L.swa ? 0 : 1, n_swa, n_g0, n_g1, K.st);
             } else at1(K, L, pos0, T);
             lw_T(K, WO, L.o, K.lx, T, K.part, N);
-            joinp(K, T, L.pa, L.fn);
+            joinp(K, T, L.pa, L.fn, djk, 2u * il, dmk, 2u * il);
             lw_T(K, GU, L.gu, K.lx, T, K.gu, 2 * FFC);
             if (nw & 4) k_lrprep<1, NBD, LWP><<<T, 1024, 0, K.st>>>(K.gu, 2 * FFC, L.fd.nb, K.lx, (size_t) T * 2 * FFC);
             else k_silup<LWP><<<dim3(T, LWP), 320, 0, K.st>>>(K.gu, 2 * FFC, (size_t) T * 2 * FFC, L.fd.nb, K.lx);
             lw_T(K, WD, L.fd, K.lx, T, K.part, N);
-            joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an);
+            joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an, djk, 2u * il + 1u, dmk, 2u * il + 1u);
         }
         lw_T(K, HEAD, K.out, K.lx, T, K.logits, VH);
         k_capsum<LWP><<<cdiv(T * VH, 256), 256, 0, K.st>>>(K.logits, T * VH, M.logit_scale, M.softcap);
@@ -793,49 +845,119 @@ struct Engine {
     std::function<void(int)> before_window;   // the drafter: the committed rows still waiting into its context before they are overwritten
     int wfrow = 0;                            // the window's features go to rows wfrow .. of Card::wfeat (behind the waiting ones)
     bool capture_rfeat = true;                // MG_D2_INJ: skip k_d2_feat on read chunks outside the drafter's ring window
-    void window(int c, int pos0, int T) {
-        Card& K = M.cards[c];
-        CK(cudaSetDevice(c));
-        if (before_window) before_window(c);
-        const float scale = 1.f / sqrtf((float) HD);
+    void window_body_nw(Card& K, int c, int pos0, int T, const Card::WParam* dwp, int sb) {
+        if (dwp) CK(cudaMemcpyAsync(K.dwp, K.hwp, sizeof(Card::WParam), cudaMemcpyHostToDevice, K.st));
         CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
         k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
         k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, K.xa, nullptr, N, EPS);
         k_lrprep<0><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
-        if (nw) layers_nw(K, pos0, T);
-        for (int il = nw ? NL : 0; il < NL; ++il) {
-            Layer& L = K.L[(size_t) il];
-            if (K.wfeat)   // the drafter's features (mg_draft.cuh)
-                for (int k = 0; k < 5; ++k)
-                    if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat + (size_t) wfrow * D2FC, nullptr);
-            lr_T(K, QKV, L.qkvg, K.lx, T, K.qkvg, QKVG);   // (its vector: made by the join before)
-            k_qkw<<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, (size_t) T * QKVG);
-            const int win = L.swa ? M.swa_window : 0, last = pos0 + T - 1;
-            if (wattn) {
-                window_attn(K, L, pos0, T, win, scale);
-            } else {
-                const int S = std::max(1, std::min(112, cdiv(last - (win > 0 ? std::max(0, last - win + 1) : 0) + 1, AT)));
-                k_attn_part<1, 4><<<dim3(S, T, 4), AT, 0, K.st>>>(K.qkvg, QKVG, T, L.K, L.V, L.cap, pos0, win, S, scale, K.apart, nullptr);
-                k_attn_comb<<<dim3(T, QHC), HD, 0, K.st>>>(K.apart, S, K.qkvg, QKVG, K.o, nullptr);
-            }
-            lr<0>(K, WO, L.o, K.o, QC, T, K.part, N);
-            joinp(K, T, L.pa, L.fn);
-            lr_T(K, GU, L.gu, K.lx, T, K.gu, 2 * FFC);
-            lr<1>(K, WD, L.fd, K.gu, 2 * FFC, T, K.part, N);
-            joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an);
-        }
-        if (!nw) {
-            lr_T(K, HEAD, K.out, K.lx, T, K.logits, VH);
-            k_softcap<<<cdiv(T * VH, 256), 256, 0, K.st>>>(K.logits, T * VH, M.logit_scale, M.softcap);
-        }
+        layers_nw(K, pos0, T, dwp, sb);
         k_argmax_t<<<T, 1024, 0, K.st>>>(K.logits, VH, VH * c, K.am);
         CK(cudaMemcpyAsync(am[c], K.am, 8 * T, cudaMemcpyDeviceToHost, K.st));
+    }
+    void window(int c, int pos0, int T) {
+        Card& K = M.cards[c];
+        CK(cudaSetDevice(c));
+        if (before_window) before_window(c);
+        if (nw) {
+            const At1Lv v0 = at1_level(pos0, 0), v1 = at1_level(pos0 + T - 1, 0);
+            const bool same_g = v0.wpb == v1.wpb && v0.G == v1.G;
+            const int lo_s = M.swa_window > 0 && pos0 >= M.swa_window ? pos0 - M.swa_window + 1 : 0;
+            const int zb_s = lo_s / 160, S_s = (pos0 + T - 1) / 160 - zb_s + 1;
+            const int sb = v0.wpb == 5 ? 0 : 1;
+            const int U_g = v0.wpb * 32 * v0.G;
+            const int S_g0 = ((sb && T > 4) ? (pos0 + 3) : (pos0 + T - 1)) / U_g + 1;
+            const int S_g1 = (sb && T > 4) ? ((pos0 + T - 1) / U_g + 1) : 0;
+            const int wf = K.wfeat != nullptr ? 1 : 0;
+            const bool use_wg = wgraph_ok() && same_g && S_s <= AMS && S_g0 <= AMS && S_g1 <= AMS;
+            if (use_wg) {
+                ensure_wgraph_bufs(K);
+                K.hwp->pos0 = pos0;
+                K.hwp->jk0 = K.jk;
+                K.hwp->mk0 = K.mk;
+                K.hwp->wfrow = wfrow;
+                K.hwp->at1 = At1GraphDyn{pos0, 0, zb_s, S_s, 0, S_g0, 0, S_g1, v0.G, K.come};
+                cudaGraphExec_t& exec = K.wg[T][sb][wf];
+                if (!exec) {
+                    cudaGraph_t g;
+                    CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+                    window_body_nw(K, c, pos0, T, K.dwp, sb);
+                    CK(cudaStreamEndCapture(K.st, &g));
+                    CK(cudaGraphInstantiate(&exec, g, 0));
+                    CK(cudaGraphUpload(exec, K.st));
+                    CK(cudaGraphDestroy(g));
+                }
+                CK(cudaGraphLaunch(exec, K.st));
+                K.jk += 2 * NL;
+                K.mk += 2 * NL;
+                K.come += (unsigned) (n_swa_layers * S_s + n_glob_layers * (S_g0 + S_g1));
+                K.rotp = pos0, K.rotn = T;
+            } else {
+                window_body_nw(K, c, pos0, T, nullptr, sb);
+            }
+        } else {
+            const float scale = 1.f / sqrtf((float) HD);
+            CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
+            k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
+            k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, K.xa, nullptr, N, EPS);
+            k_lrprep<0><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
+            for (int il = 0; il < NL; ++il) {
+                Layer& L = K.L[(size_t) il];
+                if (K.wfeat)   // the drafter's features (mg_draft.cuh)
+                    for (int k = 0; k < 5; ++k)
+                        if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat + (size_t) wfrow * D2FC, nullptr);
+                lr_T(K, QKV, L.qkvg, K.lx, T, K.qkvg, QKVG);   // (its vector: made by the join before)
+                k_qkw<<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, (size_t) T * QKVG);
+                const int win = L.swa ? M.swa_window : 0, last = pos0 + T - 1;
+                if (wattn) {
+                    window_attn(K, L, pos0, T, win, scale);
+                } else {
+                    const int S = std::max(1, std::min(112, cdiv(last - (win > 0 ? std::max(0, last - win + 1) : 0) + 1, AT)));
+                    k_attn_part<1, 4><<<dim3(S, T, 4), AT, 0, K.st>>>(K.qkvg, QKVG, T, L.K, L.V, L.cap, pos0, win, S, scale, K.apart, nullptr);
+                    k_attn_comb<<<dim3(T, QHC), HD, 0, K.st>>>(K.apart, S, K.qkvg, QKVG, K.o, nullptr);
+                }
+                lr<0>(K, WO, L.o, K.o, QC, T, K.part, N);
+                joinp(K, T, L.pa, L.fn);
+                lr_T(K, GU, L.gu, K.lx, T, K.gu, 2 * FFC);
+                lr<1>(K, WD, L.fd, K.gu, 2 * FFC, T, K.part, N);
+                joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an);
+            }
+            lr_T(K, HEAD, K.out, K.lx, T, K.logits, VH);
+            k_softcap<<<cdiv(T * VH, 256), 256, 0, K.st>>>(K.logits, T * VH, M.logit_scale, M.softcap);
+            k_argmax_t<<<T, 1024, 0, K.st>>>(K.logits, VH, VH * c, K.am);
+            CK(cudaMemcpyAsync(am[c], K.am, 8 * T, cudaMemcpyDeviceToHost, K.st));
+        }
         if (tops) {
             k_top_keys<<<dim3(TOPL, T), 1024, 0, K.st>>>(K.logits, nullptr, VH, VH * c, TOPS, tp_d[c], VH);
             CK(cudaMemcpyAsync(tp_h[c], tp_d[c], (size_t) T * TOPL * TOPS * 8, cudaMemcpyDeviceToHost, K.st));
         }
         CK(cudaPeekAtLastError());   // (a launch the card refused: a window with a kernel left out would write nonsense)
         CK(cudaStreamSynchronize(K.st));
+    }
+    void precapture_graphs() {
+        if (!wgraph_ok()) return;
+        const double t0 = now_s();
+        const int wf = M.cards[0].wfeat != nullptr ? 1 : 0;
+        g_pool.both([&](int c) {
+            Card& K = M.cards[c];
+            CK(cudaSetDevice(c));
+            ensure_wgraph_bufs(K);
+            for (int T = 1; T <= WMAX; ++T) {
+                for (int sb = 0; sb < 2; ++sb) {
+                    cudaGraphExec_t& exec = K.wg[T][sb][wf];
+                    if (exec) continue;
+                    cudaGraph_t g;
+                    CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+                    window_body_nw(K, c, 0, T, K.dwp, sb);
+                    CK(cudaStreamEndCapture(K.st, &g));
+                    CK(cudaGraphInstantiate(&exec, g, 0));
+                    CK(cudaGraphUpload(exec, K.st));
+                    CK(cudaGraphDestroy(g));
+                }
+            }
+            CK(cudaStreamSynchronize(K.st));
+        });
+        std::fprintf(stderr, "mg: pre-captured window CUDA graphs (1..%d) in %.0f ms\n", WMAX, (now_s() - t0) * 1e3);
     }
     // next[i]: the greedy token after toks[i]
     void runw(const int* toks, int T, int pos0, int* next, std::FILE* flog = nullptr) {
@@ -1350,7 +1472,12 @@ struct MgServe : q4e::ServeEngine {
         pk.restore(snaps.back()), hi = snaps.back().hi;
         std::fprintf(stderr, "mg serve: a conversation of %d tokens back from RAM in %.0f ms (%d shared)\n", (int) toks.size(), (now_s() - t0) * 1e3, bs);
     }
-    MgServe(Model& m, Engine& e, Drafter* d = nullptr) : M(m), E(e), hl((size_t) VOCAB), dr(d), pk(m, d) {}
+    MgServe(Model& m, Engine& e, Drafter* d = nullptr) : M(m), E(e), hl((size_t) VOCAB), dr(d), pk(m, d) {
+        if (E.wgraph_ok()) {
+            E.precapture_graphs();
+            if (dr) dr->precapture_graphs();
+        }
+    }
     int vocab() const override { return VOCAB; }
     int image_pad() const override { return 202047; }   // < |reserved_special_token_2047|>: never emitted for text; GENI runs of it are picture cells
     int image_width() const override { return N; }
