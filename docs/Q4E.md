@@ -529,6 +529,11 @@ Not measured: UD-Q2_K_XL's quality against llama.cpp (no KL run yet). What has b
 IQ3_XXS decoder exactly on 20,000 random superblocks (PR #90 review), and that UD-Q3_K_XL is unchanged: byte-identical replies
 before and after on three prompts, within 1.3 % in time.
 
+**Two Quadro P5000 with UD-Q2_K_XL: please pull and build again** if yours is from before 1 Jan 2027 (late). The P5000's own decoders for reading
+(f32, and `Q4E_PF_DP4A`'s) did not look at the mark: they took IQ3_XXS rows from IQ3_S's grid and four times too big, so a prompt was read with wrong
+weights, and only writing was right. SocketSmith found it ([#163](https://github.com/Megla123/Scream-P100/pull/163)). On 200,000 random superblocks of each type both
+decoders now give the P100 decoder's values up to f16's rounding. The other cards never had it.
+
 The room it frees goes to the K/V cache on the cards: at load 5.81 GB stay free a card (UD-Q4_K_XL: 3.01 GB), and slot 0 keeps
 270,532 positions on the cards instead of 21,792, so a long conversation reads less from host memory. Measured in one window
 (12 Dec 2026, 125 W a card, the four-chat config, both weights):

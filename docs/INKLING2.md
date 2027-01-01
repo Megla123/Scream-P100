@@ -1574,7 +1574,7 @@ the engine's reading cost by depth (`read_scale × (0.941 + 1.396e-5 × depth)` 
 ## Switches (`INK2_*`, environment of the engine)
 
 Defaults in brackets. Presence switches (on when set at all): `INK2_STARE` (the first kernels), `INK2_FUSE_OFF`,
-`INK2_ATTN_OLD`, `INK2_MT`, `INK2_GRAF`, `INK2_ROWS2`, `INK2_FP4_ILV`, `INK2_PF_OFF` (no reading path). Value switches:
+`INK2_ATTN_OLD`, `INK2_MT`, `INK2_GRAF` (a forward of one token as a CUDA graph; no gain on a P100), `INK2_ROWS2`, `INK2_FP4_ILV`, `INK2_PF_OFF` (no reading path). Value switches:
 `INK2_T1TT` (1), `INK2_WIN_SEG` (0), `INK2_PERM` (0), `INK2_FEED_T` (8, rows of a window when a short piece is read; 16 before p23), `INK2_PF_MIN` (31, the shortest piece on the
 reading path; 41 before p27, 17 before p23), `INK2_PF_CHUNK` (2048),
 `INK2_PF_QSF` (1024, smaller on its own past 96k), `INK2_PF_SMB` (MB for the score matrix), `INK2_PF_ATTB` (1),
