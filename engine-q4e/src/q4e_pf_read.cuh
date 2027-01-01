@@ -1566,11 +1566,29 @@ struct Reader {
         kid = kid && pos0 + T + 1 <= en.kv_cache;   // (the MTP layer's rows one further; a chunk past the cache ends the identity)
         g_kid = kid;
         en.ple_ask(toks, T, en.hist);
-        for (int t = 0; t < T; ++t) {
-            en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
-            en.ple_rows(toks[t], h_pemb[s] + (size_t) t * N);
-            en.hist.push_back(toks[t]);
-            if (mtp) en.emb_row(toks[t + 1], pos0 + t + 1, h_memb[s] + (size_t) t * N);
+        if (ple_host_on() && PleHostPool::instance().threads() > 1 && T >= 64) {
+            std::vector<PleCtx3> ctxs((size_t) T);
+            const int h0 = (int) en.hist.size();
+            for (int t = 0; t < T; ++t) {
+                const int p1 = t >= 1 ? toks[t - 1] : (h0 >= 1 ? en.hist[(size_t) (h0 - 1)] : -1);
+                const int p2 = t >= 2 ? toks[t - 2] : (h0 + t >= 2 ? en.hist[(size_t) (h0 + t - 2)] : -1);
+                ctxs[(size_t) t] = ple_make_ctx3(toks[t], p1, p2, en.ple_eos, en.ple_image, IMAGE_TOK);
+            }
+            PleHostPool::instance().parallel_for(T, [&](int lo, int hi) {
+                for (int t = lo; t < hi; ++t) {
+                    en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
+                    en.ple_rows_ctx(ctxs[(size_t) t], h_pemb[s] + (size_t) t * N);
+                    if (mtp) en.emb_row(toks[t + 1], pos0 + t + 1, h_memb[s] + (size_t) t * N);
+                }
+            });
+            en.hist.insert(en.hist.end(), toks, toks + T);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
+                en.ple_rows(toks[t], h_pemb[s] + (size_t) t * N);
+                en.hist.push_back(toks[t]);
+                if (mtp) en.emb_row(toks[t + 1], pos0 + t + 1, h_memb[s] + (size_t) t * N);
+            }
         }
         return s;
     }
