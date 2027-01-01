@@ -2,6 +2,9 @@
 // (Q4E_ON=a3p: the next tile's rows loaded while the current one is summed) at 36k and 137k positions (the card's rows: the
 // identity), T = 1, 2, 4, 8, random K / V / q and lists of 512 random blocks plus the tail, on card 0, 200 launches in a CUDA graph;
 // checks the same bits (every part, and nothing else written). Build: nvcc -O3 -std=c++17 -arch=sm_60 -I../src -o mb_a3p mb_a3p.cu
+#if Q4E_KV_INT8
+#error "f16-only benchmark: build without -DQ4E_KV_INT8 (Q4E_KV_INT8=0)"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>

@@ -1,5 +1,8 @@
 // mb_lprep.cu (1 Jan 2027): a window's attention behind 2,051 positions, Q4E_ON=lline: the launch of the scores with the attention's norms, turns and new K / V (k_l_score<T, 2>) against k_w_attn_prep and
 // k_l_score<T, 0>, T_ONLY tokens, one K / V tier and two (shuffled slots): q, the K / V rows on the card and in host memory, the scores, their histogram and the new keys must be the same bits
+#if Q4E_KV_INT8
+#error "f16-only benchmark: build without -DQ4E_KV_INT8 (Q4E_KV_INT8=0)"
+#endif
 #include "mb_chain_fw.hpp"
 #include "q4e_long.cuh"
 #ifndef T_ONLY

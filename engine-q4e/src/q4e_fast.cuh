@@ -520,8 +520,12 @@ __global__ void k_attn_prep(float* __restrict__ qkv, const float* __restrict__ q
         r = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i - 32] * sn + t[i] * cs;
     }
     if (isk) {
+#if Q4E_KV_INT8
+        kv_q8_store(kv_row(K, (size_t) pos), kv_row(V, (size_t) pos), nullptr, nullptr, i, r, qkv[8 * 512 + 256 + i]);
+#else
         K[(size_t) pos * 256 + i] = __float2half_rn(r);
         V[(size_t) pos * 256 + i] = __float2half_rn(qkv[8 * 512 + 256 + i]);
+#endif
     } else {
         h[i] = r;
     }
@@ -538,12 +542,27 @@ __global__ void k_attn_dec2(const float* __restrict__ qkv, const __half* __restr
     __syncthreads();
     float mx = -INFINITY;
     for (int p = t; p < n; p += blockDim.x) {
+#if Q4E_KV_INT8
+        const uint8_t* kp = kv_row(K, (size_t) p);
+        float a = 0.f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float ks = kv_scale<true>(kp, b);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int i = 8 * b + j;
+                const float4 kk = kv_deq8(kv_w4<true>(kp, i), ks);
+                a += qs[4 * i] * kk.x + qs[4 * i + 1] * kk.y + qs[4 * i + 2] * kk.z + qs[4 * i + 3] * kk.w;
+            }
+        }
+#else
         const __half* kp = K + (size_t) p * 256;
         float a = 0.f;
         for (int i = 0; i < 64; ++i) {
             const float4 kk = ldh4(kp + 4 * i);
             a += qs[4 * i] * kk.x + qs[4 * i + 1] * kk.y + qs[4 * i + 2] * kk.z + qs[4 * i + 3] * kk.w;
         }
+#endif
         a *= scale;
         s[p] = a;
         mx = fmaxf(mx, a);
@@ -563,7 +582,11 @@ __global__ void k_attn_dec2(const float* __restrict__ qkv, const __half* __restr
     sum = block_sum(sum);
     __syncthreads();
     float acc = 0.f;
+#if Q4E_KV_INT8
+    for (int p = 0; p < n; ++p) acc += s[p] * kv_ld1(kv_row(V, (size_t) p), t);
+#else
     for (int p = 0; p < n; ++p) acc += s[p] * __half2float(V[(size_t) p * 256 + t]);
+#endif
     out[h * 256 + t] = acc / sum * sigm(qh[256 + t]);
 }
 

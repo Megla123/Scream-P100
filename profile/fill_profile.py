@@ -12,7 +12,8 @@
              flash-next-q4_k_xl-512k.template.json (README, "Unsloth's UD-Q4_K_XL"; its 256k one with
              --template profile/flash-next-q4_k_xl-256k.template.json); edge0: Edge0's Edge0-145B-NVFP4,
              flash-next-edge0-512k.template.json (README, "Edge0-145B"); qwen4_35b: Unsloth's UD-Q4_K_XL of Qwen4-35B-A3B,
-             on q4e (engine-q4e/build/q4e) qwen4-35b-q4e-768k.template.json, or its -one template with --one-chat (docs/Q4E.md);
+             on q4e (engine-q4e/build/q4e; engine-q4e/build-int8/q4e with --exe, setup.sh passes it) qwen4-35b-q4e-768k.template.json,
+             or its -one template with --one-chat (docs/Q4E.md);
              with --engine split qwen4-35b-q4_k_xl-768k.template.json and build-q35/split/strata-split-2 (docs/QWEN4-35B.md; its
              draft layer is in the GGUF, so --mtp is unused)
 --engine     for qwen4_35b: q4e (default), our own engine (four chats at once, or one with --one-chat; docs/Q4E.md); split:
@@ -46,7 +47,9 @@
 --draft-vocab another draft vocabulary than engine/data/draft_vocab_sl.bin, e.g. engine/data/draft_vocab_en.bin
 --exe        the engine, if build.sh was run with another build directory (default build/split/strata-split-2; with
              --ram 32, and --ram 64 with --model q4_k_xl, the low-RAM engine, build-32g/split/strata-split-2 from
-             'bash build.sh --32g')
+             'bash build.sh --32g'; q4e's own builds: engine-q4e/build/q4e, or engine-q4e/build-p5000/q4e with --p5000;
+             for the int8 K/V build: engine-q4e/build-int8/q4e, or engine-q4e/build-p5000-int8/q4e with --p5000;
+             setup.sh passes --exe itself)
 --gpu        the two P100 as nvidia-smi numbers them (default "0,1")
 --ram        96 (default): the template as it is; 64: the 64 GB mode. With IQ3_S (README, "64 GB of RAM"): FNX_PLE_RAM=0,
              FNX_EXPERT_DYN_GIB=13, --max-context 262144 without YaRN, --conversation-cache-mib 2000. With --model q4_k_xl
@@ -181,7 +184,9 @@ def main():
     ap.add_argument("--route-prior", default="0")
     ap.add_argument("--draft-vocab", help="another draft vocabulary (default engine/data/draft_vocab_sl.bin)")
     ap.add_argument("--exe", help="the engine (default build/split/strata-split-2; with --ram 32, and --ram 64 with q4_k_xl, "
-                                  "build-32g/split/strata-split-2)")
+                                  "build-32g/split/strata-split-2; q4e's own builds: engine-q4e/build/q4e, or "
+                                  "engine-q4e/build-p5000/q4e with --p5000; for the int8 K/V build: "
+                                  "engine-q4e/build-int8/q4e, or engine-q4e/build-p5000-int8/q4e with --p5000)")
     ap.add_argument("--gpu", default="0,1")
     ap.add_argument("--ram", choices=["96", "64", "32"], default="96",
                     help="64: the 64 GB mode (README, \"64 GB of RAM\"; with q4_k_xl docs/GUIDE.md, \"UD-Q4_K_XL on 64 GB\"); "

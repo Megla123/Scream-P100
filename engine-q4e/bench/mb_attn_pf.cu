@@ -3,6 +3,9 @@
 // k_attn3_ilp (the score's 256 products in 4 partial sums) and q4e_pf.cuh's k_pf_qsa (K into registers): other bits, compared by
 // the largest relative difference.
 // Build: nvcc -O3 -std=c++17 -arch=sm_60 -ccbin g++-13 -I../src -o mb_attn_pf mb_attn_pf.cu
+#if Q4E_KV_INT8
+#error "f16-only benchmark: build without -DQ4E_KV_INT8 (Q4E_KV_INT8=0)"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
