@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
     auto load = [&](P12& q, int r, int c) {
         if (e8) q.ab = __ldg((const uint4*) w + (size_t) r * nq + c + lane); else q.load(w + (size_t) r * nq * 6, nq, c, lane);
     };
-#if HY41_P5000
+#if HY41_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
     float s[RPW * TM < P ? P : RPW * TM];
 #pragma unroll
     for (int i = 0; i < P; ++i) s[i] = 0.f;
@@ -172,6 +172,33 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
 #pragma unroll
                 for (int r = 0; r < RPW; ++r) n[r].ab = make_uint4(0, 0, 0, 0), n[r].c = make_uint2(0, 0);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float2 wf[RPW][4];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                wf[r][0] = __half22float2(as_h2(v[r][h].x));
+                wf[r][1] = __half22float2(as_h2(v[r][h].y));
+                wf[r][2] = __half22float2(as_h2(v[r][h].z));
+                wf[r][3] = __half22float2(as_h2(v[r][h].w));
+            }
+#pragma unroll
+            for (int t = 0; t < TM; ++t) {
+                const uint4 x = xs[t][h][lane];
+                const float2 x0 = __half22float2(as_h2(x.x)), x1 = __half22float2(as_h2(x.y)), x2 = __half22float2(as_h2(x.z)), x3 = __half22float2(as_h2(x.w));
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    float acc = s[r * TM + t];
+                    acc = fmaf(wf[r][0].x, x0.x, fmaf(wf[r][0].y, x0.y, acc));
+                    acc = fmaf(wf[r][1].x, x1.x, fmaf(wf[r][1].y, x1.y, acc));
+                    acc = fmaf(wf[r][2].x, x2.x, fmaf(wf[r][2].y, x2.y, acc));
+                    acc = fmaf(wf[r][3].x, x3.x, fmaf(wf[r][3].y, x3.y, acc));
+                    s[r * TM + t] = acc;
+                }
+            }
+        }
+#else
 #pragma unroll
         for (int t = 0; t < TM; ++t)
 #pragma unroll
@@ -189,6 +216,7 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
                     const float2 f = __half22float2(a[r][t]);
                     s[r * TM + t] += f.x + f.y, a[r][t] = as_h2(0u);
                 }
+#endif
 #endif
     }
     const float o1 = sums_to_lanes<P>(s);

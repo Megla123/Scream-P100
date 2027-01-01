@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(128) k_att_v8(const float* __restrict__ S, int
     float mx = sk;
     for (int i = 0; i < nm; ++i) mx = fmaxf(mx, M[((size_t) t * MS + i) * H + hb + hd]);
     float es = kp ? 0.f : __expf(sk - mx);
-#if HY41_P5000
+#if HY41_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
     float acc[8][8];
 #pragma unroll
     for (int h = 0; h < 8; ++h)
@@ -55,9 +55,8 @@ __global__ void __launch_bounds__(128) k_att_v8(const float* __restrict__ S, int
         const uint4 z = make_uint4(0, 0, 0, 0);
 #pragma unroll
         for (int i = 0; i < UT; ++i) {
-            const uint4* r = (const uint4*) (K.rows + (size_t) (at[i] - K.base) * KROW + d8);
-            a[i] = at[i] >= 0 ? __ldg(r) : z;
-            b[i] = at[i] >= 0 && k0 + 2 * (pr + PS * i) + 1 < nk ? __ldg(r + KROW / 8) : z;
+            a[i] = at[i] >= 0 ? __ldg((const uint4*) (K.row_at(at[i]) + d8)) : z;
+            b[i] = at[i] >= 0 && k0 + 2 * (pr + PS * i) + 1 < nk ? __ldg((const uint4*) (K.row_at(at[i] + 1) + d8)) : z;
         }
         sc = k0 + 2 * kp < nk ? __ldg((const float2*) (st + k0)) : make_float2(-INFINITY, -INFINITY);
         names(k0 + KS);
@@ -114,12 +113,28 @@ __global__ void __launch_bounds__(128) k_att_v8(const float* __restrict__ S, int
 #pragma unroll
         for (int i = 0; i < KP; ++i) {
             const uint4 x = *(const uint4*) (wp + i * 16), y = *(const uint4*) (wp + i * 16 + 4), c = *(const uint4*) (v0 + i * KVL), d = *(const uint4*) (v1 + i * KVL);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            const float2 wf[8] = {
+                __half22float2(as_h2(x.x)), __half22float2(as_h2(x.y)), __half22float2(as_h2(x.z)), __half22float2(as_h2(x.w)),
+                __half22float2(as_h2(y.x)), __half22float2(as_h2(y.y)), __half22float2(as_h2(y.z)), __half22float2(as_h2(y.w))
+            };
+            const float2 vf[8] = {
+                __half22float2(as_h2(c.x)), __half22float2(as_h2(c.y)), __half22float2(as_h2(c.z)), __half22float2(as_h2(c.w)),
+                __half22float2(as_h2(d.x)), __half22float2(as_h2(d.y)), __half22float2(as_h2(d.z)), __half22float2(as_h2(d.w))
+            };
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[h][j] = fmaf(wf[h].x, vf[j].x, fmaf(wf[h].y, vf[j].y, acc[h][j]));
+#else
             const uint32_t wv[8] = {x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w}, v[8] = {c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w};
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[h][j] = add_h(wv[h], v[j], acc[h][j]);
+#endif
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         if ((k0 & (FB - KS)) == FB - KS || k0 + KS >= nk) {
             const __half2 c = as_h2(0x24002400u);   // 2^-6
 #pragma unroll
@@ -131,6 +146,7 @@ __global__ void __launch_bounds__(128) k_att_v8(const float* __restrict__ S, int
                     acc[h][2 * j] = acc[h][2 * j + 1] = as_h2(0u);
                 }
         }
+#endif
 #endif
     }
     __syncthreads();
@@ -147,6 +163,8 @@ __global__ void __launch_bounds__(128) k_att_v8(const float* __restrict__ S, int
         for (int i = 0; i < KP; ++i) s += fs[i * 16 + hd];
 #if HY41_P5000
         fs[hd] = 1.f / (AV_XS * s);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+        fs[hd] = 1.f / (ESC * AV_XS * s);
 #else
         fs[hd] = 64.f / (ESC * AV_XS * s);
 #endif
@@ -157,7 +175,7 @@ __global__ void __launch_bounds__(128) k_att_v8(const float* __restrict__ S, int
     for (int h = 0; h < 8; ++h) {
         const float inv = fs[hg * 8 + h];
         uint32_t r[4];
-#if HY41_P5000
+#if HY41_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
 #pragma unroll
         for (int j = 0; j < 4; ++j) r[j] = h2_of(acc[h][2 * j] * inv, acc[h][2 * j + 1] * inv);
 #else

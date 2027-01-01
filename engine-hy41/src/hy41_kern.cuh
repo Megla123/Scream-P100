@@ -3,6 +3,7 @@
 // run in FP16 pairs, their block sums in FP32.
 #pragma once
 #include <cuda_fp16.h>
+#include "../../scripts/kepler_fp16_compat.cuh"
 #include <cuda_runtime.h>
 #include "hy41_shapes.h"
 #include "hy41_stamp.cuh"
@@ -356,7 +357,7 @@ __device__ __forceinline__ void rope_by(float& a, float& b, float2 cs) {
 // block (t, 0): the query latent / its rms * w, in place; (t, 1): the K/V row [rms(c) w (512) | k_pe roped (64)] into the cache; (t, 2): the
 // indexer's key / rms * w
 __global__ void __launch_bounds__(256) k_mla_prep(float* qr, const float* qw, const float* kvr, const float* kw, __half* cache, int ring, float* ik, const float* ikw,
-                                                  const int* pos, float base) {
+                                                  const int* pos, float base, __half* cache_h = nullptr, int kv_vram = 0) {
     __shared__ float red[32];
     const int t = blockIdx.x, what = blockIdx.y, th = threadIdx.x;
     float ss = 0;
@@ -367,7 +368,13 @@ __global__ void __launch_bounds__(256) k_mla_prep(float* qr, const float* qw, co
         for (int i = th; i < QLR; i += 256) r[i] *= k * qw[i];
     } else if (what == 1) {
         const float* r = kvr + (size_t) t * KROW;
-        __half* o = cache + (size_t) (ring ? pos[t] % ring : pos[t]) * KROW;
+        const int pp = pos[t];
+#ifdef HY41_K80
+        __half* o = (!ring && cache_h && pp >= kv_vram) ? cache_h + (size_t) (pp - kv_vram) * KROW : cache + (size_t) (ring ? pp % ring : pp) * KROW;
+#else
+        (void) cache_h; (void) kv_vram;
+        __half* o = cache + (size_t) (ring ? pp % ring : pp) * KROW;
+#endif
         for (int i = th; i < KVL; i += 256) ss += r[i] * r[i];
         const float k = rsqrtf(block_sum(ss, red) / KVL + EPS);
         for (int i = th; i < KVL; i += 256) o[i] = __float2half(r[i] * k * kw[i]);
@@ -390,7 +397,7 @@ constexpr int MHG = 8, MLA_PART = 8192, MSUB = 16;
 // the k-th position of a selection: the four of each picked group, then the token's own group
 __device__ __forceinline__ int list_at(const int* grp, int p, int k) { return k < TOPPOOL * KPOOL ? grp[k >> 2] * KPOOL + (k & 3) : p / KPOOL * KPOOL + k - TOPPOOL * KPOOL; }
 __global__ void __launch_bounds__(256) k_mla_part(const float* qa, const float* qs, float base, const __half* cache, const int* pos, int window, const int* sel, const int* nsel, int H, int per,
-                                                  int dp, float* opart, float* mlpart) {   // dp >= 0: drafts behind position dp - 1, whose choice sel is; then the block up to their own
+                                                  int dp, float* opart, float* mlpart, const __half* cache_h = nullptr, int kv_vram = 0) {   // dp >= 0: drafts behind position dp - 1, whose choice sel is; then the block up to their own
     constexpr int RV = KROW / 8, NU = (MSUB * RV + 255) / 256;
     constexpr float scale = 1.f / 16.f;   // 1 / sqrt(256)
     __shared__ __align__(16) __half rows[MSUB][KROW];
@@ -430,7 +437,13 @@ __global__ void __launch_bounds__(256) k_mla_part(const float* qa, const float* 
             if (i < tot) {
                 const int j = i / RV, k = i - j * RV;
                 const int pp = !list ? lo + c0 + j : !dr ? list_at(sel + (size_t) t * TOPPOOL, p, c0 + j) : c0 + j < nh ? list_at(sel, dp - 1, c0 + j) : dp + c0 + j - nh;
-                buf[u] = __ldg((const int4*) (cache + (size_t) (window ? pp % RING : pp) * KROW) + k);
+#ifdef HY41_K80
+                const __half* rp = (!window && cache_h && pp >= kv_vram) ? cache_h + (size_t) (pp - kv_vram) * KROW : cache + (size_t) (window ? pp % RING : pp) * KROW;
+#else
+                (void) cache_h; (void) kv_vram;
+                const __half* rp = cache + (size_t) (window ? pp % RING : pp) * KROW;
+#endif
+                buf[u] = __ldg((const int4*) rp + k);
             }
         }
 #pragma unroll
@@ -769,6 +782,14 @@ __device__ __forceinline__ __half2 word_dot(uint32_t w, const uint4 x, __half2 a
     a = p5_hfma2(p2, as_h2(x.z), a);
     return p5_hfma2(p3, as_h2(x.w), a);
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+__device__ __forceinline__ float word_dot_f32(uint32_t w, float2 x0, float2 x1, float2 x2, float2 x3) {
+    float d = fmaf((float) ((int) (w & 15u) - 8), x0.x, (float) ((int) ((w >> 16) & 15u) - 8) * x0.y);
+    d = fmaf((float) ((int) ((w >> 4) & 15u) - 8), x1.x, fmaf((float) ((int) ((w >> 20) & 15u) - 8), x1.y, d));
+    d = fmaf((float) ((int) ((w >> 8) & 15u) - 8), x2.x, fmaf((float) ((int) ((w >> 24) & 15u) - 8), x2.y, d));
+    return fmaf((float) ((int) ((w >> 12) & 15u) - 8), x3.x, fmaf((float) ((int) ((w >> 28) & 15u) - 8), x3.y, d));
+}
+#endif
 template <int JT>   // rows 4 rq .. + 3 of a strip times JT inputs, added over the strip's G groups (an even number) and the warp's column lanes
 __device__ __forceinline__ void strip_dot(const int G, const uint8_t* W, const uint8_t* S, int strip, int lane, const uint4* const (&x)[JT], int jn, float (&acc)[JT][4]) {
     const int rq = lane >> 3, cb = lane & 7;
@@ -800,6 +821,12 @@ __device__ __forceinline__ void strip_dot(const int G, const uint8_t* W, const u
                 const float d = word_dot_f2(wa[r], xf) + word_dot_f2(wb[r], xf + 8);
                 acc[j][r] = fmaf(d, s[r], acc[j][r]);
             }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            const float2 xa0 = __half22float2(as_h2(xa.x)), xa1 = __half22float2(as_h2(xa.y)), xa2 = __half22float2(as_h2(xa.z)), xa3 = __half22float2(as_h2(xa.w));
+            const float2 xb0 = __half22float2(as_h2(xb.x)), xb1 = __half22float2(as_h2(xb.y)), xb2 = __half22float2(as_h2(xb.z)), xb3 = __half22float2(as_h2(xb.w));
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                acc[j][r] = fmaf(word_dot_f32(wa[r], xa0, xa1, xa2, xa3) + word_dot_f32(wb[r], xb0, xb1, xb2, xb3), s[r], acc[j][r]);
 #else
 #pragma unroll
             for (int r = 0; r < 4; ++r) {

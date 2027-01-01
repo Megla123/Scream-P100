@@ -43,6 +43,41 @@ __device__ __forceinline__ void tile8(int ncols, bool act, const float (&ws)[CS]
 template <int BT, int CS, int HI, class F, class S>
 __device__ __forceinline__ void tile8(int ncols, bool act, const uint32_t (&ws)[CS / 2][BR8 + 4], const uint32_t (&xw)[CS / 2][BT + 4], F&& fetch, S&& store, float (&r)[8][8]) {
     const int tg = (threadIdx.x >> 3) * 8, rg = (threadIdx.x & 7) * 8, ns = ncols / CS;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+    float acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    fetch(0);
+    for (int s = 0; s < ns; ++s) {
+        __syncthreads();
+        store(s);
+        __syncthreads();
+        if (s + 1 < ns) fetch(s + 1);
+        if (!act) continue;
+#pragma unroll
+        for (int k = 0; k < CS / 2; ++k) {
+            const uint4 a0 = *(const uint4*) &xw[k][tg], a1 = *(const uint4*) &xw[k][tg + 4], b0 = *(const uint4*) &ws[k][rg], b1 = *(const uint4*) &ws[k][rg + 4];
+            const float2 af[8] = {
+                __half22float2(as_h2(a0.x)), __half22float2(as_h2(a0.y)), __half22float2(as_h2(a0.z)), __half22float2(as_h2(a0.w)),
+                __half22float2(as_h2(a1.x)), __half22float2(as_h2(a1.y)), __half22float2(as_h2(a1.z)), __half22float2(as_h2(a1.w))
+            };
+            const float2 bf[8] = {
+                __half22float2(as_h2(b0.x)), __half22float2(as_h2(b0.y)), __half22float2(as_h2(b0.z)), __half22float2(as_h2(b0.w)),
+                __half22float2(as_h2(b1.x)), __half22float2(as_h2(b1.y)), __half22float2(as_h2(b1.z)), __half22float2(as_h2(b1.w))
+            };
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(af[i].x, bf[j].x, fmaf(af[i].y, bf[j].y, acc[i][j]));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) r[i][j] = acc[i][j];
+#else
     __half2 acc[8][8], hi[8][4];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -84,6 +119,7 @@ __device__ __forceinline__ void tile8(int ncols, bool act, const uint32_t (&ws)[
             const float2 v = __half22float2(hi[i][j]);
             r[i][2 * j] = v.x, r[i][2 * j + 1] = v.y;
         }
+#endif
 }
 #endif
 // k_gm's products (Gm: hy41_pf.cuh), tokens t0 .. of them. Grid (tokens / BT, rows / 64). FP8's scales go into the weights, times M.nrm (a power of
@@ -112,6 +148,8 @@ __global__ void __launch_bounds__(BT, MB) k_gm8(const Gm M, int t0) {
     uint4 q[WT], x[XT];
 #if HY41_P5000
     float fs = 1.f;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+    float ff = 0.f;
 #else
     __half2 f = as_h2(0u);
 #endif
@@ -131,6 +169,8 @@ __global__ void __launch_bounds__(BT, MB) k_gm8(const Gm M, int t0) {
             if (E8 && !(s & (128 / CS - 1))) {
 #if HY41_P5000
                 fs = bf2f(__ldg(sp + s / (128 / CS))) * 256.f * M.nrm;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                ff = bf2f(__ldg(sp + s / (128 / CS))) * 256.f * M.nrm;
 #else
                 f = __float2half2_rn(bf2f(__ldg(sp + s / (128 / CS))) * 256.f * M.nrm);
 #endif
@@ -193,8 +233,15 @@ __global__ void __launch_bounds__(BT, MB) k_gm8(const Gm M, int t0) {
                     const uint32_t v[4] = {q[j].x, q[j].y, q[j].z, q[j].w};
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                        const float2 e0 = __half22float2(as_h2(GmF<W_E4M3, 256, 8>::e2(__byte_perm(v[i], 0u, 0x1404u))));
+                        const float2 e1 = __half22float2(as_h2(GmF<W_E4M3, 256, 8>::e2(__byte_perm(v[i], 0u, 0x3424u))));
+                        ws[8 * h + 2 * i][r] = h2_of(e0.x * ff, e0.y * ff);
+                        ws[8 * h + 2 * i + 1][r] = h2_of(e1.x * ff, e1.y * ff);
+#else
                         ws[8 * h + 2 * i][r] = h2_bits(p5_hmul2(as_h2(GmF<W_E4M3, 256, 8>::e2(__byte_perm(v[i], 0u, 0x1404u))), f));
                         ws[8 * h + 2 * i + 1][r] = h2_bits(p5_hmul2(as_h2(GmF<W_E4M3, 256, 8>::e2(__byte_perm(v[i], 0u, 0x3424u))), f));
+#endif
                     }
                 }
             }
@@ -270,6 +317,8 @@ __global__ void __launch_bounds__(BT, MB) k_ex8(const ExTile* __restrict__ tiles
     uint4 w[WT], x[XT];
 #if HY41_P5000
     float f[WT][4];
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+    float ff[WT][4];
 #else
     __half2 f[WT][4];
 #endif
@@ -287,6 +336,11 @@ __global__ void __launch_bounds__(BT, MB) k_ex8(const ExTile* __restrict__ tiles
 #if HY41_P5000
                     f[j][0] = bf2f(c.x) * XN, f[j][1] = __uint_as_float(c.x & 0xffff0000u) * XN;
                     f[j][2] = bf2f(c.y) * XN, f[j][3] = __uint_as_float(c.y & 0xffff0000u) * XN;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                    ff[j][0] = bf2f(c.x) * XN;
+                    ff[j][1] = __uint_as_float(c.x & 0xffff0000u) * XN;
+                    ff[j][2] = bf2f(c.y) * XN;
+                    ff[j][3] = __uint_as_float(c.y & 0xffff0000u) * XN;
 #else
                     const __half2 a = __floats2half2_rn(bf2f(c.x) * XN, __uint_as_float(c.x & 0xffff0000u) * XN), b = __floats2half2_rn(bf2f(c.y) * XN, __uint_as_float(c.y & 0xffff0000u) * XN);
                     const uint32_t ua = h2_bits(a), ub = h2_bits(b);
@@ -322,6 +376,24 @@ __global__ void __launch_bounds__(BT, MB) k_ex8(const ExTile* __restrict__ tiles
                     xw[8 * j + i][tid] = ff.x, xw[8 * j + i + 4][tid] = ff.y;
                 }
             }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+#pragma unroll
+            for (int j = 0; j < WT; ++j) {
+                const int u = tid + j * BT, r = (u & 15) * 4, h = u >> 4;
+                if (u >= UN) break;
+                const uint32_t v[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t a = v[i];
+                    const float sc = ff[j][i];
+                    ws[4 * h][r + i] = h2_of(((int) (a & 15u) - 8) * sc, ((int) ((a >> 16) & 15u) - 8) * sc);
+                    ws[4 * h + 1][r + i] = h2_of(((int) ((a >> 4) & 15u) - 8) * sc, ((int) ((a >> 20) & 15u) - 8) * sc);
+                    ws[4 * h + 2][r + i] = h2_of(((int) ((a >> 8) & 15u) - 8) * sc, ((int) ((a >> 24) & 15u) - 8) * sc);
+                    ws[4 * h + 3][r + i] = h2_of(((int) ((a >> 12) & 15u) - 8) * sc, ((int) ((a >> 28) & 15u) - 8) * sc);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < XT; ++j) xw[4 * j][tid] = x[j].x, xw[4 * j + 1][tid] = x[j].y, xw[4 * j + 2][tid] = x[j].z, xw[4 * j + 3][tid] = x[j].w;
 #else
             const __half2 k0 = as_h2(0xE408E408u), k1 = as_h2(0xD480D480u);   // -1032, -72
 #pragma unroll

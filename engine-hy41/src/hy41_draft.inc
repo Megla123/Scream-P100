@@ -24,7 +24,7 @@ void draft_load(Card& C) {
         DLayer& d = D.L[i];
         const std::string q = p + std::to_string(i) + ".", s = q + "self_attn.", f = q + "mlp.";
         attention_weights(C, d.l, s, 32);
-        d.l.cache = C.L[25 + 4 * i].cache;
+        d.l.cache = C.L[25 + 4 * i].cache, d.l.cache_h = C.L[25 + 4 * i].cache_h;
         d.in = vec(C, q + "input_layernorm.weight", N), d.pn = vec(C, s + "post_proj_norm.weight", N), d.mn = vec(C, q + "post_attention_layernorm.weight", N);
         d.fg = rows_half(C, f + "gate_proj.weight", DFFC * NC, N), d.fu = rows_half(C, f + "up_proj.weight", DFFC * NC, N), d.fd = cols_half(C, f + "down_proj.weight", N, DFFC * NC);
     }
@@ -87,12 +87,12 @@ void draft_run(Card& C) {   // dT drafts behind the token *danchor at position d
         const Layer& l = d.l;
         k_d_norm<<<T, 1024, 0, C.s>>>(D.x, d.in, C.xn);
         b.add(l.qa, C.xn, N, C.qr, QLR), b.add(l.kva, C.xn, N, C.kvr, KROW), b.add(l.gate, C.xn, N, C.gt, H * HD), mv(C, b, T);
-        k_mla_prep<<<dim3(T, 2), 256, 0, C.s>>>(C.qr, l.qn, C.kvr, l.cn, l.cache, 0, nullptr, nullptr, C.pos, 1e7f);
+        k_mla_prep<<<dim3(T, 2), 256, 0, C.s>>>(C.qr, l.qn, C.kvr, l.cn, l.cache, 0, nullptr, nullptr, C.pos, 1e7f, l.cache_h, kv_vram);
         b.add(l.qb, C.qr, QLR, C.q, H * HD), mv(C, b, T);
         b.add(l.kb, C.q, H * HD, C.qa, H * KVL, 0, KVL, HD), mv(C, b, T);
         const int most = std::min(dp + T, MAXSEL + T), subs = (most + MSUB - 1) / MSUB, nr = std::max(1, std::min(subs, 224 * MHG / (H * T))), per = (subs + nr - 1) / nr;
         const int* sel = C.sel + ((size_t) i * TW + drow) * TOPPOOL;
-        k_mla_part<<<dim3(nr, H / MHG, T), 256, 0, C.s>>>(C.qa, C.q, 1e7f, l.cache, C.pos, 0, dlist ? sel : nullptr, dlist ? C.nsel + i * TW + drow : nullptr, H, per, dp, C.opart, C.ml);
+        k_mla_part<<<dim3(nr, H / MHG, T), 256, 0, C.s>>>(C.qa, C.q, 1e7f, l.cache, C.pos, 0, dlist ? sel : nullptr, dlist ? C.nsel + i * TW + drow : nullptr, H, per, dp, C.opart, C.ml, l.cache_h, kv_vram);
         k_mla_comb<<<dim3(H, T, 4), 128, 0, C.s>>>(C.opart, C.ml, l.sink, nr, C.oc, H);
         b.add(l.vb, C.oc, H * KVL, C.ao, H * HD, 0, HD, KVL, C.gt), mv(C, b, T);
         b.add(l.o, C.ao, H * HD, C.part, N), mv(C, b, T);

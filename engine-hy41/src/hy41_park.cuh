@@ -142,6 +142,7 @@ struct Stage {
         int c;          // card c's memory d and the bytes o .. o + n - 1 of the piece
         uint8_t* d;
         size_t o, n;
+        bool host = false;   // true: d is host RAM (direct RamCopy without GPU staging)
     };
     struct Part {
         uint8_t* p;   // a piece of the pool
@@ -161,6 +162,7 @@ struct Stage {
         RamCopy rc;
         const auto cards = [&](size_t i) {
             for (const Copy& x : parts[i].copy) {
+                if (x.host) continue;
                 CK(cudaSetDevice(x.c));
                 uint8_t* const h = b[i & 1] + x.o;
                 CK(cudaMemcpyAsync(save ? h : x.d, save ? x.d : h, x.n, save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, st(x.c)));
@@ -176,7 +178,12 @@ struct Stage {
         const auto ram = [&](size_t i) {
             const auto& L = parts[i].copy;
             for (size_t j = 0; j < L.size(); ++j) {
-                if (j && L[j - 1].o == L[j].o) continue;   // (the other card's copy of the same bytes)
+                if (L[j].host) {
+                    uint8_t* p = parts[i].p + L[j].o;
+                    rc.add(save ? p : L[j].d, save ? L[j].d : p, L[j].n);
+                    continue;
+                }
+                if (j && !L[j - 1].host && L[j - 1].o == L[j].o) continue;   // (the other card's copy of the same bytes)
                 uint8_t *h = b[i & 1] + L[j].o, *p = parts[i].p + L[j].o;
                 rc.add(save ? p : h, save ? h : p, L[j].n);
             }

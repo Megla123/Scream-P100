@@ -23,7 +23,7 @@ struct Drafts {
     double c[TW + 1], shape[TW + 1], pace = 1, cd = 7;
     double usual(int k) const {   // ms, two P100 at 125 W and two Xeon Bronze 3106. Windows of more than FT tokens take the older launches: a step of 20 ms
         static constexpr double now[8] = {23, 31, 40, 47, 67, 76, 86, 95};
-        return E.fresh && !HY41_P5000 ? now[std::min(std::max(k, 1), 8) - 1] : 25 + 9.0 * (k - 1);
+        return E.fresh && !HY41_P5000 && !HY41_K80 ? now[std::min(std::max(k, 1), 8) - 1] : 25 + 9.0 * (k - 1);
     }
     int widest() const {   // the longest window worth taking even when every draft stands: longer blocks are not asked for (0.4 ms a draft), and a length that is only as good is left alone
         int w = 1;
@@ -250,7 +250,12 @@ struct Serve : q4e::ServeEngine {
                     for (int c = 0; c < NC; ++c) {
                         if (save && c != j) continue;
                         const Layer& l = E.K[c].L[(size_t) spl[m]];
-                        parts.back().copy.push_back({c, (uint8_t*) (j ? l.pooled : l.cache) + r0 * row, o, (r1 - r0) * row});
+                        if (!j && E.kv_host && (int) r0 >= E.kv_vram) {
+                            uint8_t* hp = E.K[c].kv_host_raw + ((uint8_t*) l.cache_h - E.K[c].kv_host_dev) + (r0 - (size_t) E.kv_vram) * row;
+                            parts.back().copy.push_back({c, hp, o, (r1 - r0) * row, true});
+                        } else {
+                            parts.back().copy.push_back({c, (uint8_t*) (j ? l.pooled : l.cache) + r0 * row, o, (r1 - r0) * row, false});
+                        }
                     }
                 }
         }

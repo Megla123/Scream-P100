@@ -20,11 +20,21 @@ if [ "$P5000" = 1 ]; then
 fi
 mkdir -p "$(dirname "$OUT")"
 [ "$(awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo)" -lt "${MIN_GIB:-12}" ] && { echo "build: too little free RAM"; exit 1; }
-CXX=${CXX:-g++-13}; PY=${PY:-python3}
+NVCC=${NVCC:-${CUDA:+$CUDA/bin/}nvcc}
+if [ -z "${CXX:-}" ]; then
+  case "$ARCH" in
+    sm_35|sm_37) CXX=$(command -v g++-11 || command -v g++-10 || command -v g++ || echo g++-11) ;;
+    *) CXX=g++-13 ;;
+  esac
+fi
+PY=${PY:-python3}
 FIX=${SASSFIX:-$D/../engine-mg/tools/sassfix.py}
 if [ "$ARCH" != sm_60 ] || [ "${HY41_SASSFIX:-1}" = 0 ] || [ ! -f "$FIX" ] || ! command -v "$PY" > /dev/null; then FIX=; fi
 W=$(mktemp -d "${TMPDIR:-/tmp}/hy41build.XXXXXX"); trap 'rm -rf "$W"' EXIT
-NV=(nvcc -O3 -std=c++17 -arch="$ARCH" $P5000_DEF -ccbin "$CXX" -diag-suppress 177 -lineinfo ${NVFLAGS:-})
+EXTRA_NVFLAGS=
+LINK_NVFLAGS=
+case "$ARCH" in sm_35|sm_37) EXTRA_NVFLAGS="-Wno-deprecated-gpu-targets -DHY41_K80=1"; LINK_NVFLAGS="-Wno-deprecated-gpu-targets" ;; esac
+NV=("$NVCC" -O3 -std=c++17 -arch="$ARCH" $P5000_DEF $EXTRA_NVFLAGS -ccbin "$CXX" -diag-suppress 177 -lineinfo ${NVFLAGS:-})
 # The CUDA translation unit gets a toolchain probe first (scripts/toolchain.sh: the shared probe and compatibility
 # header; NVFLAGS are optional extra CUDA-side flags):
 #   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's
@@ -86,4 +96,4 @@ K
 fi
 if [ -n "$O" ]; then wait $P1 && wait $P2 && wait $P3 || exit 1; fi
 if [ -n "$O" ] || grep -q "<cublas" "$D/$MAIN"; then O="$O -lcublas"; fi
-nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/main.o" $O -lpthread && mv "$OUT.new" "$OUT" && echo "build: $OUT"
+"$NVCC" -arch="$ARCH" $LINK_NVFLAGS -ccbin "$CXX" -o "$OUT.new" "$W/main.o" $O -lpthread && mv "$OUT.new" "$OUT" && echo "build: $OUT"

@@ -162,11 +162,19 @@ template <int NT, int TL, class F>
 __device__ __forceinline__ void tile(F& f, uint4* sw, uint4* sx, int KN, bool idle, float (&s)[TL][8]) {
     constexpr int BT = NT / 16 * TL, XU = BT * 8 / NT;
     const int tid = threadIdx.x, ni = tid & 15, ti = tid >> 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+    float a[TL][8];
+#pragma unroll
+    for (int i = 0; i < TL; ++i)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) s[i][r] = 0.f, a[i][r] = 0.f;
+#else
     __half2 a[TL][8];
 #pragma unroll
     for (int i = 0; i < TL; ++i)
 #pragma unroll
         for (int r = 0; r < 8; ++r) s[i][r] = 0.f, a[i][r] = as_h2(0u);
+#endif
     const uint4 *wa[8], *xa[8];
 #pragma unroll
     for (int m = 0; m < 8; ++m) wa[m] = sw + ((ni * 64 + (tid & 7)) ^ m), xa[m] = sx + ((ti * TL * 8 + (tid & 7)) ^ m);
@@ -198,18 +206,35 @@ __device__ __forceinline__ void tile(F& f, uint4* sw, uint4* sx, int KN, bool id
             for (int r = 0; r < 8; ++r) wr[r] = wa[st ^ r][r * 8];
 #pragma unroll
             for (int i = 0; i < TL; ++i) xr[i] = xa[st ^ i][i * 8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+#define HY41_MAC_F32(A, B) { \
+    float2 wf[8], xf[TL]; \
+    _Pragma("unroll") for (int r = 0; r < 8; ++r) wf[r] = __half22float2(as_h2(wr[r].A)); \
+    _Pragma("unroll") for (int i = 0; i < TL; ++i) xf[i] = __half22float2(as_h2(xr[i].B)); \
+    _Pragma("unroll") for (int i = 0; i < TL; ++i) _Pragma("unroll") for (int r = 0; r < 8; ++r) \
+        a[i][r] = fmaf(wf[r].x, xf[i].x, fmaf(wf[r].y, xf[i].y, a[i][r])); \
+}
+            HY41_MAC_F32(y, x) HY41_MAC_F32(z, y) HY41_MAC_F32(w, z) HY41_MAC_F32(x, w)
+#undef HY41_MAC_F32
+#else
 #define HY41_MAC(A, B) \
     _Pragma("unroll") for (int i = 0; i < TL; ++i) _Pragma("unroll") for (int r = 0; r < 8; ++r) a[i][r] = p5_hfma2(as_h2(wr[r].A), as_h2(xr[i].B), a[i][r]);
             HY41_MAC(y, x) HY41_MAC(z, y) HY41_MAC(w, z) HY41_MAC(x, w)
 #undef HY41_MAC
+#endif
         }
         if ((ks & 1) || ks + 1 == KN)
 #pragma unroll
             for (int i = 0; i < TL; ++i)
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                    s[i][r] = fmaf(a[i][r], f.scale(r), s[i][r]);
+                    a[i][r] = 0.f;
+#else
                     s[i][r] = fmaf(__half2float(p5_hadd(__low2half(a[i][r]), __high2half(a[i][r]))), f.scale(r), s[i][r]);
                     a[i][r] = as_h2(0u);
+#endif
                 }
     }
 }
@@ -362,10 +387,18 @@ struct ExF {
         if (ks & 1) a = __ldg(s0 + (ks >> 1) * 4), b = __ldg(s1 + (ks >> 1) * 4);
     }
     __device__ static __forceinline__ uint4 word(uint32_t w) {   // 8 nibbles as pairs (c, c + 4) of q - 8
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+        return turn4(
+            h2_of((float) ((int) (w & 15u) - 8), (float) ((int) ((w >> 16) & 15u) - 8)),
+            h2_of((float) ((int) ((w >> 4) & 15u) - 8), (float) ((int) ((w >> 20) & 15u) - 8)),
+            h2_of((float) ((int) ((w >> 8) & 15u) - 8), (float) ((int) ((w >> 24) & 15u) - 8)),
+            h2_of((float) ((int) ((w >> 12) & 15u) - 8), (float) ((int) ((w >> 28) & 15u) - 8)));
+#else
         const uint32_t v = w >> 8;
         const __half2 k0 = as_h2(0xE408E408u), k1 = as_h2(0xD480D480u);   // -1032, -72
         return turn4(h2_bits(p5_hadd2(as_h2((w & 0x000F000Fu) | 0x64006400u), k0)), h2_bits(p5_hadd2(as_h2((w & 0x00F000F0u) | 0x54005400u), k1)),
                      h2_bits(p5_hadd2(as_h2((v & 0x000F000Fu) | 0x64006400u), k0)), h2_bits(p5_hadd2(as_h2((v & 0x00F000F0u) | 0x54005400u), k1)));
+#endif
     }
     __device__ __forceinline__ void dec(uint4 (&o)[WO]) const {
 #pragma unroll
@@ -447,6 +480,14 @@ struct Keys {
     const __half* rows;
     int base, window;
     const int *list, *n;              // [t][TOPPOOL], [t]
+    const __half* rows_h = nullptr;   // HY41_KV_HOST two-tier: sparse rows >= vram_n in Node-1 host RAM
+    int vram_n = 0;
+    __device__ __forceinline__ const __half* row_at(int pos) const {
+#ifdef HY41_K80
+        if (rows_h && !window && pos >= vram_n) return rows_h + (size_t) (pos - vram_n) * KROW;
+#endif
+        return rows + (size_t) (pos - base) * KROW;
+    }
     __device__ __forceinline__ int count(int t, int p) const { return window ? min(p + 1, SWA) : n && n[t] >= 0 ? n[t] : p + 1; }
     __device__ __forceinline__ bool listed(int t) const { return !window && n && n[t] >= 0; }
 };
@@ -501,23 +542,22 @@ __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict
 #pragma unroll
     for (int i = 0; i < LU; ++i) {
         const int u = tid + TH * i, k = min(k0 + (u >> 2), nk - 1), at = li ? list_at(K.list + (size_t) t * TOPPOOL, p, k) : p - nk + 1 + k;
-        r[i] = (const uint4*) (K.rows + (size_t) (at - K.base) * KROW) + (u & 3);
+        r[i] = (const uint4*) K.row_at(at) + (u & 3);
     }
     const uint4* qt = (const uint4*) (q + (size_t) t * H * KROW);
-#if HY41_P5000
     float sum[8][LK];
-#pragma unroll
-    for (int h = 0; h < 8; ++h)
-#pragma unroll
-        for (int j = 0; j < LK; ++j) sum[h][j] = 0.f;
-#else
+#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
     __half2 acc[8][LK];
-    float sum[8][LK];
+#endif
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
-        for (int j = 0; j < LK; ++j) acc[h][j] = as_h2(0u), sum[h][j] = 0.f;
+        for (int j = 0; j < LK; ++j) {
+            sum[h][j] = 0.f;
+#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
+            acc[h][j] = as_h2(0u);
 #endif
+        }
     const int kc = (wk * 32 + lane) * LK;
     uint4 v[LU], qw = make_uint4(0, 0, 0, 0);
     auto fetch = [&](int s) {
@@ -578,17 +618,33 @@ __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
             const uint4 a = *(const uint4*) &qk[d * H + hg * 8], b = *(const uint4*) &qk[d * H + hg * 8 + 4], c = *(const uint4*) &ks[d * KB + kc];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            const float2 qf[8] = {
+                __half22float2(as_h2(a.x)), __half22float2(as_h2(a.y)), __half22float2(as_h2(a.z)), __half22float2(as_h2(a.w)),
+                __half22float2(as_h2(b.x)), __half22float2(as_h2(b.y)), __half22float2(as_h2(b.z)), __half22float2(as_h2(b.w))
+            };
+            const float2 kf[4] = {
+                __half22float2(as_h2(c.x)), __half22float2(as_h2(c.y)), __half22float2(as_h2(c.z)), __half22float2(as_h2(c.w))
+            };
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int j = 0; j < LK; ++j) sum[h][j] = fmaf(qf[h].x, kf[j].x, fmaf(qf[h].y, kf[j].y, sum[h][j]));
+#else
             const uint32_t qv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}, kv[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < LK; ++j) acc[h][j] = add_h(qv[h], kv[j], acc[h][j]);
+#endif
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         if ((s & 1) || s + 1 == KROW / 32)
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < LK; ++j) sum[h][j] += h2_sum(acc[h][j]), acc[h][j] = as_h2(0u);
+#endif
 #endif
     }
     float* o = S + ((size_t) t * H + hg * 8) * ldS + k0 + kc;
@@ -634,20 +690,19 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
     for (int i = 0; i < nm; ++i) mx = fmaxf(mx, M[((size_t) t * MS + i) * H + hd]);
     const bool on = kp < KP;   // (steps of 16 keys: half of the threads have none of the softmax)
     float es = kp ? 0.f : __expf(sk - mx);
-#if HY41_P5000
     float sum[8][4];
-#pragma unroll
-    for (int h = 0; h < 8; ++h)
-#pragma unroll
-        for (int j = 0; j < 4; ++j) sum[h][j] = 0.f;
-#else
+#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
     __half2 acc[8][4];
-    float sum[8][4];
+#endif
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
-        for (int j = 0; j < 4; ++j) sum[h][j] = 0.f, acc[h][j] = as_h2(0u);
+        for (int j = 0; j < 4; ++j) {
+            sum[h][j] = 0.f;
+#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
+            acc[h][j] = as_h2(0u);
 #endif
+        }
     const int pr = tid / UP, d8 = (tid % UP) * 8, PS = TH / UP;   // this thread's first pair of keys (the next one PS further), its 8 dimensions
     uint4 a[UT], b[UT];
     int l0[UT], l1[UT];
@@ -666,8 +721,8 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
         const uint4 z = make_uint4(0, 0, 0, 0);
 #pragma unroll
         for (int i = 0; i < UT; ++i) {
-            a[i] = l0[i] >= 0 ? __ldg((const uint4*) (K.rows + (size_t) (l0[i] - K.base) * KROW + d8)) : z;
-            b[i] = l1[i] >= 0 ? __ldg((const uint4*) (K.rows + (size_t) (l1[i] - K.base) * KROW + d8)) : z;
+            a[i] = l0[i] >= 0 ? __ldg((const uint4*) (K.row_at(l0[i]) + d8)) : z;
+            b[i] = l1[i] >= 0 ? __ldg((const uint4*) (K.row_at(l1[i]) + d8)) : z;
         }
         const int j = k0 + 2 * kp;
         sc = on && j < nk ? __ldg((const float2*) (st + j)) : make_float2(-INFINITY, -INFINITY);
@@ -720,17 +775,33 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
 #pragma unroll
         for (int i = 0; i < KP; ++i) {
             const uint4 x = *(const uint4*) &ws[i * H + hg * 8], y = *(const uint4*) &ws[i * H + hg * 8 + 4], c = *(const uint4*) &vs[i * KVL + dl];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            const float2 wf[8] = {
+                __half22float2(as_h2(x.x)), __half22float2(as_h2(x.y)), __half22float2(as_h2(x.z)), __half22float2(as_h2(x.w)),
+                __half22float2(as_h2(y.x)), __half22float2(as_h2(y.y)), __half22float2(as_h2(y.z)), __half22float2(as_h2(y.w))
+            };
+            const float2 vf[4] = {
+                __half22float2(as_h2(c.x)), __half22float2(as_h2(c.y)), __half22float2(as_h2(c.z)), __half22float2(as_h2(c.w))
+            };
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sum[h][j] = fmaf(wf[h].x, vf[j].x, fmaf(wf[h].y, vf[j].y, sum[h][j]));
+#else
             const uint32_t wv[8] = {x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w}, v[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) acc[h][j] = add_h(wv[h], v[j], acc[h][j]);
+#endif
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         if (KS == 32 || (k0 & KS) || k0 + KS >= nk)   // every 32 keys
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) sum[h][j] += h2_sum(acc[h][j]), acc[h][j] = as_h2(0u);
+#endif
 #endif
     }
     __syncthreads();
@@ -769,7 +840,8 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
 
 // ------------------------------------------------------------------ the front of a chunk's tokens
 // block (t, 0): the query latent / its rms * w, in place; (t, 1): the row [rms(c) w | k_pe roped] into row t of `rows`. As k_mla_prep. Grid (n, 2)
-__global__ void __launch_bounds__(256) k_prep_pf(float* qr, const float* qw, const float* kvr, const float* kw, __half* rows, int p0, float base) {
+__global__ void __launch_bounds__(256) k_prep_pf(float* qr, const float* qw, const float* kvr, const float* kw, __half* rows, int p0, float base,
+                                                 __half* rows_h = nullptr, int kv_vram = 0) {
     __shared__ float red[32];
     const int t = blockIdx.x, th = threadIdx.x;
     float ss = 0;
@@ -780,7 +852,12 @@ __global__ void __launch_bounds__(256) k_prep_pf(float* qr, const float* qw, con
         for (int i = th; i < QLR; i += 256) r[i] *= k * qw[i];
     } else {
         const float* r = kvr + (size_t) t * KROW;
+#ifdef HY41_K80
+        __half* o = (rows_h && p0 + t >= kv_vram) ? rows_h + (size_t) (p0 + t - kv_vram) * KROW : rows + (size_t) t * KROW;
+#else
+        (void) rows_h; (void) kv_vram;
         __half* o = rows + (size_t) t * KROW;
+#endif
         for (int i = th; i < KVL; i += 256) ss += r[i] * r[i];
         const float k = rsqrtf(block_sum(ss, red) / KVL + EPS);
         for (int i = th; i < KVL; i += 256) o[i] = __float2half(r[i] * k * kw[i]);
