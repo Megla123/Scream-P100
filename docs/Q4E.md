@@ -737,6 +737,7 @@ the P100's kernels and bits.
 | `Q4E_DFLASH2` | none | a DFlash 2 drafter's Q8_0 GGUF beside the MTP layer (P100 build; [below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): not recommended for this engine as it is |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
 | `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
+| `Q4E_LOOP_SHARE` | 1 | 0: a layer that is an earlier one again (Agnes 3.1 Flash) gets its own weights on the cards |
 | `Q4E_BATCH_RATE` | 0 (four chats: 1) | (1 Jan) 1: a window of several conversations is planned with the prices of the kernels of 30 Dec and 1 Jan, and a row whose draft falls out goes to another conversation |
 | `Q4E_BATCH_CHAIN_MS` | 1.5 (four chats: 0.7) | the plan's price of an MTP chain step |
 | `Q4E_LOOKUP_LONG`, `Q4E_LOOKUP_AGREE`, `Q4E_GUESS_CUT` | off | (1 Jan) three ideas that [did not pay](#faster-again-reading-and-writing-1-jan-2027) |
@@ -807,7 +808,7 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 an alternative to `run.sh`'s `numactl --interleave=all` (the same speed on our board). Since 30 Dec strictly so, when the node's free and
 cached memory hold it ([why](#two-socket-boards)); `Q4E_NUMA_STRICT=0`: as before.
 
-`Q4E_MTP_BLOB=file` reads the MTP layer's bytes (`blk.40.*`, one run of the first shard) from that file instead of the GGUF: a
+`Q4E_MTP_BLOB=file` reads the MTP layer's bytes (the block with `nextn.*`: `blk.40.*`, one run of the first shard) from that file instead of the GGUF: a
 way to try Qwen's MTP update of 7 Dec on a first shard of the release before it without rewriting it (`setup.sh` updates the
 file itself, see [The MTP update of 7 Dec](#the-mtp-update-of-7-dec)).
 
@@ -1246,6 +1247,25 @@ without reasoning, two pictures in one request, a follow-up question, a 1920 x 1
 1600 x 900 card, a picture inside 170,000 characters of text) all answered right, as with `strata-split-2`; 6 of the 12 answers
 are the same to the character, the others part after a few tokens, as text does between the two engines. Picture requests
 sent at the same time as others (moved into a slot while writing, read beside another conversation) answered the same as alone.
+
+## Agnes 3.1 Flash (48 layers, 1 Jan 2027)
+
+[Agnes 3.1 Flash](https://huggingface.co/Agnes-AI/Agnes-3.1-Flash) (Apache 2.0) has Qwen4-35B-A3B's sizes and n-gram table, but 48 layers: 16-19 come
+again as 20-23 and as 24-27, each time with states and K/V of their own, and the MTP layer is `blk.48`
+([issue #148](https://github.com/Megla123/Scream-P100/issues/148)). q4e takes the number of layers from the file (every `blk.N` but the MTP layer), and a layer that is an
+earlier one again runs on that one's weights: 40 layers' weights are on the cards, not 48.
+
+- **What counts as the same.** The tensors a quantizer leaves alone (the router, the norms, the recurrence's own) have to match byte by byte. The quantized
+  ones can differ in type, because Q4_K_M gives some layers Q6_K and others Q4_K: the later layer then runs on the first one's. `Q4E_LOOP_SHARE=0` gives every
+  layer its own weights. A layer with n-gram weights is never shared.
+- **Qwen4-35B-A3B** has no such layers and loads as before.
+- **The config** is Qwen4's with [this Q4_K_M](https://huggingface.co/analogalok/Agnes-3.1-Flash-GGUF) as the model and no `Q4E_EXTRA_GGUF` (the MTP layer is in the file). The tokenizer is Qwen4's with
+  Agnes's chat template.
+
+Two Titan Xp 12 GB ([their config](#titan-xp-sm_61-12-gb-cards)) with 128k of context, `Q4E_KV_KEEP_MIB=240 Q4E_KV_KEEP_TIER_MIB=240` and that Q4_K_M, temperature 0: a fresh story at 122
+tokens/s, a new program at 208 (Qwen4-35B-A3B there: 146 and 195), short prompts read at 500-560 in chunks of 256, 77 MB free on a card. llama.cpp b13494 writes at 31 on
+the same cards, without drafts. In eight replies of 160 tokens the two engines part after 4 to 67 tokens, each time where two or three words are close. Not run on a P100 yet, and `setup.sh` does not
+know the model.
 
 ## Titan Xp (sm_61, 12 GB cards)
 

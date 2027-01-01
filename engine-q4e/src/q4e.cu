@@ -106,7 +106,8 @@ namespace q4e {
         if (e_ != cudaSuccess) throw std::runtime_error(std::string("cuda: ") + cudaGetErrorString(e_) + " at " #x); \
     } while (0)
 
-constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FFH = FF / 2, NVH = 32, NKH = 16, HS = 128, NQH = 16, HD = 256;
+int NL = 40;   // the trunk's layers, from the file (trunk_layers): 40 in Qwen4-35B-A3B, 48 in Agnes 3.1 Flash
+constexpr int NEXP = 256, TOPK = 8, FF = 512, FFH = FF / 2, NVH = 32, NKH = 16, HS = 128, NQH = 16, HD = 256;
 constexpr int VOCAB = 248320;
 constexpr float EPS = 1e-6f, ROPE_BASE = 1e7f;
 #ifndef Q4E_MAXPOS
@@ -1176,10 +1177,50 @@ inline bool compact_snaps_ok(int dev) {
     return true;
 }
 
-// one layer's weights for card k (il = NL: the MTP layer, blk.40)
+// the trunk's layers in the file: every blk.N but the last one when that is the MTP layer (nextn's tensors, in the same file or Q4E_EXTRA_GGUF's)
+int trunk_layers(const GgufMin& g) {
+    int n = 0;
+    while (g.find(blk(n, "ffn_gate_inp.weight"))) ++n;
+    return n && g.find(blk(n - 1, "nextn.eh_proj.weight")) ? n - 1 : n;
+}
+// A looped model's file has the same layer more than once (Agnes 3.1 Flash: 16-19 again as 20-23 and 24-27): the first layer whose unquantized
+// tensors, the router's 256 rows among them, are il's byte by byte, or -1. Its quantized tensors may be of other types there (Q4_K_M gives some
+// layers' down Q6_K): il then runs on the first one's. Q4E_LOOP_SHARE=0: every layer its own weights
+int same_layer(const GgufMin& g, int il) {
+    static const bool on = [] { const char* e = std::getenv("Q4E_LOOP_SHARE"); return !(e && std::string(e) == "0"); }();
+    for (int j = 0; on && j < il; ++j) {
+        bool same = true;
+        for (const char* nm : {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", "hc_attn_norm.weight", "hc_ffn_norm.weight", "ssm_norm.weight", "ssm_a",
+                               "ssm_dt.bias", "ssm_conv1d.weight", "attn_q_norm.weight", "attn_k_norm.weight"}) {
+            const GTensor *a = g.find(blk(j, nm)), *b = g.find(blk(il, nm));
+            if (!a && !b) continue;
+            same = a && b && a->type == b->type && a->nbytes == b->nbytes && !std::memcmp(a->data, b->data, a->nbytes);
+            if (!same) break;
+        }
+        if (same && !g.find(blk(j, "ple_key.weight")) && !g.find(blk(il, "ple_key.weight"))) return j;
+    }
+    return -1;
+}
+// a recurrent layer's own states
+void alloc_states(const Card& k, Layer& L) {
+    L.conv_st = dalloc((size_t) 3 * (2 * 8 * HS + 16 * HS));
+    L.S = dalloc((size_t) 16 * HS * HS + (size_t) (TMAX - 1) * GS_LG);   // (Q4E_ON=rec: the state goes from one of S and snapS to the other, the log lies behind the one it starts from)
+    if (k.compact_snaps) {
+        L.snapS = dalloc((size_t) 16 * HS * HS + (size_t) (TMAX - 1) * GS_LG);
+    } else {
+#ifdef Q4E_TITAN
+        L.snapS = dalloc((size_t) (titan_snap_t() - 1) * 16 * HS * HS);   // Q4E_SNAP_T
+#else
+        L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
+#endif
+    }
+    L.snapC = dalloc((size_t) (TMAX - 1) * 3 * 4096);
+}
+
+// one layer's weights for card k (il = NL: the MTP layer)
 void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<int>& vh, const std::vector<int>& kh) {
     const int c = k.c;
-    L.attn = (il + 1) % 4 == 0 || il == NL;   // the MTP layer (blk.40) is attention
+    L.attn = (il + 1) % 4 == 0 || il == NL;   // the MTP layer is attention
     L.hca_norm = upload_f(f32_of(g.t(blk(il, "hc_attn_norm.weight"))));
     L.hcf_norm = upload_f(f32_of(g.t(blk(il, "hc_ffn_norm.weight"))));
     L.hca_di = mat_all(g.t(blk(il, "hc_attn_down_inject.weight")));
@@ -1224,18 +1265,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         std::vector<std::pair<int, int>> cr;
         for (int h : vh) cr.push_back({h * HS, HS});
         L.ssm_out = mat(so, take_cols(so, cr), 16 * HS);
-        L.conv_st = dalloc((size_t) 3 * (2 * 8 * HS + 16 * HS));
-        L.S = dalloc((size_t) 16 * HS * HS + (size_t) (TMAX - 1) * GS_LG);   // (Q4E_ON=rec: the state goes from one of S and snapS to the other, the log lies behind the one it starts from)
-        if (k.compact_snaps) {
-            L.snapS = dalloc((size_t) 16 * HS * HS + (size_t) (TMAX - 1) * GS_LG);
-        } else {
-#ifdef Q4E_TITAN
-            L.snapS = dalloc((size_t) (titan_snap_t() - 1) * 16 * HS * HS);   // Q4E_SNAP_T
-#else
-            L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
-#endif
-        }
-        L.snapC = dalloc((size_t) (TMAX - 1) * 3 * 4096);
+        alloc_states(k, L);
     } else {
         const GTensor& wq = g.t(blk(il, "attn_q.weight"));   // [q | gate] a head: 512 rows
         const GTensor& wk = g.t(blk(il, "attn_k.weight"));
@@ -1508,7 +1538,11 @@ void load_card(Card& k, const GgufMin& g) {
     for (int j = 0; j < 8; ++j) kh.push_back(8 * c + j);
     k.compact_snaps = compact_snaps_ok(k.dev);
     for (int il = 0; il < NL; ++il) {
-        load_layer(k, g, k.L[il], il, vh, kh);
+        if (const int j = same_layer(g, il); j >= 0) {   // a looped block's later pass: j's weights, states and K/V (alloc_kv) of its own
+            k.L[il] = k.L[j];
+            if (!k.L[il].attn) alloc_states(k, k.L[il]);
+            if (k.c == 0) std::fprintf(stderr, "q4e: layer %d: layer %d's weights\n", il, j);
+        } else load_layer(k, g, k.L[il], il, vh, kh);
         if (k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
     }
     // the MTP layer: its dense K-quant matrices as Q8_0 (they make drafts only: the window checks every one)
@@ -2139,6 +2173,7 @@ struct Engine {
         // Q4E_PROF runs the windows' parts in turn, QSA's selection as in the long graphs: any depth (6 Dec); step() stays dense
         if (MAXPOS > DENSE_MAX && ((!use_graph && !g_prof.on) || off("attn3")))
             throw std::runtime_error("q4e: without graphs or with Q4E_OFF=attn3 the context is at most " + std::to_string(DENSE_MAX));
+        NL = trunk_layers(g);
         for (int c = 0; c < 2; ++c) {
             k[c].c = c;
             k[c].dev = c;
@@ -2931,11 +2966,11 @@ struct Engine {
     }
 
     // one card's token in parts: 0 the embedding (emb, ple_emb, d_pos already there), 1 + 2 il layer il's token mixer and its
-    // exchange, 2 + 2 il its MoE and exchange, NPART - 1 the head (the half's logits and argmax). Without graphs the host puts the
+    // exchange, 2 + 2 il its MoE and exchange, nparts() - 1 the head (the half's logits and argmax). Without graphs the host puts the
     // two cards' parts in turn: a card's queue of launches is not deep enough for a whole token ahead of the other's.
-    static constexpr int NPART = 2 * NL + 2;
+    static int nparts() { return 2 * NL + 2; }
     static void enqueue(const Card& kc) {
-        for (int p = 0; p < NPART; ++p) enqueue_part(kc, p);
+        for (int p = 0; p < nparts(); ++p) enqueue_part(kc, p);
     }
     static void enqueue_part(const Card& kc, int p) {
         if (p == 0) {
@@ -2943,7 +2978,7 @@ struct Engine {
             k_res_part<<<D / 256, 256, 0, kc.st>>>(kc.res, kc.emb, kc.sqp);
             return;
         }
-        if (p == NPART - 1) {
+        if (p == nparts() - 1) {
             hc_mix(kc, kc.head_norm, kc.head_down, kc.head_up);
             mark(kc, "hc_mix");
             mv(kc, kc.out, kc.mixed, kc.logits);
@@ -3854,7 +3889,7 @@ struct Engine {
             k_w_init<<<g32, 256, 0, kc.st>>>(kc.w_emb, kc.w_res, kc.w_sqp, kc.d_T);
             return;
         }
-        if (p == NPART - 1) {
+        if (p == nparts() - 1) {
             if (!skip("hc")) w_hc_mix(kc, kc.head_norm, kc.head_down, kc.head_up);
             mark(kc, "w_hc_mix");
             const int M = VOCAB / 2;
@@ -5615,7 +5650,7 @@ struct Engine {
                     CK(cudaStreamBeginCapture(kc.st, cudaStreamCaptureModeThreadLocal));
                     if (m) enqueue_mtp(kc);
                     else
-                        for (int p = 0; p < NPART; ++p) enqueue_wpart(kc, p);
+                        for (int p = 0; p < nparts(); ++p) enqueue_wpart(kc, p);
                     CK(cudaStreamEndCapture(kc.st, &gr));
                     CK(cudaGraphInstantiate(m ? &kc.mtmex[T] : &kc.mtex[T], gr, graph_flags()));
                     CK(cudaGraphDestroy(gr));
@@ -5865,7 +5900,7 @@ struct Engine {
                     s_nrec = 0, s_gi = on("gidle") ? &gi : nullptr;
                     CK(cudaStreamBeginCapture(kc.st, cudaStreamCaptureModeThreadLocal));
                     beside(kc, [&] {
-                        for (int p = 0; p < NPART; ++p) enqueue_wpart(kc, p);
+                        for (int p = 0; p < nparts(); ++p) enqueue_wpart(kc, p);
                     });
                     CK(cudaStreamEndCapture(kc.st, &gr));
                     s_gi = nullptr;
@@ -6035,7 +6070,7 @@ struct Engine {
         s_hout = true;
         const bool hout = launched ? T <= TS && k[0].hout[T] : qhead_ok(k[0], s_T);
         if (!launched)   // Q4E_PROF / Q4E_GRAPH=0 / a window above Q4E_GRAPH_T: the parts in turn, timed
-            for (int p = 0; p < NPART; ++p)
+            for (int p = 0; p < nparts(); ++p)
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
                     enqueue_wpart(kc, p);
@@ -6574,7 +6609,7 @@ struct Engine {
             if (use_graph) CK(cudaGraphLaunch(kc.gexec, kc.st));
         }
         if (!use_graph)
-            for (int p = 0; p < NPART; ++p)
+            for (int p = 0; p < nparts(); ++p)
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
                     enqueue_part(kc, p);
