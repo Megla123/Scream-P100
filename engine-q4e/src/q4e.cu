@@ -96,6 +96,7 @@
 #include "q4e_vit.hpp"       // the picture encoder (Q4E_VIT, the command VIS)
 #include "q4e_draft_rate.hpp"
 #include "q4e_second.hpp"   // card 1's launches from a thread of their own (Q4E_ON=twohost)
+#include "q4e_host_deq.hpp" // SSE2 + thread-pool host table dequant (Q4E_PLE_HOST=0 for scalar)
 
 namespace q4e {
 
@@ -399,6 +400,7 @@ Mat mat_all(const GTensor& t) { return mat(t, take_rows(t, {{0, (int) t.ne[1]}})
 
 // host dequantization of one IQ4_NL row (token embeddings, PLE rows)
 void iq4nl_row(const uint8_t* row, int n, float* y) {
+    if (ple_host_on()) { iq4nl_row_sse2(row, n, y); return; }
     static const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
     for (int b = 0; b < n / 32; ++b) {
         const uint8_t* p = row + 18 * b;
@@ -417,6 +419,7 @@ void iq4nl_row(const uint8_t* row, int n, float* y) {
 // ------------------------------------------------------------------ ggml-org's GGUF (Dec 8, 2026)
 // table rows in Q5_0 (ggml-org's PLE) and Q4_K (ggml-org's token_embd), besides IQ4_NL (Unsloth)
 void q5_0_row(const uint8_t* row, int n, float* y) {
+    if (ple_host_on()) { q5_0_row_sse2(row, n, y); return; }
     for (int b = 0; b < n / 32; ++b) {
         const uint8_t* p = row + 22 * b;
         const float d = h2f_host(p);
@@ -433,6 +436,7 @@ void q5_0_row(const uint8_t* row, int n, float* y) {
 }
 // Unsloth's UD-Q5_K_XL: the PLE table in Q5_1 (x * d + m, as ggml's dequantize_row_q5_1), the token table in Q6_K
 void q5_1_row(const uint8_t* row, int n, float* y) {
+    if (ple_host_on()) { q5_1_row_sse2(row, n, y); return; }
     for (int b = 0; b < n / 32; ++b) {
         const uint8_t* p = row + 24 * b;
         const float d = h2f_host(p), m = h2f_host(p + 2);
@@ -448,6 +452,7 @@ void q5_1_row(const uint8_t* row, int n, float* y) {
     }
 }
 void q8_0_row(const uint8_t* row, int n, float* y) {
+    if (ple_host_on()) { q8_0_row_sse2(row, n, y); return; }
     for (int b = 0; b < n / 32; ++b) {
         const float d = h2f_host(row + 34 * b);
         for (int l = 0; l < 32; ++l) y[32 * b + l] = d * (float) (int8_t) row[34 * b + 2 + l];
@@ -2111,6 +2116,11 @@ struct Engine {
             std::fprintf(stderr, "q4e: Q4E_TABLES_RAM=0: PLE's table (%.1f GB) read from its file, %s\n", ple_tab->nbytes / 1e9,
                          rc ? "with the kernel's read-ahead" : "a row at a time");
         }
+        std::fprintf(stderr, "q4e: host table dequant: %s, %d %s%s\n",
+                     ple_host_on() ? ple_host_simd_name() : "scalar",
+                     ple_host_on() ? PleHostPool::instance().threads() : 1,
+                     (ple_host_on() && PleHostPool::instance().threads() > 1) ? "threads" : "thread",
+                     ple_host_on() ? "" : " (Q4E_PLE_HOST=0)");
         ple_mult = g.ua("qwen4exp.ple.layer_multipliers");
         ple_off = g.ua("qwen4exp.ple.head_offsets");
         ple_voc = g.ua("qwen4exp.ple.head_vocab_sizes");
@@ -5652,15 +5662,45 @@ struct Engine {
         Acc accw{t_win, n_win};
         const int n = (int) lay.size();
         std::vector<int> pos((size_t) n, 0), mpos((size_t) n, 0);
-        for (int s = 0, row = 0; s < n; ++s) {
-            auto& h = slot_hist(s);
-            if ((int) h.size() + lay[s] > scap(s)) throw std::runtime_error("q4e: a slot is full");
-            pos[(size_t) s] = (int) h.size(), mpos[(size_t) s] = (int) h.size() + 1;
-            ple_ask(toks + row, lay[s], h);
-            for (int j = 0; j < lay[s]; ++j, ++row) {
-                emb_row(toks[row], (int) h.size(), k[0].h_wemb + row * N, s);
-                ple_rows(toks[row], k[0].h_wple + row * N, h);
-                h.push_back(toks[row]);
+        int total_rows = 0;
+        for (int s = 0; s < n; ++s) total_rows += lay[s];
+        if (ple_host_on() && PleHostPool::instance().threads() > 1 && total_rows >= 4 && total_rows <= TMAX) {
+            struct Job { int tok, cell, slot; PleCtx3 ctx; };
+            Job jobs[TMAX];
+            for (int s = 0, row = 0; s < n; ++s) {
+                auto& h = slot_hist(s);
+                if ((int) h.size() + lay[s] > scap(s)) throw std::runtime_error("q4e: a slot is full");
+                pos[(size_t) s] = (int) h.size(), mpos[(size_t) s] = (int) h.size() + 1;
+                if (lay[s] > 0) ple_ask(toks + row, lay[s], h);
+                const int h0 = (int) h.size();
+                for (int j = 0; j < lay[s]; ++j, ++row) {
+                    const int p1 = j >= 1 ? toks[row - 1] : (h0 >= 1 ? h[(size_t) (h0 - 1)] : -1);
+                    const int p2 = j >= 2 ? toks[row - 2] : (h0 + j >= 2 ? h[(size_t) (h0 + j - 2)] : -1);
+                    jobs[row] = {toks[row], h0 + j, s, ple_make_ctx3(toks[row], p1, p2, ple_eos, ple_image, IMAGE_TOK)};
+                }
+            }
+            PleHostPool::instance().parallel_for(total_rows, [&](int lo, int hi) {
+                for (int r = lo; r < hi; ++r) {
+                    emb_row(jobs[r].tok, jobs[r].cell, k[0].h_wemb + (size_t) r * N, jobs[r].slot);
+                    ple_rows_ctx(jobs[r].ctx, k[0].h_wple + (size_t) r * N);
+                }
+            });
+            for (int s = 0, row = 0; s < n; ++s) {
+                auto& h = slot_hist(s);
+                h.insert(h.end(), toks + row, toks + row + lay[s]);
+                row += lay[s];
+            }
+        } else {
+            for (int s = 0, row = 0; s < n; ++s) {
+                auto& h = slot_hist(s);
+                if ((int) h.size() + lay[s] > scap(s)) throw std::runtime_error("q4e: a slot is full");
+                pos[(size_t) s] = (int) h.size(), mpos[(size_t) s] = (int) h.size() + 1;
+                ple_ask(toks + row, lay[s], h);
+                for (int j = 0; j < lay[s]; ++j, ++row) {
+                    emb_row(toks[row], (int) h.size(), k[0].h_wemb + row * N, s);
+                    ple_rows(toks[row], k[0].h_wple + row * N, h);
+                    h.push_back(toks[row]);
+                }
             }
         }
         const int T = lay_tab(*k[0].h_mt, lay, pos.data());
@@ -5890,10 +5930,27 @@ struct Engine {
         const auto wt0 = std::chrono::steady_clock::now();
         if (T < 1 || T > TMAX) throw std::runtime_error("q4e: window size");
         ple_ask(toks, T, hist);
-        for (int t = 0; t < T; ++t) {
-            emb_row(toks[t], pos0 + t, k[0].h_wemb + t * N);
-            ple_rows(toks[t], k[0].h_wple + t * N);
-            hist.push_back(toks[t]);
+        if (ple_host_on() && PleHostPool::instance().threads() > 1 && T >= 4) {
+            PleCtx3 ctxs[TMAX];
+            const int h0 = (int) hist.size();
+            for (int t = 0; t < T; ++t) {
+                const int p1 = t >= 1 ? toks[t - 1] : (h0 >= 1 ? hist[(size_t) (h0 - 1)] : -1);
+                const int p2 = t >= 2 ? toks[t - 2] : (h0 + t >= 2 ? hist[(size_t) (h0 + t - 2)] : -1);
+                ctxs[t] = ple_make_ctx3(toks[t], p1, p2, ple_eos, ple_image, IMAGE_TOK);
+            }
+            PleHostPool::instance().parallel_for(T, [&](int lo, int hi) {
+                for (int t = lo; t < hi; ++t) {
+                    emb_row(toks[t], pos0 + t, k[0].h_wemb + (size_t) t * N);
+                    ple_rows_ctx(ctxs[t], k[0].h_wple + (size_t) t * N);
+                }
+            });
+            hist.insert(hist.end(), toks, toks + T);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                emb_row(toks[t], pos0 + t, k[0].h_wemb + t * N);
+                ple_rows(toks[t], k[0].h_wple + t * N);
+                hist.push_back(toks[t]);
+            }
         }
         std::memcpy(k[1].h_wemb, k[0].h_wemb, (size_t) T * N * 4);
         std::memcpy(k[1].h_wple, k[0].h_wple, (size_t) T * N * 4);
@@ -6377,6 +6434,18 @@ struct Engine {
             while (j < ple_pages.size() && ple_pages[j] <= ple_pages[j - 1] + page) ++j;
             madvise((void*) ple_pages[i], ple_pages[j - 1] + page - ple_pages[i], MADV_WILLNEED);
             i = j;
+        }
+    }
+    void ple_rows_ctx(const PleCtx3& cx, float* e) const {
+        const size_t rb = ple_tab->row_bytes();
+        for (int n = 2; n <= 3; ++n) {
+            uint64_t mixed = (uint64_t) (int64_t) cx.c[0] * ple_mult[0];
+            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) (int64_t) cx.c[j] * ple_mult[j];
+            for (int gi = 0; gi < 8; ++gi) {
+                const int h = (n - 2) * 8 + gi;
+                const uint64_t row = mixed % ple_voc[h] + ple_off[h];
+                table_row((int) ple_tab->type, ple_data + row * rb, 128, e + h * 128);
+            }
         }
     }
     void ple_rows(int tok, float* e) { ple_rows(tok, e, hist); }
