@@ -199,6 +199,54 @@ __global__ void __launch_bounds__(256) k_pf_softmax(float* S, int nk, int j0, co
     const float inv = 1.0f / l;
     for (int j = threadIdx.x; j < nk; j += blockDim.x) row[j] = expf(score(j) - m) * inv;
 }
+// K80 tiled online-softmax for long-context full-layer prefill (INK2_PF_TILE): keeps P.S O(1) in ctx
+__global__ void __launch_bounds__(256) k_pf_online_softmax(float* S, int bn, int b0, const int* pos, int i0, int h0,
+                                                           const float* RB, const float* sink, float scale,
+                                                           float* pf_m, float* pf_l, float* pf_alpha, int first) {
+    __shared__ float red[32];
+    const int i = blockIdx.x, hh = blockIdx.y, h = h0 + hh, QS = gridDim.x;
+    const int idx = hh * QS + i;
+    float* row = S + (size_t) idx * bn;
+    const int P = pos[i0 + i];
+    const float* rb = RB + ((size_t) (i0 + i) * NH_C + h) * (EXT + 1);
+    const float t = sink[(i0 + i) * NH_C + h];
+    auto score = [&](int j) {
+        const int pj = b0 + j;
+        return pj <= P ? row[j] * scale + (rb[min(P - pj, EXT)] - t) : -INFINITY;
+    };
+    const float m_old = first ? 0.0f : pf_m[idx];   // sink logit 0.0 contributes exp(0) = 1.0 initially
+    const float l_old = first ? 1.0f : pf_l[idx];
+    float m_blk = -INFINITY;
+    for (int j = threadIdx.x; j < bn; j += blockDim.x) m_blk = fmaxf(m_blk, score(j));
+    m_blk = block_max(m_blk, red);
+    const float m_new = fmaxf(m_old, m_blk);
+    const float alpha = expf(m_old - m_new);
+    float l_blk = 0.0f;
+    for (int j = threadIdx.x; j < bn; j += blockDim.x) {
+        const float e = expf(score(j) - m_new);
+        row[j] = e;
+        l_blk += e;
+    }
+    l_blk = block_sum(l_blk, red);
+    if (threadIdx.x == 0) {
+        pf_m[idx] = m_new;
+        pf_l[idx] = l_old * alpha + l_blk;
+        pf_alpha[idx] = alpha;
+    }
+}
+__global__ void k_pf_online_acc(const float* pf_o, const float* pf_alpha, float* ao, int qs, int i0, int h0, int first) {
+    const size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (size_t) 3 * qs * HD) return;
+    const int hh = (int) (e / ((size_t) qs * HD)), rem = (int) (e % ((size_t) qs * HD)), i = rem / HD, d = rem % HD;
+    float& dst = ao[(size_t) (i0 + i) * QC + (h0 + hh) * HD + d];
+    dst = first ? pf_o[e] : dst * pf_alpha[hh * qs + i] + pf_o[e];
+}
+__global__ void k_pf_online_norm(float* ao, const float* pf_l, int qs, int i0, int h0) {
+    const size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (size_t) 3 * qs * HD) return;
+    const int hh = (int) (e / ((size_t) qs * HD)), rem = (int) (e % ((size_t) qs * HD)), i = rem / HD, d = rem % HD;
+    ao[(size_t) (i0 + i) * QC + (h0 + hh) * HD + d] /= pf_l[hh * qs + i];
+}
 // p3f: k_pf_softmax for the window layers' query blocks of one batched call: block (i, h, b) is query b * QS + i of local head h,
 // row idx = b * NH_C + h of S (nk = QS + SWA - 1 keys from position p0 + b * QS - (SWA - 1), negative ones masked). Same sums
 __global__ void __launch_bounds__(256) k_pf_softmax_b(float* S, int nk, int p0, int QS, const int* pos, const float* RB, const float* sink,
