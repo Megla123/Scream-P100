@@ -816,21 +816,22 @@ struct Chunk {
     // rows [r0, min(r1, the segment's end)) of segment s, at their places in its buffer (the earlier rows of a segment can be staged
     // before the rows a chunk writes)
     static void stage_rows(Stage& sg, const Layer& L, int s, int r0, int r1, cudaStream_t st) {
-        r1 = std::min(r1, (s + 1) * QSA_SEG);
-        if (r1 <= r0) return;
-        const size_t off = (size_t) (r0 - s * QSA_SEG) * 256;
+        size_t src, off, nbytes;
+        kv_stage_range(QSA_SEG, s, r0, r1, src, off, nbytes);
+        if (nbytes == 0) return;
         CK(cudaEventRecord(sg.freed, st));
         CK(cudaStreamWaitEvent(sg.cs, sg.freed, 0));
-        CK(cudaMemcpyAsync(sg.K[s & 1] + off, L.kt.Kh + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyHostToDevice, sg.cs));
-        CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyHostToDevice, sg.cs));
+        CK(cudaMemcpyAsync(sg.K[s & 1] + off, L.kt.Kh + src, nbytes, cudaMemcpyHostToDevice, sg.cs));
+        CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + src, nbytes, cudaMemcpyHostToDevice, sg.cs));
         CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
     }
     // RD_MISS: the halves' attention over the card's own rows and a gathering of the blocks it does not hold: for a piece of up to a
     // half's buffers of tokens, whose attention would otherwise wait for a copy of every position before it (1 KB each a card and
-    // layer). The blocks in the card's cache are as good as host memory's (rows are written through), so the sums are the same
+    // layer; 544 B with int8 K/V). The blocks in the card's cache are as good as host memory's (rows are written through), so the
+    // sums are the same
     static bool miss_ok(const Layer& L, const Bufs& b, int Tall) {
 #ifdef Q4E_G3
-        return (g_rd & RD_MISS) && kq_on() && qsa2_on() && L.idx_k.d && L.kt.bt && b.stg && Tall <= b.TM;
+        return (g_rd & RD_MISS) && kq_on() && qsa2_on() && !kv_int8() && L.idx_k.d && L.kt.bt && b.stg && Tall <= b.TM;
 #else
         (void) L, (void) b, (void) Tall;
         return false;
@@ -853,7 +854,7 @@ struct Chunk {
         Stage& sg = *b0.stg;
         const int pend = p0s[nb - 1] + Ts[nb - 1], blocks = std::min(SB, cdiv(pend, 4) - s * SB);
         k_pf_miss<<<1, 1024, 0, b0.st>>>(b0.need + s * (SB / 32), blocks, L.kt.bt + s * SB, b0.rt + s * SB, b0.mlist, b0.mcnt);
-        const size_t o = (size_t) s * QSA_SEG * 256;
+        const size_t o = (size_t) s * QSA_SEG * kv_row_hs();
         k_seg_gather<<<64, 256, 0, b0.st>>>(L.kt.Kh + o, L.kt.Vh + o, b0.mlist, b0.mcnt, sg.K[s & 1], sg.V[s & 1]);
         if (run)
             for (int i = 0; i < nb; ++i) miss_run(bs, Ts, p0s, i, L, s);
@@ -1206,11 +1207,11 @@ struct Reader {
                 } else
                     CK(cudaStreamCreateWithFlags(&gs[c], cudaStreamNonBlocking));
             }
-            if (en.kv_tier) {   // two tiers: the attention's segments staged from host memory (2 x 64 MB)
+            if (en.kv_tier) {   // two tiers: the attention's segments staged from host memory (2 x 64 MiB f16, 2 x 34 MiB int8 at QSA_SEG 65536)
                 Stage& sg = stage[c];
                 for (int i = 0; i < 2; ++i) {
-                    sg.K[i] = halloc((size_t) QSA_SEG * 256);
-                    sg.V[i] = halloc((size_t) QSA_SEG * 256);
+                    sg.K[i] = halloc((size_t) QSA_SEG * kv_row_hs());
+                    sg.V[i] = halloc((size_t) QSA_SEG * kv_row_hs());
                     CK(cudaEventCreateWithFlags(&sg.ready[i], cudaEventDisableTiming));
                 }
                 CK(cudaEventCreateWithFlags(&sg.freed, cudaEventDisableTiming));

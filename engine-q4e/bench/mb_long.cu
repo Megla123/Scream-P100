@@ -1,4 +1,7 @@
 // mb_long.cu (28 Dec 2026, 404 Engine): a long context's attention, stock launches against q4e_long.cuh: norms and scores, the 512 best, the parts. T_ONLY tokens, contexts of 2.1K, 4K, 32K and 64K
+#if Q4E_KV_INT8
+#error "f16-only benchmark: build without -DQ4E_KV_INT8 (Q4E_KV_INT8=0)"
+#endif
 #include "mb_chain_fw.hpp"
 #include "q4e_long.cuh"
 #ifndef T_ONLY

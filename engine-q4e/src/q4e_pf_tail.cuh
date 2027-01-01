@@ -55,7 +55,7 @@ inline void tail_bench(Engine& en, const std::vector<int>& ids, std::string tail
                 if (!L.attn && &L != &kc.mtp) return;
                 const __half *K = L.kt.bt ? L.kt.Kh : L.Kc, *V = L.kt.bt ? L.kt.Vh : L.Vc;
                 if (!K) return;
-                add(K + (size_t) r0 * 256, (size_t) k * 512), add(V + (size_t) r0 * 256, (size_t) k * 512);
+                add(K + (size_t) r0 * kv_row_hs(), (size_t) k * kv_row_bytes_h()), add(V + (size_t) r0 * kv_row_hs(), (size_t) k * kv_row_bytes_h());
                 if (L.Kraw) add(L.Kraw + (size_t) r0 * IDX_D, (size_t) k * IDX_D * 2);
                 const int b0 = r0 / 4, b1 = (r0 + k) / 4;
                 if (L.Kpool && b1 > b0) add(L.Kpool + (size_t) b0 * IDX_D, (size_t) (b1 - b0) * IDX_D * 2);

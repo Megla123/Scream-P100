@@ -1616,7 +1616,11 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
             __syncthreads();
             for (int e = tid; e < 32 * 16; e += 256) {
                 const int r = e >> 4, c4 = e & 15;
+#if Q4E_KV_INT8
+                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? kv_ld4(kv_at(K, kt.Kh, kt.bt, k0 + r), (dc >> 2) + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+#else
                 *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldh4m(kv_at(K, kt.Kh, kt.bt, k0 + r) + dc + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+#endif
             }
             __syncthreads();
             const float* qrow = qs + qr * 260 + dc;
@@ -1662,7 +1666,11 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
             __syncthreads();
             for (int e = tid; e < 32 * 16; e += 256) {
                 const int r = e >> 4, c4 = e & 15;
+#if Q4E_KV_INT8
+                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? kv_ld4(kv_at(V, kt.Vh, kt.bt, k0 + r), 16 * c + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+#else
                 *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldh4m(kv_at(V, kt.Vh, kt.bt, k0 + r) + 64 * c + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+#endif
             }
             __syncthreads();
             const int kmax = min(32, nk - k0);
@@ -1958,6 +1966,17 @@ __global__ void __launch_bounds__(1024) k_seg_list(const unsigned* __restrict__ 
 __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ Kh, const __half* __restrict__ Vh, const int* __restrict__ list,
                                                     const int* __restrict__ cnt, __half* __restrict__ Ks, __half* __restrict__ Vs) {
     const int n = cnt[0], lane = threadIdx.x & 31;
+#if Q4E_KV_INT8
+    const int n4 = 4 * kv_row_u4();   // a block of 4 positions (rows of 16-byte units)
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
+        const size_t b = list[i];
+        const uint4* kh = (const uint4*) kv_row(Kh, b * 4);
+        const uint4* vh = (const uint4*) kv_row(Vh, b * 4);
+        uint4* kd = (uint4*) kv_row(Ks, (size_t) i * 4);
+        uint4* vd = (uint4*) kv_row(Vs, (size_t) i * 4);
+        for (int u = lane; u < n4; u += 32) kd[u] = kh[u], vd[u] = vh[u];
+    }
+#else
     for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
         const size_t b = list[i];
         const uint4* kh = (const uint4*) (Kh + b * 4 * 256);
@@ -1970,9 +1989,11 @@ __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ K
 #pragma unroll
         for (int u = 0; u < 4; ++u) kd[lane + 32 * u] = a[u], vd[lane + 32 * u] = c[u];
     }
+#endif
 }
 // VH (5 Dec): the V tile staged as f16 (its values are f16 already: the same products) in the partial scores' place, 25 KB of
-// shared memory a block instead of 41, so an SM runs two blocks
+// shared memory a block instead of 41, so an SM runs two blocks. In the Q4E_KV_INT8 build VH is false (the values are dequantized
+// f32, so f16 staging would round them; Q4E_CHECK traps VH=true)
 template <bool VH>
 __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                 const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
@@ -1980,6 +2001,9 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
                                                 const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
                                                 const int* __restrict__ smap = nullptr) {
     const int t = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#if Q4E_KV_INT8
+    Q4E_CHECK(!VH, "q4e chk: k_pf_qsa<true> with int8 K/V (f16 staging would round the dequantized values)\n");
+#endif
     const int n = pln[t], G = gridDim.x, g = blockIdx.x;
     const int* plist = pl + (size_t) t * plstride;
     float* pp = part + ((size_t) t * G + g) * 8 * 258;
@@ -2019,6 +2043,18 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
         float4 kr[8], vr[8];
         Q4E_ASSERT(!Ks || (pos >= s * QSA_SEG && pos < (s + 1) * QSA_SEG), "q4e chk: k_pf_qsa token %d entry %d of %d position %d segment %d\n",
                    t, j0 + lane, n, pos, s);
+#if Q4E_KV_INT8
+        const uint8_t* krow = Ks ? kv_row(Ks, seg_row(smap, pos, s)) : kv_at(K, kt.Kh, kt.bt, pos);
+        const float ks = kv_scale<false>(krow, w);   // the thread's 8 groups (8 * w .. 8 * w + 7) share block w's scale
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kr[i] = kv_deq8(kv_w4<false>(krow, 8 * w + i), ks);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {   // the V tile, as k_w_attn3 loads it
+            const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
+            const int p = j < jn ? plist[j0 + j] : s * QSA_SEG;
+            vr[u] = kv_ld4(Vs ? kv_row(Vs, seg_row(smap, p, s)) : kv_at(V, kt.Vh, kt.bt, p), d4);
+        }
+#else
         const __half* kp = (Ks ? Ks + seg_row(smap, pos, s) * 256 : kv_at(K, kt.Kh, kt.bt, pos)) + 32 * w;
 #pragma unroll
         for (int i = 0; i < 8; ++i) kr[i] = ldh4m(kp + 4 * i);
@@ -2028,6 +2064,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
             const int p = j < jn ? plist[j0 + j] : s * QSA_SEG;
             vr[u] = ldh4m((Vs ? Vs + seg_row(smap, p, s) * 256 : kv_at(V, kt.Vh, kt.bt, p)) + 4 * d4);
         }
+#endif
         float sp[8];
 #pragma unroll
         for (int h = 0; h < 8; ++h) sp[h] = 0.f;
@@ -2086,9 +2123,9 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
     for (int h = 0; h < 8; ++h) pp[h * 258 + 2 + d] = acc[h];
     if (lane == 0) pp[w * 258] = m, pp[w * 258 + 1] = l;
 }
-// k_pf_qsap (8 Dec, Q4E_PF_QSAP=1): k_pf_qsa with the block's next tile's K and V rows loaded (as they are, f16, into registers)
-// while the current one is scored and summed. The same tiles a block (segments, every G-th tile), the same products and sums in
-// the same order: the same parts
+// k_pf_qsap (8 Dec, Q4E_PF_QSAP=1): k_pf_qsa with the block's next tile's K and V rows loaded into registers (f16 as
+// they are; in the Q4E_KV_INT8 build dequantized from int8, with VH false and f32 staging) while the current one is scored
+// and summed. The same tiles a block (segments, every G-th tile), the same products and sums in the same order: the same parts.
 template <bool VH>
 __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                  const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
@@ -2096,6 +2133,9 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
                                                  const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
                                                  const int* __restrict__ smap = nullptr) {
     const int t = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#if Q4E_KV_INT8
+    Q4E_CHECK(!VH, "q4e chk: k_pf_qsap<true> with int8 K/V (f16 staging would round the dequantized values)\n");
+#endif
     const int n = pln[t], G = gridDim.x, g = blockIdx.x;
     const int* plist = pl + (size_t) t * plstride;
     float* pp = part + ((size_t) t * G + g) * 8 * 258;
@@ -2146,6 +2186,18 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
     int cj0 = 0, cjn = 0, cs = 0, nj0 = 0, njn = 0, ns = 0;
     auto fetch = [&](int j0, int jn, int sg, uint2* kr, uint2* vr) {
         const int pos = lane < jn ? plist[j0 + lane] : sg * QSA_SEG;
+#if Q4E_KV_INT8
+        const uint8_t* krow = Ks ? kv_row(Ks, seg_row(smap, pos, sg)) : kv_at(K, kt.Kh, kt.bt, pos);
+        const float ks = kv_scale<false>(krow, w);   // the thread's 8 groups (8 * w .. 8 * w + 7) share block w's scale
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kr[i] = make_uint2(kv_w4<false>(krow, 8 * w + i), __float_as_uint(ks));
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
+            const int p = j < jn ? plist[j0 + j] : sg * QSA_SEG;
+            vr[u] = kv_ld4p<false>(Vs ? kv_row(Vs, seg_row(smap, p, sg)) : kv_at(V, kt.Vh, kt.bt, p), d4);
+        }
+#else
         const __half* kp = (Ks ? Ks + seg_row(smap, pos, sg) * 256 : kv_at(K, kt.Kh, kt.bt, pos)) + 32 * w;
 #pragma unroll
         for (int i = 0; i < 8; ++i) kr[i] = *(const uint2*) (kp + 4 * i);
@@ -2155,6 +2207,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
             const int p = j < jn ? plist[j0 + j] : sg * QSA_SEG;
             vr[u] = *(const uint2*) ((Vs ? Vs + seg_row(smap, p, sg) * 256 : kv_at(V, kt.Vh, kt.bt, p)) + 4 * d4);
         }
+#endif
     };
     bool have = settle();
     if (have) {
@@ -2174,7 +2227,11 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
         for (int h = 0; h < 8; ++h) sp[h] = 0.f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+#if Q4E_KV_INT8
+            const float4 k4 = kv_up(kc[i]);
+#else
             const float4 k4 = h4f(kc[i]);
+#endif
 #pragma unroll
             for (int h = 0; h < 8; ++h) {
                 const float4 q4 = *(const float4*) &qs[h][32 * w + 4 * i];
@@ -2211,7 +2268,11 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
         for (int u = 0; u < 8; ++u) {
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             if (VH) *(uint2*) &vsh[j][4 * d4] = vc[u];
+#if Q4E_KV_INT8
+            else *(float4*) &vs[j][4 * d4] = kv_up(vc[u]);
+#else
             else *(float4*) &vs[j][4 * d4] = h4f(vc[u]);
+#endif
         }
         __syncthreads();
         const float4 f0 = *(const float4*) &fos[0], f1 = *(const float4*) &fos[4];
@@ -2261,6 +2322,9 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
                                                    const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
                                                    const int* __restrict__ smap = nullptr) {
     const int t = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+#if Q4E_KV_INT8
+    Q4E_CHECK(false, "q4e chk: k_pf_qsa2 with int8 K/V (Q4E_PF_QSA2 is disabled with Q4E_KV_INT8; this path is f16 only)\n");
+#endif
     const int n = pln[t], G = gridDim.x, g = blockIdx.x;
     const int* plist = pl + (size_t) t * plstride;
     float* pp = part + ((size_t) t * G + g) * 8 * 258;
@@ -2495,16 +2559,24 @@ __global__ void k_pf_popc(const unsigned* __restrict__ bits, int n, unsigned lon
 }
 // k_pf_qsa with the V tile in f16 unless Q4E_PF_QSAH=0 (the same sums)
 inline bool qsa_vh() {
+#if Q4E_KV_INT8
+    return false;   // int8 K/V dequantizes to f32; f16 staging would round the values
+#else
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSAH"); return !(e && std::string(e) == "0"); }();
     return v;
+#endif
 }
 inline bool qsa_pf() {   // k_pf_qsap unless Q4E_PF_QSAP=0 (8 Dec: the same bits; 36k read 19.40 -> 19.00 s, 137k 76.5 -> 75.1 s)
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSAP"); return !(e && std::string(e) == "0"); }();
     return v;
 }
 inline bool qsa2_on() {   // k_pf_qsa2 with Q4E_PF_QSA2=1, before Q4E_PF_QSAP (16 Dec: the parts of k_pf_qsa and k_pf_qsap bit for bit; bench/mb_qsa2.cu)
+#if Q4E_KV_INT8
+    return false;   // k_pf_qsa2 is f16 K/V only; int8 K/V runs k_pf_qsap (or k_pf_qsa with Q4E_PF_QSAP=0)
+#else
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSA2"); return e && std::string(e) == "1"; }();
     return v;
+#endif
 }
 template <class... A>
 inline void pf_qsa(dim3 grid, cudaStream_t st, A... a) {

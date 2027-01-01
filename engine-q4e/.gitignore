@@ -1,3 +1,6 @@
 /build/
 /build-p5000/
 /build-f16/
+/build-int8/
+/build-p5000-int8/
+/build-f16-int8/

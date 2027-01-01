@@ -169,8 +169,8 @@ void load_one(const GgufMin& g, Layer& L, int il) {
         L.wo = mat(wo, take_cols(wo, {{c * 8 * HD, 8 * HD}}), 8 * HD);
         L.q_norm = upload_f(f32_of(g.t(blk(il, "attn_q_norm.weight"))));
         L.k_norm = upload_f(f32_of(g.t(blk(il, "attn_k_norm.weight"))));
-        L.Kc = halloc((size_t) MAXPOS * HD);
-        L.Vc = halloc((size_t) MAXPOS * HD);
+        L.Kc = halloc((size_t) MAXPOS * kv_row_hs());
+        L.Vc = halloc((size_t) MAXPOS * kv_row_hs());
     }
     const GTensor& r = g.t(blk(il, "ffn_gate_inp.weight"));
     const GTensor& sgi = g.t(blk(il, "ffn_gate_inp_shexp.weight"));
@@ -255,7 +255,7 @@ int bench(const std::string& model, int il, int T, int reps, const std::string& 
           *r_shh = dmal<float>(TT * FFH), *r_mpart = dmal<float>(TT * N);
     int* r_sel = dmal<int>(TT * 8);
     float *r_S = dmal<float>((size_t) 16 * HS * HS), *r_cst = dmal<float>(3 * 4096);
-    __half *r_K = dmal<__half>((size_t) MAXPOS * HD), *r_V = dmal<__half>((size_t) MAXPOS * HD);
+    __half *r_K = dmal<__half>((size_t) MAXPOS * kv_row_hs()), *r_V = dmal<__half>((size_t) MAXPOS * kv_row_hs());
     float* tmp = dmal<float>(TT * 8 * N);
     auto rq8 = [&](const Mat& m, const float* X, int ldx, float* Y, int ldy, int w, float scale = 1.f, int acc = 0, const float* gs = nullptr, int gstride = 0) {
         const float* Xw = X + (size_t) w * TMAX * ldx;

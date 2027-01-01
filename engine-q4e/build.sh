@@ -8,6 +8,8 @@
 #   BENCH=1 bash engine-q4e/build.sh                  # also the chunked-read bench (build/pf_bench)
 #   bash engine-q4e/build.sh --p5000                  # two Quadro P5000 (sm_61), build-p5000/q4e
 #   F16=1 bash engine-q4e/build.sh --p5000            # comparison build: the P100's f16 prompt path on sm_61, build-f16/
+#   KV_INT8=1 bash engine-q4e/build.sh                # int8 K/V build (-DQ4E_KV_INT8=1), build-int8/q4e; the default f16
+#                                                     # build is unchanged (no int8 kernels or runtime branches in it)
 #   ARCH=sm_52 CUBLAS=1 bash engine-q4e/build.sh      # f32 builds only: the read's dense products through cuBLAS when
 #                                                     # Q4E_PF_CUBLAS=1 is set (not the same bits; docs/Q4E.md, M40 section)
 #
@@ -21,7 +23,8 @@
 # more the first time (the plans are kept in ~/.cache/sassfix). Behind it engine-mg/tools/sassperm.py exchanges the numbers of whole
 # registers in the same kernels for the conflicts that are left (Q4E_SASSPERM=0: without). Q4E_SASSFIX=0, or no python3: plain nvcc.
 #
-# Output: engine-q4e/build/q4e (--p5000: engine-q4e/build-p5000/q4e). src/q4e.cu is one large translation unit (every window size
+# Output: engine-q4e/build/q4e (--p5000: engine-q4e/build-p5000/q4e; KV_INT8=1: build-int8/q4e, or build-p5000-int8/q4e).
+# src/q4e.cu is one large translation unit (every window size
 # has its own kernels and graphs): it compiles in 6-10 minutes on one core and takes ~3 GB of RAM. Never build beside a loaded
 # engine on a machine that is short of RAM.
 set -euo pipefail
@@ -44,13 +47,34 @@ QARCH=60
 [ "$ARCH" = sm_61 ] && QARCH=61
 F16=${F16:-0}
 if [ "$F16" = 1 ] && [ "$P5000" != 1 ]; then die "F16=1 is the P5000 comparison build: add --p5000"; fi
+KV_INT8=${KV_INT8:-0}
+case "$KV_INT8" in 0|1) ;; *) die "KV_INT8 must be 0 or 1" ;; esac
+# KV_INT8 owns Q4E_KV_INT8: Q4E_NVFLAGS and nvcc's environment flags must not set it. Flags that include
+# another file (-include FILE, --options-file FILE) are trusted operator input and are not inspected.
+reject_kv_int8() {   # $1: variable name, $2: its value
+  if [[ " $2 " =~ Q4E_KV_INT8(=|[^A-Za-z0-9_]) ]]; then
+    die "$1: leave Q4E_KV_INT8 out (use KV_INT8=0|1)"
+  fi
+}
+reject_kv_int8 Q4E_NVFLAGS "${Q4E_NVFLAGS:-}"
+reject_kv_int8 NVCC_PREPEND_FLAGS "${NVCC_PREPEND_FLAGS:-}"
+reject_kv_int8 NVCC_APPEND_FLAGS "${NVCC_APPEND_FLAGS:-}"
 . "$ROOT/scripts/toolchain.sh"
 pick_toolchain
 say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/null || echo '?') ($HOSTCXX), $ARCH"
 
-if [ "$P5000" = 1 ]; then
-  if [ "$F16" = 1 ]; then B=${B:-$HERE/build-f16}; else B=${B:-$HERE/build-p5000}; fi
-else B=${B:-$HERE/build}; fi
+if [ -n "${B:-}" ]; then
+  B="${B%/}"
+else
+  if [ "$P5000" = 1 ]; then
+    if [ "$F16" = 1 ]; then B="$HERE/build-f16"; else B="$HERE/build-p5000"; fi
+  else
+    B="$HERE/build"
+  fi
+fi
+# KV_INT8=1 writes its own directory: the suffix is added to the default name or a preset B, once (a B already ending in
+# -int8 is kept as given; the default build's directory is never shared with int8 objects)
+if [ "$KV_INT8" = 1 ] && [ "${B%-int8}" = "$B" ]; then B="${B}-int8"; fi
 mkdir -p "$B"
 # ARCH=sm_61: Titan Xp and other GP102 cards (Q4E_TITAN: docs/Q4E.md, "Titan Xp"); Q4E_NVFLAGS: more nvcc flags.
 # --p5000 is the P5000 path instead (Q4E_F32): sm_61 without Q4E_TITAN.
@@ -73,6 +97,10 @@ if [ "${CUBLAS:-0}" = 1 ]; then
   say "CUBLAS=1: the read's dense products through cuBLAS when Q4E_PF_CUBLAS=1 is set at run time"
 fi
 if [ "$F16" = 1 ]; then NV+=(-DQ4E_F16=1); say "the P100's f16 prompt path (comparison only)"; fi
+if [ "$KV_INT8" = 1 ]; then
+  NV+=(-DQ4E_KV_INT8=1)
+  say "KV_INT8=1: K/V as Q8_0 blocks of 32 (272 bytes a row, own build)"
+fi
 # The CUDA translation units get a toolchain probe first (scripts/toolchain.sh: the shared probe and compatibility
 # header; Q4E_NVFLAGS are optional extra CUDA-side flags):
 #   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's

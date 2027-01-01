@@ -26,6 +26,7 @@
 #   bash setup.sh /data/qwen4-35b-q5 --model qwen4_35b --quant q5_k_xl            # Unsloth's UD-Q5_K_XL on q4e (docs/Q4E.md, "Other weights")
 #   bash setup.sh /data/qwen4-35b-abl --model qwen4_35b --quant abliterated --models /data/qwen4-35b/models   # SC117's abliterated UD-Q4_K_XL
 #   bash setup.sh /data/qwen4-35b-q3 --model qwen4_35b --quant q3_k_xl --models /data/qwen4-35b/models   # Unsloth's UD-Q3_K_XL (smaller cards)
+#   KV_INT8=1 bash setup.sh /data/qwen4-35b --model qwen4_35b   # q4e int8 K/V build: profiles name engine-q4e/build-int8/q4e
 #   bash setup.sh /data/qwen4-35b-split --models /data/qwen4-35b/models --model qwen4_35b --engine split   # the same on strata-split-2 (docs/QWEN4-35B.md)
 #   bash setup.sh /data/flash-next-coder --models /data/flash-next/models --coder   # the Coder's experts only (README, "Coder")
 #   bash setup.sh /data/flash-next-q4-fast --models /data/flash-next-q4/models --model q4_k_xl --fast   # the fast UD-Q4_K_XL, lossy
@@ -37,8 +38,9 @@
 # Options:
 #   --model M        iq3_s (default): ISTA-DASLab's GSQ-RCO IQ3_S; q4_k_xl: Unsloth's UD-Q4_K_XL (512k, needs 96 GB of RAM, or
 #                    64 GB with --ram 64); edge0: Edge0's Edge0-145B-NVFP4 (512k, needs 96 GB of RAM); qwen4_35b: Qwen4-35B-A3B,
-#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; on q4e: run 'bash engine-q4e/build.sh' first, or its --p5000; of
-#                    the options below that change the profile only --no-pictures; docs/Q4E.md)
+#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; on q4e: run 'bash engine-q4e/build.sh' first, or its --p5000, or
+#                    'KV_INT8=1 bash engine-q4e/build.sh' for the int8 K/V build; of the options below that change the profile
+#                    only --no-pictures; docs/Q4E.md)
 #   --engine E       for --model qwen4_35b: q4e (default), our own engine (two configs: profile.json four chats at once,
 #                    profile-one.json one chat that reads faster; docs/Q4E.md); split: strata-split-2 (run 'MODEL=q35 bash
 #                    build.sh' first; docs/QWEN4-35B.md). The other models: split only
@@ -80,12 +82,15 @@
 #                    that hangs from two CPUs with the least VRAM in use (only when the profile is written; it is kept afterwards)
 #   --p5000          two Quadro P5000 (sm_61): with --model iq3_s, the profile names build-p5000/split/strata-split-2 (run
 #                    'bash build.sh --p5000'); with --model qwen4_35b --engine q4e it names engine-q4e/build-p5000/q4e (run
-#                    'bash engine-q4e/build.sh --p5000'). Default RAM mode, no pictures on a card
+#                    'bash engine-q4e/build.sh --p5000'; with KV_INT8=1: engine-q4e/build-p5000-int8/q4e, run
+#                    'KV_INT8=1 bash engine-q4e/build.sh --p5000'). Default RAM mode, no pictures on a card
 #                    (docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)
 #   --q4e-pf-dp4a N  with --model qwen4_35b --engine q4e --p5000: Q4E_PF_DP4A (0 off, 1, or 2 = experts only, the
 #                    recommended first step; lossy against the f32 prompt path)
 #   --check          only check and report
-# Environment: HF_TOKEN (sent to Hugging Face if set), CUDA, HOSTCXX (as for build.sh), JOBS (encoder build, default 6).
+# Environment: HF_TOKEN (sent to Hugging Face if set), CUDA, HOSTCXX (as for build.sh), JOBS (encoder build, default 6),
+#              KV_INT8=1 (q4e --model qwen4_35b: the int8 K/V build, same variable as engine-q4e/build.sh; profiles name
+#              engine-q4e/build-int8/q4e, or build-p5000-int8/q4e with --p5000; build that binary first).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 say() { echo "setup.sh: $*"; }
@@ -199,6 +204,10 @@ if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
     die "--model qwen4_35b: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"
 fi
+KV_INT8=${KV_INT8:-0}
+case "$KV_INT8" in 0|1) ;; *) die "KV_INT8 must be 0 or 1" ;; esac
+[ "$KV_INT8" = 0 ] || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; } ||
+  die "KV_INT8=1: only with --model qwen4_35b --engine q4e (docs/Q4E.md)"
 abspath() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 DATA=$(abspath "$DATA")
 MODELS=$(abspath "${MODELS:-$DATA/models}")
@@ -207,13 +216,21 @@ PREP=$DATA/prep
 EXE=$HERE/build/split/strata-split-2
 BUILD_CMD="bash build.sh"
 if [ "$P5000" = 1 ] && [ "$ENGINE" = q4e ]; then   # q4e on two Quadro P5000 (sm_61)
-  EXE=$HERE/engine-q4e/build-p5000/q4e; BUILD_CMD="bash engine-q4e/build.sh --p5000"
+  if [ "$KV_INT8" = 1 ]; then
+    EXE=$HERE/engine-q4e/build-p5000-int8/q4e; BUILD_CMD="KV_INT8=1 bash engine-q4e/build.sh --p5000"
+  else
+    EXE=$HERE/engine-q4e/build-p5000/q4e; BUILD_CMD="bash engine-q4e/build.sh --p5000"
+  fi
 elif [ "$P5000" = 1 ]; then   # two Quadro P5000 (sm_61)
   EXE=$HERE/build-p5000/split/strata-split-2; BUILD_CMD="bash build.sh --p5000"
 elif [ "$RAM" = 32 ] || { [ "$RAM" = 64 ] && [ "$MODEL" = q4_k_xl ]; }; then   # the low-RAM engine
   EXE=$HERE/build-32g/split/strata-split-2; BUILD_CMD="bash build.sh --32g"
 elif [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; then   # q4e, our own engine (docs/Q4E.md)
-  EXE=$HERE/engine-q4e/build/q4e; BUILD_CMD="bash engine-q4e/build.sh"
+  if [ "$KV_INT8" = 1 ]; then
+    EXE=$HERE/engine-q4e/build-int8/q4e; BUILD_CMD="KV_INT8=1 bash engine-q4e/build.sh"
+  else
+    EXE=$HERE/engine-q4e/build/q4e; BUILD_CMD="bash engine-q4e/build.sh"
+  fi
 elif [ "$MODEL" = qwen4_35b ]; then   # Qwen4-35B-A3B's geometry is compiled in: its own build
   EXE=$HERE/build-q35/split/strata-split-2; BUILD_CMD="MODEL=q35 bash build.sh"
 fi
@@ -245,6 +262,17 @@ SHARD1=${NEEDED[0]}
 TODO=0
 todo() { TODO=$((TODO + 1)); say "to do: $*"; }
 ok() { say "ok: $*"; }
+# setup.sh keeps existing run configs and never rewrites their "exe". Warn when a kept profile names
+# another engine than this run selected (e.g. KV_INT8=1 setup with a profile still on the f16 build),
+# because run.sh uses "exe" as written.
+warn_exe() {
+  [ -f "$1" ] || return 0
+  local had
+  had=$(python3 -c 'import json, os, sys; x = json.load(open(sys.argv[1])).get("exe"); print(os.path.realpath(x) if isinstance(x, str) and x else "")' "$1" 2>/dev/null || true)
+  [ -n "$had" ] || return 0
+  if [ "$had" = "$(realpath "$EXE" 2>/dev/null || printf '%s' "$EXE")" ]; then return 0; fi
+  say "WARNING: the kept run config $1 names engine $had, not $EXE; set \"exe\" in it or delete both profiles and rerun setup.sh"
+}
 gb() { awk -v b="$1" 'BEGIN {printf "%.1f GB", b / 1e9}'; }
 
 # ------------------------------------------------------------------ checks
@@ -574,6 +602,7 @@ if [ -f "$CFG" ]; then
   elif [ "$ENGINE" = q4e ] && [ "$P5000" = 0 ] && grep -qs '"Q4E_ON"' "$CFG" && ! grep -qs 'a3f' "$CFG"; then
     say "$CFG is from before 1 Jan 2027: it works, and writes as it did then. For the faster writing delete it and profile-one.json and run this again, or change the lines of docs/Q4E.md, \"Faster again\""
   fi
+  warn_exe "$CFG"
 elif [ "$CHECK" = 1 ]; then
   todo "the run config $CFG"
 else
@@ -608,6 +637,9 @@ else
   fi
 fi
 CFG1=$DATA/profile-one.json
+if [ "$ENGINE" = q4e ]; then
+  warn_exe "$CFG1"
+fi
 
 if [ "$CHECK" = 1 ]; then
   say "$TODO step(s) to do"

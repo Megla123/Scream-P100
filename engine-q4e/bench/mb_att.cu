@@ -1,5 +1,8 @@
 // mb_att.cu (1 Jan 2027): the parts of a window's attention: k_w_attn3p against q4e_long.cuh's k_l_parts (Q4E_ON=a3f) and 404 Engine's k_l_att, T_ONLY tokens: dense and behind 2,051 positions (lists of 512
 // blocks, nine in ten the same from token to token), one K / V tier and two (half of the blocks in other slots, a few only in host memory). The parts must be the same bits
+#if Q4E_KV_INT8
+#error "f16-only benchmark: build without -DQ4E_KV_INT8 (Q4E_KV_INT8=0)"
+#endif
 #include "mb_chain_fw.hpp"
 #include "q4e_long.cuh"
 #ifndef T_ONLY

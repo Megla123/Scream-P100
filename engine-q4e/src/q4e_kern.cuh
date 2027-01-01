@@ -7,6 +7,29 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+// Q4E_KV_INT8=1: a separate build with K/V stored as Q8_0-like blocks of 32 (256 int8 values + 8 f16 scales, 272 bytes a row).
+// Off (0) in the default build: the f16 K/V code and kernels are compiled unchanged. The value must be 0 or 1 (bare
+// -DQ4E_KV_INT8 is 1; identifier values such as -DQ4E_KV_INT8=yes are rejected, not treated as 0).
+#ifndef Q4E_KV_INT8
+#define Q4E_KV_INT8 0
+#endif
+#define Q4E_KV_INT8_VALID_0 1
+#define Q4E_KV_INT8_VALID_1 1
+#define Q4E_KV_INT8_CAT_(a, b) a##b
+#define Q4E_KV_INT8_CAT(a, b) Q4E_KV_INT8_CAT_(a, b)
+#if !(Q4E_KV_INT8_CAT(Q4E_KV_INT8_VALID_, Q4E_KV_INT8))
+#error "Q4E_KV_INT8 must be 0 or 1"
+#endif
+#if Q4E_KV_INT8 != 0 && Q4E_KV_INT8 != 1
+#error "Q4E_KV_INT8 must be 0 or 1"
+#endif
+#undef Q4E_KV_INT8_CAT
+#undef Q4E_KV_INT8_CAT_
+#undef Q4E_KV_INT8_VALID_0
+#undef Q4E_KV_INT8_VALID_1
 
 namespace q4e {
 
@@ -192,11 +215,15 @@ __device__ __forceinline__ float4 u8x4v(uint32_t u) { return u8x4(u, 0.f); }
 __device__ __forceinline__ float4 u8x4v32(uint32_t u) { return u8x4(u, 32.f); }
 __device__ __forceinline__ float4 s8x4v(uint32_t w) { return s8x4(w); }
 #endif
-// Q4E_CHK builds (-DQ4E_CHK): bounds checks in the K/V and QSA kernels, a message and a trap on the first wrong index
+// Q4E_CHK builds (-DQ4E_CHK): bounds checks in the K/V and QSA kernels, a message and a trap on the first wrong index.
+// Q4E_KV_INT8 builds also keep Q4E_CHECK on for the int8 layout's invariants; the default f16 build leaves them out.
 #ifdef Q4E_CHK
 #define Q4E_ASSERT(c, ...) do { if (!(c)) { printf(__VA_ARGS__); __trap(); } } while (0)
 #else
 #define Q4E_ASSERT(c, ...) do { } while (0)
+#endif
+#if Q4E_KV_INT8
+#define Q4E_CHECK(c, ...) do { if (!(c)) { printf(__VA_ARGS__); __trap(); } } while (0)
 #endif
 // 4 f16 values (8-byte aligned) as a float4: K/V and QSA's keys (5 Dec)
 __device__ __forceinline__ float4 h4f(uint2 u) {
@@ -204,6 +231,126 @@ __device__ __forceinline__ float4 h4f(uint2 u) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 __device__ __forceinline__ float4 ldh4(const __half* p) { return h4f(__ldg((const uint2*) p)); }
+// ---- K/V rows: f16 in the default build (256 values, 512 bytes a row) or int8 in the Q4E_KV_INT8=1 build (Q8_0 blocks of 32:
+// 256 int8 values, then 8 f16 scales, 272 bytes a row). The buffer stays __half* (bytes: 136 __half a row int8, 256 f16). The
+// layout is compile-time, so no f16 kernel carries a branch for it. The helpers below take a row pointer and element index
+// (i4: 4 * i4) or a whole value.
+#if Q4E_KV_INT8
+inline constexpr bool kv_int8() { return true; }
+inline constexpr size_t kv_row_hs() { return 136; }      // host: __half units a row
+inline constexpr size_t kv_row_bytes_h() { return 272; }  // host: bytes a row
+__device__ __forceinline__ constexpr size_t kv_row_bytes() { return 272; }
+__device__ __forceinline__ uint8_t* kv_row(__half* b, size_t r) { return (uint8_t*) b + r * kv_row_bytes(); }
+__device__ __forceinline__ const uint8_t* kv_row(const __half* b, size_t r) { return (const uint8_t*) b + r * kv_row_bytes(); }
+// a row's 16-byte units (int8: 17)
+__device__ __forceinline__ int kv_row_u4() { return 17; }
+// the f32 scale of a row's 32-value block b (0..7); G: __ldg, card rows only
+template <bool G = false>
+__device__ __forceinline__ float kv_scale(const uint8_t* row, int b) {
+    const __half* sp = (const __half*) (row + 256 + 2 * b);
+    return __half2float(G ? __ldg(sp) : *sp);
+}
+// a row's 4 packed signed bytes starting at element 4 * i4 (G: __ldg, card rows only)
+template <bool G = false>
+__device__ __forceinline__ uint32_t kv_w4(const uint8_t* row, int i4) {
+    const uint32_t* wp = (const uint32_t*) (row + 4 * i4);
+    return G ? __ldg(wp) : *wp;
+}
+// 4 values starting at element 4 * i4 of a row: packed as x (4 signed bytes) and the block's scale's float bits in y
+// (G: __ldg, card rows only)
+template <bool G = false>
+__device__ __forceinline__ uint2 kv_ld4p(const uint8_t* row, int i4) {
+    return make_uint2(kv_w4<G>(row, i4), __float_as_uint(kv_scale<G>(row, i4 >> 3)));
+}
+// int8 dequant: 4 signed bytes times the block's scale (the value kv_up and the other int8 readers compute)
+__device__ __forceinline__ float4 kv_deq8(uint32_t w, float s) {
+    const float4 f = s8x4(w);
+    return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
+}
+__device__ __forceinline__ float4 kv_up(uint2 p) { return kv_deq8(p.x, __uint_as_float(p.y)); }
+// G: __ldg, for card rows only (host mapped rows must use plain loads)
+template <bool G = false>
+__device__ __forceinline__ float4 kv_ld4(const uint8_t* row, int i4) { return kv_up(kv_ld4p<G>(row, i4)); }
+__device__ __forceinline__ float kv_ld1(const uint8_t* row, int i) {
+    return (float) ((const int8_t*) row)[i] * __half2float(*(const __half*) (row + 256 + 2 * (i >> 5)));
+}
+// the f16 scale of one 32-value block from its largest |x|: amax / 127 rounded to f16, but floored at the least positive f16
+// subnormal 2^-24 (bits 0x0001) when amax > 0, so the scale never rounds to half zero and the path keeps blocks with amax down to
+// 2^-25 ~ 3.0e-8 (below that q = 0 in every lane; the old path lost every block with amax < 127 * 2^-25 ~ 3.8e-6). bits and the return are 0 for amax == 0 (a zero block),
+// for NaN and for +inf; a finite amax whose scale would round to f16 infinity is clamped to the largest finite f16 (22 Dec
+// review Low3: never store an inf scale, whose 0 * inf would NaN a block).
+__host__ __device__ __forceinline__ float kv_q8_scale(float amax, uint16_t& bits) {
+    if (!(amax > 0.f) || !(amax <= 3.402823466e38f)) {   // zero, negative, NaN or +inf
+        bits = 0;
+        return 0.f;
+    }
+    const __half h = __float2half_rn(amax * (1.f / 127.f));
+    uint16_t u;
+    memcpy(&u, &h, 2);
+    if (u > 0x7BFFu) u = 0x7BFFu;
+    if (u == 0) u = 1;
+    __half_raw r;
+    r.x = u;
+    bits = u;
+    return __half2float(__half(r));
+}
+// one thread's value of each of two rows (K, V), quantized per warp (32 consecutive dims: one block) into dst rows and, when not
+// null, host rows too (two tiers); all 256 threads of the block, i = threadIdx.x
+// PRE: all 32 lanes of the calling warp are active and call this together (full warp; the shuffle max below); i = threadIdx.x in
+// a block of a multiple of 32 threads (>= 32) and i in [0, 256), so each warp's 32 consecutive i values are exactly one aligned
+// 32-value block of its row (i & 31 = lane; block i >> 5) and lane 0 writes the block's scale at row + 256 + 2 * (i >> 5). kr/vr
+// point to rows of kv_row_bytes() bytes (272); kh/vh are the host tier's two rows of the same layout, both or neither
+// (nullptr: no host rows; a lone non-null pointer is ignored). Non-finite values: a +inf or -inf lane makes the block's amax
+// infinite, so kv_q8_scale returns scale 0 and all 32 lanes of that block store q = 0; a NaN lane is ignored by fmaxf (the
+// other finite lanes keep their scale and q) and its own q is 0 (PTX cvt.rni.s32.f32 of NaN yields 0).
+// q = clamp(rn(x / s), -127, 127), clamped in float first so a huge ratio cannot overflow __float2int_rn (INT_MIN -> -127 sign flip);
+// s <= 0 (a zero or +inf block) and NaN x store 0
+__device__ __forceinline__ int kv_q8_q(float x, float s) {
+    if (!(s > 0.f)) return 0;
+    const float r = x / s;
+    if (!(r == r)) return 0;
+    if (r >= 127.f) return 127;
+    if (r <= -127.f) return -127;
+    return __float2int_rn(r);
+}
+__device__ __forceinline__ void kv_q8_store(uint8_t* kr, uint8_t* vr, uint8_t* kh, uint8_t* vh, int i, float kvf, float vvf) {
+    __syncwarp();
+    Q4E_CHECK(i >= 0 && i < 256 && (i & 31) == (int) (threadIdx.x & 31) && blockDim.x >= 32 && (blockDim.x & 31) == 0 &&
+                  __activemask() == 0xffffffffu,
+              "q4e chk: kv_q8_store i=%d tid=%d block=%d mask=%08x\n", i, (int) threadIdx.x, (int) blockDim.x, __activemask());
+    float ak = fabsf(kvf), av = fabsf(vvf);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, o));
+        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, o));
+    }
+    uint16_t skb, svb;
+    const float sk = kv_q8_scale(ak, skb), sv = kv_q8_scale(av, svb);
+    const int qk = kv_q8_q(kvf, sk), qv = kv_q8_q(vvf, sv);
+    kr[i] = (uint8_t) (int8_t) qk, vr[i] = (uint8_t) (int8_t) qv;
+    const bool hrows = kh && vh;
+    if (hrows) kh[i] = (uint8_t) (int8_t) qk, vh[i] = (uint8_t) (int8_t) qv;
+    if ((i & 31) == 0) {
+        const int b = i >> 5;
+        *(uint16_t*) (kr + 256 + 2 * b) = skb, *(uint16_t*) (vr + 256 + 2 * b) = svb;
+        if (hrows) *(uint16_t*) (kh + 256 + 2 * b) = skb, *(uint16_t*) (vh + 256 + 2 * b) = svb;
+    }
+}
+#else
+inline constexpr bool kv_int8() { return false; }
+inline constexpr size_t kv_row_hs() { return 256; }      // host: __half units a row
+inline constexpr size_t kv_row_bytes_h() { return 512; }  // host: bytes a row
+#endif
+// a segment's staged rows [r0, r1) in stage buffer s (a qsa_seg-row buffer of kv_row_hs() __half a row): the source rows'
+// offset in host K / V memory and the destination offset in the buffer (__half units), and the bytes to copy; r1 is clamped
+// to the segment's end and nbytes is 0 for an empty range (q4e_pf_read.cuh Chunk::stage_rows and test_kv_int8.cu)
+inline void kv_stage_range(int qsa_seg, int s, int r0, int r1, size_t& src_hs, size_t& dst_hs, size_t& nbytes) {
+    r1 = r1 < (s + 1) * qsa_seg ? r1 : (s + 1) * qsa_seg;
+    src_hs = (size_t) r0 * kv_row_hs();
+    if (r1 <= r0) { dst_hs = 0, nbytes = 0; return; }
+    dst_hs = (size_t) (r0 - s * qsa_seg) * kv_row_hs();
+    nbytes = (size_t) (r1 - r0) * kv_row_bytes_h();
+}
 // the dot of 4 signed bytes with y0..y3, in the order the kernels wrote it before
 __device__ __forceinline__ float dot_s8x4(uint32_t w, float y0, float y1, float y2, float y3) {
     const float4 f = s8x4(w);
@@ -547,51 +694,6 @@ __global__ void k_qk_norm_rope(float* __restrict__ x, int stride, const float* _
         r = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i - 32] * sn + t[i] * cs;
     }
     h[i] = r;
-}
-// one block a query head: softmax over the cached keys 0..n-1 of the card's KV head, then the weighted values
-// K, V: [n][256] f32; q: the head's 256 values (stride between heads 512 in the [q|gate] layout); out [8][256]
-__global__ void k_attn_dec(const float* __restrict__ q, int qstride, const float* __restrict__ K, const float* __restrict__ V,
-                           const int* __restrict__ ppos, int maxpos, float scale, float* __restrict__ sc, float* __restrict__ out) {
-    const int h = blockIdx.x, t = threadIdx.x;   // 256 threads
-    const int n = ppos[0] + 1;
-    const float* qh = q + (size_t) h * qstride;
-    float* s = sc + (size_t) h * maxpos;
-    __shared__ float qs[256];
-    qs[t] = qh[t];
-    __syncthreads();
-    float mx = -INFINITY;
-    for (int p = t; p < n; p += blockDim.x) {
-        const float* kp = K + (size_t) p * 256;
-        float a = 0.f;
-        for (int i = 0; i < 256; ++i) a += qs[i] * kp[i];
-        a *= scale;
-        s[p] = a;
-        mx = fmaxf(mx, a);
-    }
-    __shared__ float red[32];
-    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    if ((t & 31) == 0) red[t >> 5] = mx;
-    __syncthreads();
-    mx = red[0];
-    for (int w = 1; w < (int) (blockDim.x >> 5); ++w) mx = fmaxf(mx, red[w]);
-    __syncthreads();
-    float sum = 0.f;
-    for (int p = t; p < n; p += blockDim.x) {
-        const float e = __expf(s[p] - mx);
-        s[p] = e;
-        sum += e;
-    }
-    sum = block_sum(sum);
-    __syncthreads();
-    float acc = 0.f;
-    for (int p = 0; p < n; ++p) acc += s[p] * V[(size_t) p * 256 + t];
-    out[h * 256 + t] = acc / sum;
-}
-// this token's K and V rows into the cache at pos
-__global__ void k_kv_store(const float* __restrict__ kv, float* __restrict__ K, float* __restrict__ V, const int* __restrict__ ppos) {
-    const int i = threadIdx.x, pos = ppos[0];
-    K[(size_t) pos * 256 + i] = kv[i];
-    V[(size_t) pos * 256 + i] = kv[256 + i];
 }
 // out[h][i] *= sigmoid(gate[h][i]), gate at q + h * 512 + 256
 __global__ void k_attn_gate(float* __restrict__ out, const float* __restrict__ qfull) {

@@ -12,6 +12,9 @@
 // Build (P100):   nvcc -O3 -std=c++17 -arch=sm_60 -ccbin g++-13 -diag-suppress 177 -I../src -o mb_qsa2 mb_qsa2.cu
 // Build (sm_75):  the same with -arch=sm_75
 // Run:            ./mb_qsa2 [T = 1024] [R = 20]
+#if Q4E_KV_INT8
+#error "f16-only benchmark: build without -DQ4E_KV_INT8 (Q4E_KV_INT8=0)"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

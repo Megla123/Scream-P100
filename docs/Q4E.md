@@ -416,8 +416,22 @@ either layer; only how many drafts stand changes.
   host memory gives the same logits and tokens as with every position on the cards.
 - A prompt read by the windows in an extra slot (above) sums in f32 where the chunked read multiplies in f16: its first
   tokens can differ a little from the same prompt read in slot 0.
-- No lossy switch: every expert of every token is computed. The windows sum in f32; the chunked read multiplies in f16 and takes its f16
-  sums into f32 every 64 columns.
+- **No lossy switch except the separate int8 K/V build** (below), opt-in and off by default: quantized K/V is not bit-identical
+  to f16 K/V. Every expert of every token is computed. The windows sum in f32; the chunked read multiplies in f16 and takes its
+  f16 sums into f32 every 64 columns. `Q4E_PF_G3` (below) also differs in its last bits from `k_gemm`; the quality does not change.
+- **`KV_INT8=1` build** (opt-in separate binary, `-DQ4E_KV_INT8=1`) stores K and V in Q8_0-like blocks of 32: 256 int8 values
+  and 8 f16 scales, 272 bytes a row instead of 512, K and V 544 bytes a position a layer a card instead of 1024. The default
+  build compiles the f16 K/V kernels unchanged; the int8 code is under `#if Q4E_KV_INT8` and there is no runtime switch.
+  The QSA indexer's raw and pooled keys stay f16. K/V values are dequantized to f32 and staged as f32 in the attention kernels
+  (the f16 staging paths `Q4E_ATT_KH` / `Q4E_PF_QSAH`, `Q4E_PF_QSA2` and the f16 K/V-only `Q4E_ON=att1` / `lqsa` / `a3f` / `lline`
+  kernels are off in the int8 build).
+  Non-finite K/V values: a +inf or -inf lane gives its 32-value block scale 0 and stores 0 in all 32 lanes; a NaN lane is
+  ignored by the block's amax reduction (finite siblings keep their scale and values) and stores 0 in its own lane.
+  `engine-q4e/tests/test_kv_int8.cu` (built with `-DQ4E_KV_INT8=1`) checks the block scale (zero, tiny, rounding, NaN / +inf),
+  the store and load helpers (including mixed non-finite lanes), the two-tier copy kernels (including the default `k_kv_fill` ->
+  `k_kv_copy` chain and the `kvrows` list), the attention and prep consumers (two-tier reads, MS rows, staged QSA segments,
+  varying block scales) against a CPU dequantized-f32 reference, and the int8 guards: the five f16-staging / disabled-QSA2
+  `Q4E_CHECK` traps (each must fail with the `__trap()` error, not an illegal access) and `kv_q8_store`'s block-shape check.
 
 ## How it works
 
@@ -445,15 +459,31 @@ either layer; only how many drafts stand changes.
 
 ## Build and run
 
-Needs CUDA 12.x (CUDA 13 has no sm_60), g++ 13 or older, two P100 16 GB that can reach each other (P2P), and 64 GB of RAM
-(the K/V host tier is ~22 GB at 768k, the token tables ~12 GB, the parked conversations 8 GB).
+Needs CUDA 12.x (CUDA 13 has no sm_60), a g++ the CUDA toolkit accepts (g++ 14 with 12.8+, g++ 13 with 12.4-12.7, g++ 12 with 12.0-12.3, picked by `scripts/toolchain.sh`), two P100 16 GB that can reach each other (P2P), and 64 GB of RAM
+(the K/V host tier at 768k is ~22 GB with f16 K/V (17.7 GB of rows and 4.4 GB of QSA raw keys), or ~14 GB with the
+int8 build (9.4 GB of rows and the same 4.4 GB of f16 raw keys; slot 0's ~1.1 GB of pooled keys stay on the cards,
+an extra host-tiered slot's pooled keys are in host memory); the
+token tables ~12 GB, the parked conversations 8 GB).
 
 ```bash
 bash engine-q4e/build.sh                                                # 6-10 minutes: engine-q4e/build/q4e
+KV_INT8=1 bash engine-q4e/build.sh                                      # int8 K/V build: engine-q4e/build-int8/q4e
 bash setup.sh /data/qwen4-35b --model qwen4_35b                         # the model (36 GB), Strata v0.2.9's server, two configs
 bash run.sh /data/qwen4-35b                                             # four chats at once: OpenAI-compatible API on :8080/v1
 bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # or one chat at a time
+# switch an existing setup to int8: edit "exe" in both profiles, or delete them and run:
+KV_INT8=1 bash setup.sh /data/qwen4-35b --model qwen4_35b               # profiles naming engine-q4e/build-int8/q4e
 ```
+
+`KV_INT8=1` (the `Q4E_KV_INT8=1` compile flag; the macro must be 0 or 1 — bare `-DQ4E_KV_INT8` is 1, and values such
+as `=yes` are a compile error) is a separate build; the default build has only the f16 K/V kernels.
+`KV_INT8=1` on `setup.sh` makes new profiles name `engine-q4e/build-int8/q4e` (or `engine-q4e/build-p5000-int8/q4e`
+with `--p5000`); an existing profile keeps its `exe`, so `setup.sh` warns when it names another engine and switching an
+existing setup means changing `"exe"` in `profile.json` and `profile-one.json` or deleting them to write them again.
+`engine-q4e/tests/test_kv_int8.cu` checks the int8 K/V helpers, copy kernels and attention/prep consumers, and that the
+int8 guards trap (the five f16-staging / disabled-QSA2 guards and `kv_q8_store`'s block-shape check); its host checks pass without a card with `Q4E_TEST_NO_GPU=1` (without it, a missing CUDA device exits 77 as a
+skip, not a pass). Compile it with nvcc for the target arch and the int8 build (`-DQ4E_KV_INT8=1` in both cases, plus
+`-arch=sm_60` or `-arch=sm_61 -DQ4E_TITAN`; see the command at the top of the file).
 
 - `--models /data/qwen4-35b/models` shares the model files with a `strata-split-2` setup.
 - `setup.sh` writes `profile.json` from `profile/qwen4-35b-q4e-768k.template.json` (and `profile-one.json`,
@@ -766,7 +796,8 @@ the P100's kernels and bits.
 | `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
 | `Q4E_P2P_CHECK=0` | check | skips only the child process's check (13 Dec). Before the engine touches CUDA it forks a process that turns peer access on, runs the 1 MiB test and a ping-pong between the cards card to card and through mapped host memory, each with a time limit. A CUDA error, a crash, a hang (`Q4E_P2P_TIMEOUT`, 45 s), zeros or stores that never arrive leave the engine on host memory with the reason in the log, instead of ending or hanging the load; P2P that works but takes over 1.25x host memory's round trip and 1 us more goes through host memory too. `Q4E_P2P_FAKE=crash\|hang\|zeros\|slow` acts out a failure (tests). Our two P100: ~2-4 s more at load |
 
-Every switch below keeps every bit: the same tokens and logits as with all of them off. The one exception is `Q4E_PF_G3`, which says so.
+Every switch below keeps every bit: the same tokens and logits as with all of them off. The exceptions are `Q4E_PF_G3` and
+the int8 K/V build (`KV_INT8=1`, above), which say so.
 
 The read's switches. The engine leaves each one **off unless its variable is set**; the two shipped configs set them, so a
 profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % of the 36k read; #64, #68):
@@ -777,7 +808,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %). On P5000's f32 256-thread tiles on by default (`Q4E_PF_TSKIP=0` turns it off) |
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
-| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
+| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %). Ignored in the int8 K/V build (`Q4E_KV_INT8=1`; the read falls back to `k_pf_qsap` or, with `Q4E_PF_QSAP=0`, `k_pf_qsa`, staging f32; the int8 `k_pf_qsa2` path is a separate change) |
 | `Q4E_PF_G3=0` | 7 (on) | – | (23 Dec, P100 only) the read's products as before, through `k_gemm`. Bits: 1 the dense Q8_0 matrices, 2 the mixers' up, 4 the experts through `k_gemm3`. Its last bits differ from `k_gemm`'s, the quality does not ([below](#a-faster-product-for-reading-23-dec-2026)) |
 | `Q4E_PF_RD=0` | 63 (all on) with UD-Q4_K_XL's expert types, else 0 | – | (1 Jan 2027, P100 only) the read as before, a mask of [its six parts](#faster-again-reading-and-writing-1-jan-2027): 1 the recurrence on 16 SMs, 2 its convolution, 4 small tiles for few tokens, 8 only the missing rows for a short piece, 16 every row's work once, 32 the experts in one pass |
 | `Q4E_PF_OWN=60` | 50 | – | (1 Jan 2027) card 0's share, in percent (10 to 90), of the rows that the two cards divide, for cards that do not run at one speed |
@@ -801,7 +832,8 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 
 `Q4E_PF_QSAP=0` turns off the read's counterpart of `a3p` (`k_pf_qsap`, on since 8 Dec: the 36k read −2 %, 137k −1.8 %).
 `Q4E_PF_QSA2=1` (above, in both configs since 16 Dec) takes the place of both; without it the engine runs `k_pf_qsap` as before.
-`bench/mb_qsa2.cu` times the three and checks every part they write (P100 at ~36k: `k_pf_qsa` 7.82, `k_pf_qsap` 7.10,
+In the int8 K/V build (`Q4E_KV_INT8=1`, above) `k_pf_qsa2` is off and the read uses `k_pf_qsap` (or `k_pf_qsa` with `Q4E_PF_QSAP=0`) staging V as f32.
+`bench/mb_qsa2.cu` (f16 K/V only: it refuses to build with `KV_INT8=1`) times the three and checks every part they write (P100 at ~36k: `k_pf_qsa` 7.82, `k_pf_qsap` 7.10,
 `k_pf_qsa2` 4.78 µs a token). The thread layout follows `k_qsa_attend_c` in JahadTK's
 [Project Neo](https://github.com/JahadTK/Project-Neo) (`attnc.cu`, MIT).
 `Q4E_NUMA=1` puts each card's host memory (the K/V tier, the raw keys, the parked conversations) on the card's own NUMA node,

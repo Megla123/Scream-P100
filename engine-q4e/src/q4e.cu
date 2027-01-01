@@ -114,8 +114,9 @@ constexpr float EPS = 1e-6f, ROPE_BASE = 1e7f;
 #define Q4E_MAXPOS 32768
 #endif
 // positions a conversation, set before an Engine is made (Q4E_CTX, serve --max-context; a multiple of 256, default Q4E_MAXPOS). K/V is
-// f16 (5 Dec: 11 attention layers x 1 KB a position a card, 0.37 GB at 32768; was f32), QSA's pooled keys f16 (their values were f16
-// already), the raw keys in mapped host memory; QSA from 2051 on
+// f16 (5 Dec: 11 attention layers x 1 KB a position a card, 0.37 GB at 32768; was f32) or int8 in the Q4E_KV_INT8=1 build (272 bytes a
+// row: 544 bytes a position a layer a card), QSA's pooled keys f16 (their values were f16 already), the raw keys in mapped host
+// memory; QSA from 2051 on
 inline int MAXPOS = Q4E_MAXPOS;
 inline int ctx_round(long n) { return (int) std::max(4096L, (n + 255) / 256 * 256); }
 // conversation slots the K/V's allocation leaves room for (serve --batch, set before an Engine is made): KV_SLOTS - 1 extra slots,
@@ -739,7 +740,7 @@ struct Card {
     // activations
     float *res, *xn, *li, *lo, *gate, *mixed, *part, *full, *emb, *ple_emb, *rs, *sqp;
     float *qkvz_y, *ba_y, *conv_y, *gdn_o;
-    float *qf, *kv, *att, *att_sc;
+    float *qf, *att, *att_sc;
     float *rlog, *wsel, *moe_h, *sh_a, *sh_b, *sh_h, *sh_y, *sh_g;
     int* sel;
     float *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gn;
@@ -1581,7 +1582,7 @@ void load_card(Card& k, const GgufMin& g) {
     k.res = dalloc(D); k.xn = dalloc(D); k.li = dalloc(LR + HC); k.lo = dalloc(LR); k.gate = dalloc(D); k.mixed = dalloc(N);
     k.part = dalloc(N); k.full = dalloc(N); k.emb = dalloc(N); k.ple_emb = dalloc(N);
     k.qkvz_y = dalloc(6 * 1024 + 2 * 2048); k.ba_y = dalloc(32); k.conv_y = dalloc(4096); k.gdn_o = dalloc(2048);
-    k.qf = dalloc(4096 + 2 * HD); k.kv = dalloc(2 * HD); k.rs = dalloc(HC); k.sqp = dalloc(32); k.att = dalloc(8 * HD); k.att_sc = dalloc((size_t) 8 * DENSE_MAX);
+    k.qf = dalloc(4096 + 2 * HD); k.rs = dalloc(HC); k.sqp = dalloc(32); k.att = dalloc(8 * HD); k.att_sc = dalloc((size_t) 8 * DENSE_MAX);
     k.rlog = dalloc(NEXP + 1); k.wsel = dalloc(TOPK); k.moe_h = dalloc(TOPK * FFH);
     k.sh_a = dalloc(FFH); k.sh_b = dalloc(FFH); k.sh_h = dalloc(FFH); k.sh_y = dalloc(N); k.sh_g = dalloc(1);
     CK(cudaMalloc(&k.sel, TOPK * sizeof(int)));
@@ -2213,7 +2214,7 @@ struct Engine {
         }
     }
 
-    // K/V (f16) and QSA's keys of the attention layers (and the MTP layer's) for MAXPOS positions. The pooled keys always on the cards
+    // K/V (f16, or int8 in the Q4E_KV_INT8=1 build) and QSA's keys of the attention layers (and the MTP layer's) for MAXPOS positions. The pooled keys always on the cards
     // (every token scores them all), the raw keys in mapped host memory. K/V on the cards when MAXPOS positions fit beside
     // Q4E_KV_KEEP_MIB (1500: the reader of 2048, its staging, the graphs, a checkpoint, room; 1200 left 0.02 GB at 768k); else two
     // tiers (5 Dec): every position in mapped host memory and a cache of blocks on the cards of as many positions as fit
@@ -2236,7 +2237,7 @@ struct Engine {
     size_t extra_pool_bytes(int c) const { return (size_t) (c / 4) * IDX_D * 2 * kv_ni; }
     size_t extra_fixed_bytes(int c, bool pool_card, bool tiered) const {
         return (pool_card ? extra_pool_bytes(c) : 0) + kv_states + (VISION ? (size_t) (c + 1) * 12 : 0) +
-               (tiered ? 0 : (size_t) 2 * HD * 2);
+               (tiered ? 0 : (size_t) 2 * kv_row_bytes_h());
     }
     // a host-tiered slot's card allocations outside its card cache: the block tables (the MTP layer's one block past the context),
     // hands, fills' lists, its own idn
@@ -2268,7 +2269,7 @@ struct Engine {
             if (L.ple_hist) kv_states += (size_t) 9 * D * 4;
         }
         const size_t pool0 = (size_t) (MAXPOS / 4) * IDX_D * 2 * ni;
-        const size_t per = (size_t) 2 * HD * 2 * na;
+        const size_t per = (size_t) 2 * kv_row_bytes_h() * na;   // K and V rows a position, a layer
         kv_per = per;
         // the extra slots' room: their card K/V for c positions, pooled keys, recurrent states and picture table (Engine::slot_bytes);
         // fewer slots when the cache would be smaller than Q4E_KV_MIN_CACHE positions with them
@@ -2505,7 +2506,7 @@ struct Engine {
             for (Layer* L : layers_with_attn(kc)) {
                 const bool mtp = L == &kc.mtp;
                 const int npos = MAXPOS + (mtp ? 1 : 0);   // the MTP layer's last pair is at MAXPOS (+1)
-                const size_t cache_rows = (size_t) kv_cache * HD + (!kv_tier && mtp ? HD : 0);
+                const size_t cache_rows = (size_t) kv_cache * kv_row_hs() + (!kv_tier && mtp ? kv_row_hs() : 0);
                 L->Kc = halloc(cache_rows);
                 L->Vc = halloc(cache_rows);
                 if (L->idx_k.d) {
@@ -2515,8 +2516,8 @@ struct Engine {
                 KvTier& t = L->kt;
                 t.npos = npos;
                 if (!kv_tier) continue;
-                t.Kh = hmapped((size_t) npos * HD);
-                t.Vh = hmapped((size_t) npos * HD);
+                t.Kh = hmapped((size_t) npos * kv_row_hs());
+                t.Vh = hmapped((size_t) npos * kv_row_hs());
                 t.cb = kv_cache / 4;
                 t.idn = kc.kv_idn;
                 CK(cudaMalloc(&t.bt, (size_t) ((t.npos + 3) / 4) * 4));
@@ -2533,6 +2534,10 @@ struct Engine {
         }
         std::fprintf(stderr, "q4e: K/V for %d positions (%d layers): %s\n", MAXPOS, na,
                      kv_tier ? ("in host memory, a cache of " + std::to_string(kv_cache) + " on the cards").c_str() : "on the cards");
+#if Q4E_KV_INT8
+        std::fprintf(stderr, "q4e: K/V int8 (blocks of 32, %zu bytes a row, %zu bytes a position a layer)\n", kv_row_bytes_h(),
+                     2 * kv_row_bytes_h());
+#endif
         // the rest of the per-slot plan
         for (int s = 1; s < (int)slot_host.size(); ++s) {
             const int c = std::min(slot_ctx_of(KV_SLOT_CTXS, s), MAXPOS) / 256 * 256;
@@ -2555,8 +2560,9 @@ struct Engine {
             CK(cudaSetDevice(kc.dev));
             for (Layer* L : layers_with_attn(kc)) {
                 if (rows && npos > 0) {
-                    CK(cudaMemcpyAsync(L->Kc, L->kt.Kh, (size_t) npos * HD * 2, cudaMemcpyHostToDevice, kc.st));
-                    CK(cudaMemcpyAsync(L->Vc, L->kt.Vh, (size_t) npos * HD * 2, cudaMemcpyHostToDevice, kc.st));
+                    const size_t nbytes = (size_t) npos * kv_row_bytes_h();
+                    CK(cudaMemcpyAsync(L->Kc, L->kt.Kh, nbytes, cudaMemcpyHostToDevice, kc.st));
+                    CK(cudaMemcpyAsync(L->Vc, L->kt.Vh, nbytes, cudaMemcpyHostToDevice, kc.st));
                 }
                 k_kv_ident<<<256, 256, 0, kc.st>>>(L->kt, (L->kt.npos + 3) / 4);
             }
@@ -2575,16 +2581,18 @@ struct Engine {
                 if (!S.Kc[l]) continue;
                 const KvTier& t = S.kt[l];
                 if (rows && npos > 0) {
-                    CK(cudaMemcpyAsync(S.Kc[l], t.Kh, (size_t) npos * HD * 2, cudaMemcpyHostToDevice, kc.st));
-                    CK(cudaMemcpyAsync(S.Vc[l], t.Vh, (size_t) npos * HD * 2, cudaMemcpyHostToDevice, kc.st));
+                    const size_t nbytes = (size_t) npos * kv_row_bytes_h();
+                    CK(cudaMemcpyAsync(S.Kc[l], t.Kh, nbytes, cudaMemcpyHostToDevice, kc.st));
+                    CK(cudaMemcpyAsync(S.Vc[l], t.Vh, nbytes, cudaMemcpyHostToDevice, kc.st));
                 }
                 k_kv_ident<<<256, 256, 0, kc.st>>>(t, (t.npos + 3) / 4);
             }
             if (kc.mtp.attn && S.mKc) {
                 const KvTier& t = S.mkt;
                 if (rows && npos > 0) {
-                    CK(cudaMemcpyAsync(S.mKc, t.Kh, (size_t) npos * HD * 2, cudaMemcpyHostToDevice, kc.st));
-                    CK(cudaMemcpyAsync(S.mVc, t.Vh, (size_t) npos * HD * 2, cudaMemcpyHostToDevice, kc.st));
+                    const size_t nbytes = (size_t) npos * kv_row_bytes_h();
+                    CK(cudaMemcpyAsync(S.mKc, t.Kh, nbytes, cudaMemcpyHostToDevice, kc.st));
+                    CK(cudaMemcpyAsync(S.mVc, t.Vh, nbytes, cudaMemcpyHostToDevice, kc.st));
                 }
                 k_kv_ident<<<256, 256, 0, kc.st>>>(t, (t.npos + 3) / 4);
             }
@@ -4027,7 +4035,7 @@ struct Engine {
                 // beside the main one costs 4 us when it forks and 9 when it joins, in every attention layer, and there is no long launch left that it could run beside
                 const bool lline = L.idx_k.d && !off("qsa") && !off("attn3") && s_long && !s_multi && L.idx_qk.d && L.idx_qk.type == T_BF16 && !off("i1") && !skip("attn") && !off("idxside") && in_done &&
                                    !on("lqsa") && !on("ifirst") && s_T >= 1 && s_T <= LONG_T && nsm() >= 56 && on("lidx") && on("lline") && sel_deep() <= LONG_NV && !off("selmb") && !skip("iscore") &&
-                                   !skip("isel") && !(g_scd.path && kc.dev == g_scd.dev) && (MAXPOS / 4 < sel_deep() || s_gi);
+                                   !skip("isel") && !(g_scd.path && kc.dev == g_scd.dev) && (MAXPOS / 4 < sel_deep() || s_gi) && !kv_int8();   // (lline's k_l_score stores f16 K/V only)
                 const bool cside = L.kt.bt && !skip("attn") && !s_multi && !off("claimside") && !lline;
                 if (lline && L.kt.bt) {   // the blocks' slots first: the launch behind the scores' stores this window's K and V
                     k_kv_claim<<<1, 32, 0, kc.st>>>(L.Kc, L.Vc, L.kt, kc.d_pos, kc.d_T);
@@ -4047,7 +4055,7 @@ struct Engine {
                 // Q4E_ON=lqsa (28 Dec, 404 Engine; the same bits): in the long graphs of one conversation in one tier the norms and scores, the lists and the attention's parts are three launches
                 // made for a P100 (q4e_long.hpp), in line behind both projections: no second stream
                 const bool lqsa = qsa && s_long && !s_multi && L.idx_qk.d && !off("i1") && !skip("attn") && s_T >= 1 && s_T <= LONG_T && !L.kt.bt && MAXPOS / 4 <= LONG_NV && nsm() >= 56 &&
-                                  !off("attn3") && !skip("a3") && !skip("iscore") && !skip("isel") && !(g_scd.path && kc.dev == g_scd.dev) && on("lqsa");
+                                  !kv_int8() && !off("attn3") && !skip("a3") && !skip("iscore") && !skip("isel") && !(g_scd.path && kc.dev == g_scd.dev) && on("lqsa");   // (lqsa is f16 K/V only)
                 const bool iside = qsa && !skip("attn") && s_T && !s_multi && !off("idxside") && !lqsa && !lline;
                 // Q4E_ON=idxpar (off by default): in the long graphs the keys (their projection and k_idx_kp) on the third stream beside
                 // the q's projection and k_idx_prep on the second, joined before the scores (the same kernels and values)
@@ -4212,7 +4220,8 @@ struct Engine {
                 fmark(kc, "a:qkv");
                 l2_side(kc, L.wo.q8, (size_t) L.wo.nrows * L.wo.ncols);   // while the attention runs on 8 blocks a token
                 // Q4E_ON=att1 (28 Dec, 404 Engine; the same bits): every key read, one tier: q, k and the parts in one launch (q4e_attn1.cuh)
-                const bool att1 = s_T >= 1 && s_T <= 8 && !s_multi && !(qsa && s_long) && !L.kt.bt && !off("attn3") && !skip("a3") && nsm() >= 56 && on("att1");
+                const bool att1 = s_T >= 1 && s_T <= 8 && !s_multi && !(qsa && s_long) && !L.kt.bt && !off("attn3") && !skip("a3") && nsm() >= 56 &&
+                                  !kv_int8() && on("att1");   // (att1 is f16 K/V only)
                 // several conversations: each row's slot's K / V (slot 0's: the Layer's, its two tiers too; its rows come first)
                 const MTab* mt = s_multi ? mtab(kc) : nullptr;
                 const SPtr* msp = s_multi ? kc.d_sp + (size_t) (Lover ? NL : il) * kc.nsl : nullptr;
@@ -4260,11 +4269,16 @@ struct Engine {
                         if (kv_copy_on()) k_kv_copy_mt<<<dim3(16, TMAX), 256, 0, kc.st>>>(mt, msp);
                     };
                     if (kv_first()) fill();
-                    if (on("a3f") && qsa)
+                    if (on("a3f") && qsa && !kv_int8())   // (a3f's k_l_parts reads f16 K/V only)
                         long_parts(s_T, {kc.w_qkv, nullptr, nullptr, kc.d_pos, pl, pln, QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, &L.kt, mt, msp}, kc.st);
                     else if (on("a3p") && att_kh())
                         k_w_attn3p<false, true><<<dim3(ATT_G, s_T), 256, 0, kc.st>>>(kc.w_qkv, nullptr, nullptr, kc.d_pos, pl, pln, QSA_PL, 1.f / 16.f,
                                                                                     kc.w_apart, kc.d_T, L.kt, mt, msp);
+#if Q4E_KV_INT8
+                    else if (on("a3p"))
+                        k_w_attn3p<true, true><<<dim3(ATT_G, s_T), 256, 0, kc.st>>>(kc.w_qkv, nullptr, nullptr, kc.d_pos, pl, pln, QSA_PL, 1.f / 16.f,
+                                                                                   kc.w_apart, kc.d_T, L.kt, mt, msp);
+#endif
                     else
                         w_attn3<true>(dim3(ATT_G, s_T), kc.st, kc.w_qkv, nullptr, nullptr, kc.d_pos, pl, pln, QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, L.kt,
                                       mt, msp);
@@ -4293,15 +4307,20 @@ struct Engine {
                     };
                     if (kv_first()) fill();
                     fmark(kc, "a:fill");   // with the indexer on the second stream the wait for it too
-                    // Q4E_ON=a3p (8 Dec, off by default): k_w_attn3p, the next tile's rows loaded while the current one is summed (the same parts)
+                    // Q4E_ON=a3p (8 Dec, on by default; DEF_ON): k_w_attn3p, the next tile's rows loaded while the current one is summed (the same parts)
                     if (skip("a3") || att1 || lqsa)
                         ;
-                    else if (on("a3f") && qsa && sel)   // (1 Jan 2027) q4e_long.cuh's k_l_parts: two tiles a block, four heads a lane (the same parts). Below 2,051 positions the old one is as fast
+                    else if (on("a3f") && qsa && sel && !kv_int8())   // (1 Jan 2027) q4e_long.cuh's k_l_parts: two tiles a block, four heads a lane (the same parts; f16 K/V only). Below 2,051 positions the old one is as fast
                         long_parts(s_T ? s_T : TMAX, {kc.w_qkv, L.Kc, L.Vc, kc.d_pos, sel ? kc.w_pl : nullptr, sel ? kc.w_pln : nullptr, QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, &akt, nullptr,
                                                       nullptr}, kc.st);
                     else if (on("a3p") && att_kh())
                         k_w_attn3p<false><<<dim3(ATT_G, s_T ? s_T : TMAX), 256, 0, kc.st>>>(kc.w_qkv, L.Kc, L.Vc, kc.d_pos, sel ? kc.w_pl : nullptr,
                                                                                         sel ? kc.w_pln : nullptr, QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, akt);
+#if Q4E_KV_INT8
+                    else if (on("a3p"))
+                        k_w_attn3p<true><<<dim3(ATT_G, s_T ? s_T : TMAX), 256, 0, kc.st>>>(kc.w_qkv, L.Kc, L.Vc, kc.d_pos, sel ? kc.w_pl : nullptr,
+                                                                                       sel ? kc.w_pln : nullptr, QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, akt);
+#endif
                     else
                         w_attn3(dim3(ATT_G, s_T ? s_T : TMAX), kc.st, kc.w_qkv, L.Kc, L.Vc, kc.d_pos, sel ? kc.w_pl : nullptr,
                                 sel ? kc.w_pln : nullptr, QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, akt);
@@ -4626,10 +4645,10 @@ struct Engine {
                 for (size_t l = 0; l < kc.L.size(); ++l) S.kt[l].npos = slot_ctx;
                 S.mkt.npos = slot_ctx + 1;   // the MTP layer's last pair is one position on
                 auto alloc_tier = [&](KvTier& t, __half*& K, __half*& V, int npos) {
-                    t.Kh = hmapped((size_t) npos * HD);
-                    t.Vh = hmapped((size_t) npos * HD);
-                    K = halloc((size_t) cache * HD);
-                    V = halloc((size_t) cache * HD);
+                    t.Kh = hmapped((size_t) npos * kv_row_hs());
+                    t.Vh = hmapped((size_t) npos * kv_row_hs());
+                    K = halloc((size_t) cache * kv_row_hs());
+                    V = halloc((size_t) cache * kv_row_hs());
                     t.cb = cache / 4;
                     t.npos = npos;
                     t.idn = S.idn;
@@ -4654,9 +4673,9 @@ struct Engine {
                             S.Kc.push_back(kcptr);
                             S.Vc.push_back(vcptr);
                         } else {
-                            kcptr = halloc((size_t) slot_ctx * HD);
+                            kcptr = halloc((size_t) slot_ctx * kv_row_hs());
                             S.Kc.push_back(kcptr);
-                            S.Vc.push_back(halloc((size_t) slot_ctx * HD));
+                            S.Vc.push_back(halloc((size_t) slot_ctx * kv_row_hs()));
                         }
                     } else {
                         S.Kc.push_back(nullptr);
@@ -4677,8 +4696,8 @@ struct Engine {
                     } else if (host) {
                         alloc_tier(S.mkt, S.mKc, S.mVc, slot_ctx + 1);
                     } else {
-                        S.mKc = halloc((size_t) (slot_ctx + 1) * HD);
-                        S.mVc = halloc((size_t) (slot_ctx + 1) * HD);
+                        S.mKc = halloc((size_t) (slot_ctx + 1) * kv_row_hs());
+                        S.mVc = halloc((size_t) (slot_ctx + 1) * kv_row_hs());
                         S.mkt.npos = slot_ctx + 1;
                     }
                     if (kc.mtp.Kraw) S.mKraw = own ? kc.mtp.Kraw : hmapped((size_t) (slot_ctx + 1) * IDX_D);
@@ -4757,12 +4776,13 @@ struct Engine {
             // else its cache is emptied (every block read from host memory until a window takes it)
             auto kv = [&](int l, __half* dK, __half* dV, const __half* sK, const __half* sV) {
                 const KvTier& dt = slot_tier(kc, l, to), &st = slot_tier(kc, l, from);
-                cp(dt.bt ? dt.Kh : dK, st.bt ? st.Kh : sK, (size_t) npos * HD);
-                cp(dt.bt ? dt.Vh : dV, st.bt ? st.Vh : sV, (size_t) npos * HD);
+                const size_t n = (size_t) npos * kv_row_hs();
+                cp(dt.bt ? dt.Kh : dK, st.bt ? st.Kh : sK, n);
+                cp(dt.bt ? dt.Vh : dV, st.bt ? st.Vh : sV, n);
                 if (!dt.bt) return;
                 if (npos <= dt.cb * 4) {
-                    cp(dK, st.bt ? st.Kh : sK, (size_t) npos * HD);
-                    cp(dV, st.bt ? st.Vh : sV, (size_t) npos * HD);
+                    cp(dK, st.bt ? st.Kh : sK, n);
+                    cp(dV, st.bt ? st.Vh : sV, n);
                     k_kv_ident<<<256, 256, 0, kc.st>>>(dt, (dt.npos + 3) / 4);
                     return;
                 }
@@ -4924,8 +4944,8 @@ struct Engine {
         auto kv = [&](__half* K, __half* V, const KvTier& t) {
             if (!K) return;
             const bool h = t.bt != nullptr;
-            f((uint8_t*) (h ? hhost(t.Kh) : (void*) K), (size_t) HD * 2, false, h, h ? (uint8_t*) K : nullptr);
-            f((uint8_t*) (h ? hhost(t.Vh) : (void*) V), (size_t) HD * 2, false, h, h ? (uint8_t*) V : nullptr);
+            f((uint8_t*) (h ? hhost(t.Kh) : (void*) K), (size_t) kv_row_bytes_h(), false, h, h ? (uint8_t*) K : nullptr);
+            f((uint8_t*) (h ? hhost(t.Vh) : (void*) V), (size_t) kv_row_bytes_h(), false, h, h ? (uint8_t*) V : nullptr);
         };
         auto keys = [&](__half* raw, __half* pool) {
             if (raw) f((uint8_t*) hhost(raw), (size_t) IDX_D * 2, false, true, (uint8_t*) nullptr);
