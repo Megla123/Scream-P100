@@ -3457,7 +3457,10 @@ struct Engine {
     void forward_card(int c, int T, int nparts, bool all_rows) {
         Card& K = cards[c];
         CK(cudaSetDevice(K.dev));
-        if (T == 1 && !all_rows && !dumping && graf && !(rd_read && rd_any())) {   // p4c: replay (or first capture) this parts bucket's graph (1 Jan: never while the lighter reading of p84 is on: k_read_trim would stay in the graph that writing replays)
+        // p4c: replay (or first capture) this parts bucket's graph. A graph repeats what it was recorded with, so there is none (1 Jan 2027) while a
+        // prompt is read with fewer experts (p84: k_read_trim), for a sampled reply (p36: temperature, seed, position) and for a picture's row (p17:
+        // raw_rows); the last two as in SocketSmith's #168
+        if (T == 1 && !all_rows && !dumping && graf && !(rd_read && rd_any()) && s_invT == 0.0f && !h_raw[0]) {
             auto it = K.graphs.find(nparts);
             if (it == K.graphs.end()) {
                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
