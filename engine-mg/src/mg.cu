@@ -409,8 +409,9 @@ static void setup_xch(Model& M) {
         K.X.recv = inbox[c];
         K.X.slot = slot;
     }
-    if (g_il) {   // the windows' inboxes, all XNIL
-        const size_t nf = (size_t) XSLOTS * WMAX * N;
+    if (g_il) {   // the windows' inboxes, all XNIL (+1 dedicated slot 2 for graphed k_d2_fcq when MG_WGRAPH=1 so K.jk stays even)
+        const int xslots = (env("MG_WGRAPH") && std::atoi(env("MG_WGRAPH"))) ? XSLOTS + 1 : XSLOTS;
+        const size_t nf = (size_t) xslots * WMAX * N;
         float* in[NC] = {};
         float* h = nullptr;
         if (!p2p) {
@@ -683,6 +684,17 @@ struct Engine {
                const unsigned* djk = nullptr, unsigned off = 0, const unsigned* dmk = nullptr, unsigned moff = 0) {
         const size_t ss = (size_t) T * N;
         if (djk) {
+            if (nw && xdma_win && M.p2p) {
+                if (T >= xdma_min_t) {
+                    const int slot = (int) (off & 1u);
+                    k_part_reduce_xnil_q<LWP><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, K.xa);
+                    CK(cudaMemcpyAsync(K.XF.send + (size_t) slot * WMAXB * N, K.xa, (size_t) T * N * 4, cudaMemcpyDefault, K.st));
+                    k_join_xnil_wait_q<<<dim3(T, LWP), XQT, 0, K.st>>>(K.xa, K.XF.recv, slot, djk, off, K.c, K.x, pw, wn, K.lx, K.meet, dmk, moff);
+                    return;
+                }
+                k_join_sm_q<LWP><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, K.XF.send, K.XF.recv, djk, off, K.c, K.x, pw, wn, K.lx, K.meet, dmk, moff);
+                return;
+            }
             k_joinq<SG_O><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, (uint4*) K.XF.send, (uint4*) K.XF.recv, djk, off, K.x, pw, wn, K.lx, K.meet, dmk, moff);
             return;
         }
@@ -710,7 +722,7 @@ struct Engine {
     int wgraph = env("MG_WGRAPH") ? std::atoi(env("MG_WGRAPH")) : 0;   // 1: startup CUDA graphs + cudaGraphUpload for MG_NW=1 windows & DFlash 2
     int nsm[NC] = {};
     int n_swa_layers = 0, n_glob_layers = 0;
-    bool wgraph_ok() const { return wgraph && g_il && nw && jq && !(nw & 6) && !(xdma_win && M.p2p) && M.swa_window > 0; }
+    bool wgraph_ok() const { return wgraph && g_il && nw && !(nw & 6) && (jq || (xdma_win && M.p2p)) && M.swa_window > 0; }
     static void ensure_wgraph_bufs(Card& K) {
         if (K.dwp) return;
         K.dwp = (Card::WParam*) dalloc(K, sizeof(Card::WParam));

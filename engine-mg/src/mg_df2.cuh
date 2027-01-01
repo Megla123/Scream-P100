@@ -498,9 +498,9 @@ __global__ void __launch_bounds__(XQT) k_d2_part_conv_xnil_q(const float* __rest
     *(float4*) (xa + row + base) = make_float4(xnil_canon(v[0]), xnil_canon(v[1]), xnil_canon(v[2]), xnil_canon(v[3]));
     *(float4*) (xa + row + base + 32) = make_float4(xnil_canon(v[4]), xnil_canon(v[5]), xnil_canon(v[6]), xnil_canon(v[7]));
 }
-__global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
-                                                             float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
-                                                             uint4* __restrict__ meet, unsigned n) {
+__device__ __forceinline__ void k_d2_join_xnil_wait_q_body(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
+                                                           float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
+                                                           uint4* __restrict__ meet, unsigned n) {
     __shared__ float red[32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu;
@@ -533,10 +533,21 @@ __global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __rest
         *(float4*) (xn + row + base + 32) = make_float4(xx[4] * sc * wq[4], xx[5] * sc * wq[5], xx[6] * sc * wq[6], xx[7] * sc * wq[7]);
     }
 }
+__global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
+                                                             float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
+                                                             uint4* __restrict__ meet, unsigned n) {
+    k_d2_join_xnil_wait_q_body(xa, recv, slot, k, c, x, wn, xn, meet, n);
+}
+__global__ void __launch_bounds__(XQT) k_d2_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot,
+                                                             const unsigned* __restrict__ djk, unsigned off, int c,
+                                                             float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn,
+                                                             uint4* __restrict__ meet, const unsigned* __restrict__ dmk, unsigned moff) {
+    k_d2_join_xnil_wait_q_body(xa, recv, slot, *djk + off, c, x, wn, xn, meet, *dmk + moff);
+}
 template <int NSEG>
-__global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
-                                                      unsigned k, int c, const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
-                                                      const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
+__device__ __forceinline__ void k_d2_join_sm_q_body(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                    unsigned k, int c, const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
+                                                    const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
     __shared__ float red[32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu;
@@ -589,16 +600,29 @@ __global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ 
         *(float4*) (xn + row + base + 32) = make_float4(xx[4] * sc * wq[4], xx[5] * sc * wq[5], xx[6] * sc * wq[6], xx[7] * sc * wq[7]);
     }
 }
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                      unsigned k, int c, const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
+                                                      const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
+    k_d2_join_sm_q_body<NSEG>(part, ss, send, recv, k, c, d, b, x, wn, xn, meet, n);
+}
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                      const unsigned* __restrict__ djk, unsigned off, int c, const float* __restrict__ d,
+                                                      const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn,
+                                                      float* __restrict__ xn, uint4* __restrict__ meet, const unsigned* __restrict__ dmk, unsigned moff) {
+    k_d2_join_sm_q_body<NSEG>(part, ss, send, recv, *djk + off, c, d, b, x, wn, xn, meet, *dmk + moff);
+}
 // fc's halves (h: [NSEG][T][N / 2], card c has the rows c N / 2 ..) to both cards; the vector rms(x) wn of the K / V rows into P. Two of a token's LWP blocks are this card's own
 static_assert(LWP == 4 && lw_b(NBN, 2) * QK == N / 2, "k_d2_fcq: a column part lies in one card's half");
-template <int NSEG, bool Q = true>
+template <int NSEG, bool Q = true, bool SLOT2 = false>
 __device__ __forceinline__ void k_d2_fcq_body(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, const float* __restrict__ wn,
                                               LrX P, uint4* __restrict__ meet, unsigned n) {
     __shared__ float red[32], redm[XQT / 32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu, mine = (kp >> 1) == c;
     const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7);
-    const size_t sbase = (size_t) (k % XSLOTS) * WMAXB * XQF4 + (size_t) t * XQF4;
+    const size_t sbase = (size_t) (SLOT2 ? XSLOTS : (int) (k % XSLOTS)) * WMAXB * XQF4 + (size_t) t * XQF4;
     const uint4 nil = make_uint4(XNIL, XNIL, XNIL, XNIL);
     const F8 ww = f8ld(wn, base);
     float v[8], wq[8], sq = 0.f, mx = 0.f;
@@ -643,13 +667,13 @@ __device__ __forceinline__ void k_d2_fcq_body(const float* __restrict__ h, size_
 template <int NSEG, bool Q = true>
 __global__ void __launch_bounds__(XQT) k_d2_fcq(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, const float* __restrict__ wn,
                                                 LrX P, uint4* __restrict__ meet, unsigned n) {
-    k_d2_fcq_body<NSEG, Q>(h, ss, send, recv, k, c, wn, P, meet, n);
+    k_d2_fcq_body<NSEG, Q, false>(h, ss, send, recv, k, c, wn, P, meet, n);
 }
 template <int NSEG, bool Q = true>
 __global__ void __launch_bounds__(XQT) k_d2_fcq(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv,
                                                 const unsigned* __restrict__ djk, unsigned off, int c, const float* __restrict__ wn,
                                                 LrX P, uint4* __restrict__ meet, const unsigned* __restrict__ dmk, unsigned moff) {
-    k_d2_fcq_body<NSEG, Q>(h, ss, send, recv, *djk + off, c, wn, P, meet, *dmk + moff);
+    k_d2_fcq_body<NSEG, Q, true>(h, ss, send, recv, *djk + off, c, wn, P, meet, *dmk + moff);
 }
 
 // a top-16 (values descending, ties: the smaller id first) of the entries [p * span, min(n, (p + 1) * span)) of row r (r = blockIdx.x,

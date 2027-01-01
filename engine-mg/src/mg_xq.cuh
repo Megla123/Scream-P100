@@ -212,9 +212,9 @@ __global__ void __launch_bounds__(XQT) k_part_reduce_xnil_q(const float* __restr
     *(float4*) (xa + row + base) = make_float4(xnil_canon(p[0].lo.x), xnil_canon(p[0].lo.y), xnil_canon(p[0].lo.z), xnil_canon(p[0].lo.w));
     *(float4*) (xa + row + base + 32) = make_float4(xnil_canon(p[0].hi.x), xnil_canon(p[0].hi.y), xnil_canon(p[0].hi.z), xnil_canon(p[0].hi.w));
 }
-__global__ void __launch_bounds__(XQT) k_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
-                                                          float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
-                                                          LrX P, uint4* __restrict__ meet, unsigned n) {
+__device__ __forceinline__ void k_join_xnil_wait_q_body(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
+                                                        float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
+                                                        LrX P, uint4* __restrict__ meet, unsigned n) {
     __shared__ __align__(16) float4 red[XQT / 32];
     __shared__ float redm[XQT / 32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
@@ -272,10 +272,21 @@ __global__ void __launch_bounds__(XQT) k_join_xnil_wait_q(const float* __restric
     }
     lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
 }
+__global__ void __launch_bounds__(XQT) k_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
+                                                          float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
+                                                          LrX P, uint4* __restrict__ meet, unsigned n) {
+    k_join_xnil_wait_q_body(xa, recv, slot, k, c, x, pw, wn, P, meet, n);
+}
+__global__ void __launch_bounds__(XQT) k_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot,
+                                                          const unsigned* __restrict__ djk, unsigned off, int c,
+                                                          float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
+                                                          LrX P, uint4* __restrict__ meet, const unsigned* __restrict__ dmk, unsigned moff) {
+    k_join_xnil_wait_q_body(xa, recv, slot, *djk + off, c, x, pw, wn, P, meet, *dmk + moff);
+}
 template <int NSEG>
-__global__ void __launch_bounds__(XQT) k_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
-                                                   unsigned k, int c, float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
-                                                   LrX P, uint4* __restrict__ meet, unsigned n) {
+__device__ __forceinline__ void k_join_sm_q_body(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                 unsigned k, int c, float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
+                                                 LrX P, uint4* __restrict__ meet, unsigned n) {
     __shared__ __align__(16) float4 red[XQT / 32];
     __shared__ float redm[XQT / 32];
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
@@ -338,6 +349,19 @@ __global__ void __launch_bounds__(XQT) k_join_sm_q(const float* __restrict__ par
         *(float4*) (x + row + base + 32) = make_float4(xx[4], xx[5], xx[6], xx[7]);
     }
     lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
+}
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                   unsigned k, int c, float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
+                                                   LrX P, uint4* __restrict__ meet, unsigned n) {
+    k_join_sm_q_body<NSEG>(part, ss, send, recv, k, c, x, pw, wn, P, meet, n);
+}
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                   const unsigned* __restrict__ djk, unsigned off, int c, float* __restrict__ x,
+                                                   const float* __restrict__ pw, const float* __restrict__ wn, LrX P, uint4* __restrict__ meet,
+                                                   const unsigned* __restrict__ dmk, unsigned moff) {
+    k_join_sm_q_body<NSEG>(part, ss, send, recv, *djk + off, c, x, pw, wn, P, meet, *dmk + moff);
 }
 
 }  // namespace mg
