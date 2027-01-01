@@ -6392,8 +6392,25 @@ class Served : public ServeEngine {
         if (!in.f || std::fread(h, 4, 3, in.f) != 3 || h[0] != 0x31424752) throw std::runtime_error(pixels + " is not a prepared picture");
         if (const char* why = Vit::bad_grid(h[1], h[2])) throw std::runtime_error(why);
         Vit::Card k[2];
-        for (int c = 0; c < 2; ++c) k[c] = {en.k[c].dev, vst[c], vcp[c], en.pf->pool[c], en.pf->pool_n[c]};
-        if (Vit::need(h[1], h[2], 2) > std::min(k[0].bytes, k[1].bytes)) throw std::runtime_error("a picture of " + std::to_string(Vit::rows(h[1], h[2])) + " rows needs more memory than the reader lends");
+        struct Room {   // what the reader cannot lend (chunks of less than 2,048 tokens): from the card's free VRAM, for this picture only
+            int dev = 0;
+            void* p = nullptr;
+            ~Room() {
+                if (p) cudaSetDevice(dev), cudaFree(p);
+            }
+        } room[2];
+        for (int c = 0; c < 2; ++c) {
+            k[c] = {en.k[c].dev, vst[c], vcp[c], en.pf->pool[c], en.pf->pool_n[c]};
+            const size_t more = Vit::lacks(h[1], h[2], 2, k[c].bytes);
+            if (!more) continue;
+            CK(cudaSetDevice(room[c].dev = k[c].dev));
+            if (cudaMalloc(&room[c].p, more) != cudaSuccess) {
+                room[c].p = nullptr, cudaGetLastError();   // (no error of the engine's: the picture goes to the CPU)
+                throw std::runtime_error("a picture of " + std::to_string(Vit::rows(h[1], h[2])) + " rows needs " + std::to_string(more >> 20) + " MiB a card beside what the reader lends, and card " +
+                                         std::to_string(c) + " has not so much free");
+            }
+            k[c].more = (char*) room[c].p, k[c].more_bytes = more;
+        }
         std::vector<uint8_t> px((size_t) h[1] * h[2] * 768);
         if (std::fread(px.data(), 1, px.size(), in.f) != px.size()) throw std::runtime_error(pixels + " is too short");
         nx = h[1] / 2, ny = h[2] / 2;

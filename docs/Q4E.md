@@ -1064,16 +1064,19 @@ The CPU column is our server's two Xeon Bronze 3106 (16 cores at 1.7 GHz). The f
   reply the answer to a 640 x 480 picture begins after 0.55-0.61 s, and the reply stands still for 0.36 s at most. Beside a long read the picture
   is encoded at once as well, but its question is read after that prompt, as before.
 - **No VRAM of its own.** The weights (0.9 GB) wait in page-locked RAM and cross PCIe a block at a time. Everything else happens in the memory that
-  a prompt's chunk uses while it is read, 0.1-0.3 GB a card. The K/V cache stays as large as it was.
+  a prompt's chunk uses while it is read, 0.1-0.3 GB a card. The K/V cache stays as large as it was. Where the chunks are small and lend less
+  (the Titan Xp's), the rest comes from the card's free VRAM, for that picture only.
 - **Closer to the exact result.** Against a computation in double precision the encoder's rows are off by 3.7e-6 to 2.3e-5 (relative), those of
   `strata-vision` on the CPU by 2.2e-3 to 2.0e-2: it multiplies in lower precision. One card or two, a P100 or a GTX 1660 SUPER, the bits are the
   same (11 pictures).
 - **`q4e_vis`**, a small program that `build.sh` makes beside `q4e`, unpacks a picture and scales it to the encoder's size, byte for byte as
   `mtmd` does (292 pictures). It has no weights and no card, so a broken file never reaches the engine.
 - **What the cards cannot take** `strata-vision` reads on the CPU, started for that one picture and ended after it: a picture that needs more
-  memory than a chunk lends, or an engine that started without the encoder.
-- **Other cards** stay with the CPU, and so does UD-Q5_K_XL: its chunks of 1,024 tokens lend too little for a screenshot. The encoder compiles for
-  sm_52 and sm_61 but has never run there. To try it, add the lines below to the config, and please tell us how it went. For the CPU,
+  memory than a chunk lends and the card has free, or an engine that started without the encoder.
+- **Two Titan Xp 12 GB** encode them too, since 1 Jan 2027 ([numbers](#titan-xp-sm_61-12-gb-cards)). Their config needs the lines below.
+- **Other cards** stay with the CPU, and so does UD-Q5_K_XL: its chunks of 1,024 tokens lend too little for a screenshot, and whether its cards have
+  the rest free has not been tried. The encoder compiles for sm_52 and runs on sm_61, but never has on a card with 24 GB. To try it, add the
+  lines below to the config, and please tell us how it went. For the CPU,
   `"threads"` in the config's `vision` part is worth a try: by itself `strata-vision` takes half of the machine's threads, on our 16 cores 8
   and 7.7 s for a 640 x 480 picture; 12 take 5.1 s.
 
@@ -1153,7 +1156,22 @@ exercises with unit tests, two rounds, temperature 0.2.
 story 135.5 → 153.7 tokens/s, Italian 123.0 → 138.7, code 159.0 → 185.2. `gdns` is slower with two blocks an SM and stays off.
 Outside the `#ifdef` this adds one condition on the number of SMs, which 56 SMs always pass; the P100's kernels are the ones from before.
 
-Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
+**Pictures on the cards** (1 Jan 2027). With `Q4E_PF_CHUNK=512` the reader lends the encoder 0.08 GB a card, with 256 0.05 GB, and a screenshot needs 0.17. The rest
+comes from the card's free VRAM (about 0.2 GB once the server above has loaded) and goes back after the picture; if it is not there, the CPU reads that
+picture as before. Same cards at 180 W, UD projector `mmproj-F16.gguf`; the CPU column is `strata-vision` of Strata 0.2.29 built for AVX on 12 threads:
+
+| Picture | Tokens | CPU | **Two Titan Xp** | The answer begins after |
+|---|---:|---:|---:|---:|
+| 40 x 30 | 12 | 0.18 s | **0.08 s** | 0.23 s |
+| 640 x 480 | 300 | 4.2 s | **0.21 s** | 0.70 s |
+| 768 x 768 | 576 | 9.7 s | **0.40 s** | 1.20 s |
+| 1280 x 800, 1920 x 1080 | ~1,000 | 20.4 s | **0.86-0.88 s** | 2.22 s |
+
+Through our server (`serve_qwen4.py` on Strata 0.2.9), one run, chunks of 512. Add to the command above `--vision` and `Q4E_VIT=/path/to/mmproj-F16.gguf`, and to the
+config the `vision` lines of [Pictures](#pictures). VRAM is tight: with a desktop on the first card (226 MiB for Xorg and GNOME) the engine did not
+load at all with 64k of context, so give the desktop another card or none.
+
+Limits: prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
 fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
 

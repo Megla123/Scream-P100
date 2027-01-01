@@ -313,6 +313,8 @@ struct Vit::Impl {
     uint8_t* ram = nullptr;
     size_t ram_n = 0;
     static constexpr size_t PMAXB = (size_t) (MG * MG * 2 + 3 * MG * 4 + 1024);   // the largest piece: the merger's first matrix with the norm
+    static constexpr size_t BMAXB = (size_t) (4 * D * D * 2 + 2 * F * D * 2 + 9 * D * 4 + F * 4 + 12 * 256);   // the largest of the others: a block
+    size_t wbytes(int i) const { return i == ((nl + 1) & 1) ? PMAXB : BMAXB; }   // buffer i of the two that take turns (piece j goes to j & 1): one of them only ever holds blocks
     struct Ev {
         cudaEvent_t ready[2]{}, idle[2]{}, sent{}, used{};
         bool made = false;
@@ -367,8 +369,8 @@ struct Vit::Impl {
         open(nl + 2);
         B->o = add("mm.2.weight", G_F16, (int64_t) OUT * MG), B->ob = add("mm.2.bias", G_F32, OUT);
         close();
-        for (const Piece& q : pc)
-            if (q.n > PMAXB) throw std::runtime_error("q4e pictures: a piece of the weights is larger than expected");
+        for (size_t j = 0; j < pc.size(); ++j)
+            if (pc[j].n > wbytes((int) j & 1)) throw std::runtime_error("q4e pictures: a piece of the weights is larger than expected");
         for (int p = 0; p < PMAX; ++p)
             for (int j = 0; j < HD / 4; ++j) {
                 const double a = p * std::pow(10000.0, -2.0 * j / (HD / 2));
@@ -408,16 +410,36 @@ namespace {
 size_t up256(size_t n) { return (n + 255) / 256 * 256; }
 int half_rows(int gy, int nc, int c) { return gy / 2 * c / nc; }   // card c starts at this row of 2 x 2 patches
 int cards_for(int gy, int nc) { return gy / 2 < nc ? 1 : nc; }     // (a strip of one such row stays on one card)
-// the buffers of a card's part (T of P patches) without the scores
-size_t fixed_bytes(size_t T, size_t P, size_t pieces) {
-    return pieces + up256(PMAX * (HD / 4) * 8) + 3 * up256(T * D * 4) + 2 * up256(P * D * 4) + up256(T * F * 4);
+// the buffers of a card's part (T of P patches, the scores of sr patches at a time), the largest first: in the lent memory while they fit, the others in a
+// second piece of `more` bytes (none when the lent one is large enough). B_Y holds the attention's queries, scores and their maxima, and after them the
+// feed-forward part's rows: never both (one stream)
+enum { B_W0, B_W1, B_CS, B_X, B_H, B_K, B_V, B_Y, B_N };
+struct Layout {
+    size_t n[B_N], at[B_N], q, s, used, more;   // q, s: the bytes of the queries and of the scores, in this order in B_Y
+    bool lent[B_N];
+};
+Layout lay(size_t T, size_t P, size_t sr, size_t w0, size_t w1, size_t lent) {
+    const size_t q = up256(T * D * 4), s = up256(H * sr * P * 4);
+    Layout l{{w0, w1, PMAX * (HD / 4) * 8, T * D * 4, T * D * 4, P * D * 4, P * D * 4, std::max(q + s + H * sr * 4, T * F * 4)}, {}, q, s, 0, 0, {}};
+    int o[B_N];
+    for (int i = 0; i < B_N; ++i) o[i] = i, l.n[i] = up256(l.n[i]);
+    std::stable_sort(o, o + B_N, [&](int a, int b) { return l.n[a] > l.n[b]; });
+    for (const int i : o) {
+        l.lent[i] = l.used + l.n[i] <= lent;
+        size_t& u = l.lent[i] ? l.used : l.more;
+        l.at[i] = u, u += l.n[i];
+    }
+    return l;
 }
-size_t score_bytes(size_t n, size_t P) { return up256((size_t) H * n * P * 4) + up256((size_t) H * n * 4); }
 }   // namespace
-size_t Vit::need(int gx, int gy, int cards) {
+size_t Vit::lacks(int gx, int gy, int cards, size_t bytes) {
     cards = cards_for(gy, cards);
-    const size_t P = (size_t) gx * gy, T = cards == 1 ? P : (size_t) (gy / 2 - half_rows(gy, 2, 1)) * 2 * gx;
-    return fixed_bytes(T, P, 2 * Impl::PMAXB) + score_bytes(std::min<size_t>(T, 128), P);
+    size_t most = 0;
+    for (int c = 0; c < cards; ++c) {
+        const size_t T = (size_t) (half_rows(gy, cards, c + 1) - half_rows(gy, cards, c)) * 2 * gx;
+        most = std::max(most, lay(T, (size_t) gx * gy, std::min<size_t>(T, 128), Impl::PMAXB, Impl::BMAXB, bytes).more);
+    }
+    return most;
 }
 
 void Vit::run(const Card* k, int nc, const uint8_t* rgb, int gx, int gy, float* out) {
@@ -443,18 +465,21 @@ void Vit::run(const Card* k, int nc, const uint8_t* rgb, int gx, int gy, float* 
         }
         Part& a = c[i];
         a.g0 = half_rows(gy, nc, i) * 2 * gx, a.T = half_rows(gy, nc, i + 1) * 2 * gx - a.g0;
-        char* m = k[i].mem;
-        const auto get = [&](size_t n) { char* r = m; m += up256(n); return r; };
-        const size_t fixed = fixed_bytes((size_t) a.T, (size_t) P, 2 * Impl::PMAXB);
+        const auto with = [&](int sr) { return lay((size_t) a.T, (size_t) P, (size_t) sr, I.wbytes(0), I.wbytes(1), k[i].bytes); };
         a.sr = std::min(a.T, 128);
-        if (fixed + score_bytes((size_t) a.sr, (size_t) P) > k[i].bytes) throw std::runtime_error("q4e pictures: the picture needs more memory than the card can lend");
+        Layout l = with(a.sr);
+        if (l.more > k[i].more_bytes) throw std::runtime_error("q4e pictures: the picture needs more memory than the card can lend");
         // the scores in up to 128 MB
-        for (int n; (n = std::min(a.T, a.sr + 128)) > a.sr && score_bytes((size_t) n, (size_t) P) <= std::min(k[i].bytes - fixed, (size_t) 128 << 20);) a.sr = n;
-        a.wb[0] = get(Impl::PMAXB), a.wb[1] = get(Impl::PMAXB);
-        a.cs = (float2*) get(PMAX * (HD / 4) * 8);
-        a.x = (float*) get((size_t) a.T * D * 4), a.h = (float*) get((size_t) a.T * D * 4), a.q = (float*) get((size_t) a.T * D * 4);
-        a.K = (float*) get((size_t) P * D * 4), a.V = (float*) get((size_t) P * D * 4), a.f = (float*) get((size_t) a.T * F * 4);
-        a.S = (float*) get((size_t) H * a.sr * P * 4), a.mx = (int*) get((size_t) H * a.sr * 4);
+        for (int n; (n = std::min(a.T, a.sr + 128)) > a.sr;) {
+            const Layout m = with(n);
+            if (m.s > (size_t) 128 << 20 || m.more > k[i].more_bytes) break;
+            a.sr = n, l = m;
+        }
+        const auto get = [&](int b) { return (l.lent[b] ? k[i].mem : k[i].more) + l.at[b]; };
+        a.wb[0] = get(B_W0), a.wb[1] = get(B_W1);
+        a.cs = (float2*) get(B_CS);
+        a.x = (float*) get(B_X), a.h = (float*) get(B_H), a.K = (float*) get(B_K), a.V = (float*) get(B_V);
+        a.q = a.f = (float*) get(B_Y), a.S = a.q + l.q / 4, a.mx = (int*) (a.S + l.s / 4);
     }
     // piece j into buffer b of card i once the buffer's last user is through; wait / through: the work's side of it
     const auto fetch = [&](int i, int j, int b) {
