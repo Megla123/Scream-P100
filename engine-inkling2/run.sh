@@ -60,8 +60,8 @@ case "$RESIDENCY" in
 esac
 [[ "$DEVICE" == cpu || "$DEVICE" =~ ^GPU-[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] ||
   { echo "vision device must be cpu or a full NVIDIA GPU UUID" >&2; exit 2; }
-case "$CTX" in 256k|256K) CTX=262144 ;; 512k|512K) CTX=524288 ;; esac
-[[ "$CTX" =~ ^[0-9]+$ ]] && [ "$CTX" -le 524288 ] || { echo "CTX: a number up to 524288, 256k or 512k" >&2; exit 2; }
+case "$CTX" in 256k|256K) CTX=262144 ;; 512k|512K) CTX=524288 ;; 1m|1M) CTX=1048576 ;; esac
+[[ "$CTX" =~ ^[0-9]+$ ]] && [ "$CTX" -le 1048576 ] || { echo "CTX: a number up to 1048576, 256k, 512k or 1m" >&2; exit 2; }
 # INK2_MULTI needs both cards (ink2_tpb: production's layout split over the two cards; ink2_pp: half of the layers on each card)
 if [ -n "${INK2_MULTI:-}" ] && [ "${INK2_CARDS:-2}" = 1 ]; then
   echo "INK2_MULTI=$INK2_MULTI needs both cards; with INK2_CARDS=1 the one-card build serves one conversation at a time" >&2; exit 2
@@ -124,7 +124,19 @@ elif [ "$DEVICE" != cpu ] || [ "$RESIDENCY" = resident ]; then
   echo "requested vision configuration requires pictures, the projector, and $ENCODER" >&2
   exit 2
 fi
-echo "run.sh: $MODE, context $CTX ($([ "$CTX" -gt 262144 ] && echo "KV int8 from row 32768" || echo "KV f16")), pictures $([ ${#VIS[@]} -gt 0 ] && echo on || echo off), port $PORT, commit $(git -C "$H" log -1 --format=%h 2>/dev/null || echo ?)" >&2
+KV_DESC="KV f16"
+if [ "${INK2_KV_HOST:-0}" = 1 ]; then
+  KV_DESC="KV int8 host-tiered (f16 below ${INK2_KV8_F16:-65536})"
+elif [ "${INK2_KV8:-}" = 1 ] || [ "$CTX" -gt 262144 ]; then
+  KV_DESC="KV int8 from row ${INK2_KV8_F16:-32768}"
+elif [ -z "${INK2_KV8:-}" ] && [ "$CTX" -gt 65536 ] && command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | grep -qi "K80\|K40\|K6000"; then
+  if [ "$CTX" -gt 163840 ]; then
+    KV_DESC="KV int8 host-tiered (f16 below ${INK2_KV8_F16:-65536})"
+  else
+    KV_DESC="KV int8 from row ${INK2_KV8_F16:-8192}"
+  fi
+fi
+echo "run.sh: $MODE, context $CTX ($KV_DESC), pictures $([ ${#VIS[@]} -gt 0 ] && echo on || echo off), port $PORT, commit $(git -C "$H" log -1 --format=%h 2>/dev/null || echo ?)" >&2
 SOCK=$D/ink2-$PORT.sock
 rm -f "$SOCK"
 "$ENG" --model "$D/Inkling-2-Mini-NVFP4-Q8_0.gguf" ${DRAFT[@]+"${DRAFT[@]}"} --serve "$SOCK" --ctx "$CTX" ${SL[@]+"${SL[@]}"} &

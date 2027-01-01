@@ -9,6 +9,7 @@
 #include "ink2_kern.cuh"
 #include "ink2_fuse.cuh"
 #include "ink2_pf.cuh"
+#include "ink2_k80.cuh"
 #include "ink2_dspark.cuh"
 #include "ink2_dflash2.cuh"   // p74
 #include "gguf_min.hpp"
@@ -103,10 +104,12 @@ struct PFB {
     float* PV = nullptr;   // p14b: P.V parts by key pieces [3][nsbmax][QSF][HD]
     int pv_nsb = 0;
     bool shared = false;   // p18: Kf, Vf, RB and PV inside Xg, EY and GU (the int8 mode)
+    float *pf_m = nullptr, *pf_l = nullptr, *pf_alpha = nullptr, *pf_o = nullptr;   // K80 tiled online-softmax scratch
+    int kfb_eff = 0;
     cublasHandle_t cb;
     float *x0, *cur, *B[MAXB], *prel, *bankS, *bankO, *X3, *MS, *XC[4], *xm, *g64, *gp, *fpp, *NQ, *NK, *NV, *q, *k, *v, *kcv, *vcv, *r,
-        *sink, *gate, *dk, *dv, *ao, *ab, *A, *F, *F2, *FN, *lg, *topw, *MO, *tau, *Xg, *GU, *HH, *EY, *Wf, *Wo, *Egu, *Edn, *Kf, *Vf, *S,
-        *RB, *tmp, *hx1;
+        *sink, *gate, *dk, *dv, *ao, *ab, *A, *F, *F2, *FN, *lg, *topw, *MO, *tau, *Xg, *GU, *HH, *EY, *Wf, *Wo, *Egu, *Edn, *k80_E = nullptr,
+        *Kf, *Vf, *S, *RB, *tmp, *hx1;
     float **pk = nullptr, **pq, **ps, **pv, **pao;   // p3f: pointer arrays of the window layers' batched attention
     int *pos, *topi, *cnt, *offs, *cursor, *slotrow, *rowtok, *rowexp;
     uint8_t* stg[2] = {};           // p31: staging buffers of the RAM experts
@@ -160,6 +163,9 @@ struct Card {
     Mat out;
     const float *tok_norm, *out_norm, *out_rq;
     size_t vram = 0;
+    size_t host_kv_bytes = 0;
+    std::map<const void*, void*> host_kv_map;
+    std::vector<std::pair<void*, size_t>> host_kv_allocs;
     unsigned seq = 1;
     // per slot: KV caches (f16) and the convolutions' last 3 inputs
     __half *kc[NSLOT], *vc[NSLOT];
@@ -203,6 +209,9 @@ struct Engine {
     bool stare = getenv("INK2_STARE") != nullptr;   // p4a: v1's writing kernels
     bool kv8 = false;   // p18: the full layers' KV in int8 (INK2_KV8=1/0; by itself when ctx > 262144)
     int kv8_f16 = 32768, kv8_rot = 0, kv8_part = 3;   // p18: rows kept in f16 (INK2_KV8_F16), Hadamard (INK2_KV8_ROT), 1 K / 2 V / 3 both (INK2_KV8_PART)
+    bool kv_host = false;   // K80: place full-layer q8 KV rows (>= kv8_f16) in NUMA-local mapped host RAM (INK2_KV_HOST)
+    bool pf_tile = false;   // K80: online-softmax tiled full-layer prefill attention (O(1) P.S/P.PV VRAM, INK2_PF_TILE)
+    int max_parts = 0;      // K80: cap K.nparts_max (e.g. 1025) and use k_attn_dec_long past cap (INK2_MAX_PARTS)
     bool gemm2 = getenv("INK2_GEMM2") != nullptr;   // p3e
     bool win_seg = getenv("INK2_WIN_SEG") != nullptr;   // p6c off: windows' dense rows by k_gemv8_seg (other f32 order than T = 1)
     bool mt_off = getenv("INK2_MT") == nullptr;   // p5b: windows read each picked expert once (INK2_MT=1; measured 21. 11.: slower, off)
@@ -239,12 +248,15 @@ struct Engine {
     bool pf_deq = getenv("INK2_PF_DEQ") != nullptr;  // p3c: NVFP4 experts of the reading path dequantized to f32 + cuBLAS (p3b)
     bool catm = getenv("INK2_CATM") ? atoi(getenv("INK2_CATM")) != 0 : false;   // p27: the input projections in one call a group of rows (23. 11.: 128 tokens 322 -> 320 ms, routing ties move: off)
     bool q8g = getenv("INK2_Q8G") ? atoi(getenv("INK2_Q8G")) != 0 : true;   // p25: Q8 experts of the reading path by k_q8_gemm5 (0: k_q8s_f32 + cuBLAS)
+    // k80: chunked 1-expert F32 scratch (20.25 MiB) + cublasSgemm: 0 off, 1 Q8 experts, 2 FP4+Q8, 3 FP4 only
+    int k80_expcublas = getenv("INK2_K80_EXPCUBLAS") ? atoi(getenv("INK2_K80_EXPCUBLAS")) : 0;
+    int k80_cublas_min = getenv("INK2_K80_CUBLAS_MIN") ? std::max(1, atoi(getenv("INK2_K80_CUBLAS_MIN"))) : 1;
     float eps, qk_clip, rel_clip_thr, log_alpha, log_floor, situ_b, situ_lb, wscale, softcap;
     // host side of a step
     float* h_x0 = nullptr;   // p4c: page-locked (a graph's memcpy nodes read them at each replay)
     int* h_pos = nullptr;
     float* h_tau = nullptr;
-    bool graf = getenv("INK2_GRAF") != nullptr;   // p4c: the writing path's forward as a CUDA graph (measured 21. 11.: no gain, off)
+    bool graf = getenv("INK2_GRAF") ? atoi(getenv("INK2_GRAF")) != 0 : false;   // p4c: the writing path's forward as a CUDA graph (K80: +5.6% T=1, auto-on for cc < 500)
     // p84: lighter passes of the loop while a prompt is read (opt-in, lossy): picks a row in pass 1, 2, 3 (INK2_READ_EXPERTS,
     // "k1,k2,k3"), the prompt's last rd_exact positions in full (INK2_READ_EXACT); all TOPK = the same bits as without (no launch).
     // Written tokens always take every pick. The one-card build ignores it (never measured there)
@@ -351,6 +363,7 @@ struct Engine {
         char* p;
         size_t rb;
         int r0, r1;   // the positions it holds: row q at index q - r0
+        bool host = false;
     };
     // dumps (card 0): per slot l_out, attn_out, ffn_out rows of every window
     bool dumping = false;
@@ -969,13 +982,33 @@ struct Engine {
                 K.q8[s].rot = kv8_rot;
                 K.kc[s] = (__half*) alloc(K, std::max<size_t>(1, qk ? f : rows) * KVC * 2);
                 K.vc[s] = (__half*) alloc(K, std::max<size_t>(1, qv ? f : rows) * KVC * 2);
-                if (qk) {
-                    K.q8[s].k = (int8_t*) alloc(K, nq * KVC);
-                    K.q8[s].ks = (__half*) alloc(K, nq * KQN * 2);
-                }
-                if (qv) {
-                    K.q8[s].v = (int8_t*) alloc(K, nq * KVC);
-                    K.q8[s].vs = (__half*) alloc(K, nq * KQN * 2);
+                if (kv_host && (qk || qv)) {
+                    NodeBind nb(card_node(K.dev));
+                    auto halloc = [&](size_t bytes) -> void* {
+                        void* hp = nullptr;
+                        void* dp = k80_mapped_alloc(bytes, &hp);
+                        K.host_kv_map[dp] = hp;
+                        K.host_kv_allocs.push_back({hp, (bytes + 4095) & ~(size_t) 4095});
+                        K.host_kv_bytes += bytes;
+                        return dp;
+                    };
+                    if (qk) {
+                        K.q8[s].k = (int8_t*) halloc(nq * KVC);
+                        K.q8[s].ks = (__half*) halloc(nq * KQN * 2);
+                    }
+                    if (qv) {
+                        K.q8[s].v = (int8_t*) halloc(nq * KVC);
+                        K.q8[s].vs = (__half*) halloc(nq * KQN * 2);
+                    }
+                } else {
+                    if (qk) {
+                        K.q8[s].k = (int8_t*) alloc(K, nq * KVC);
+                        K.q8[s].ks = (__half*) alloc(K, nq * KQN * 2);
+                    }
+                    if (qv) {
+                        K.q8[s].v = (int8_t*) alloc(K, nq * KVC);
+                        K.q8[s].vs = (__half*) alloc(K, nq * KQN * 2);
+                    }
                 }
             } else {
                 K.kc[s] = (__half*) alloc(K, rows * KVC * 2);
@@ -1023,6 +1056,7 @@ struct Engine {
         K.dv = dev(K, (size_t) MAXT * NKV_C * NCONV);
         K.ao = dev(K, (size_t) MAXT * QC);
         K.nparts_max = (ctx + KC - 1) / KC + 1;
+        if (max_parts > 0) K.nparts_max = std::min(K.nparts_max, max_parts);
         K.part_n = (size_t) MAXT * NH_C * (kv8 ? 1 : 2) * K.nparts_max * (HD + 2);   // p4f: parts of 64 keys (p18: int8: half)
         if (NC == 1) K.part_n = std::max(K.part_n, (size_t) (pfc / QS) * NH_C * QS * (QS + SWA - 1));   // p33: the reading path's S fits
         K.part = dev(K, K.part_n);
@@ -1051,15 +1085,29 @@ struct Engine {
     }
 
     Engine(const std::string& path, int ctx_, const std::string& mtp = "") : g(path), ctx(ctx_) {
+        const bool k80 = (!getenv("INK2_K80_DEFAULTS") || atoi(getenv("INK2_K80_DEFAULTS")) != 0) && k80_is_kepler(0);
+        if (k80) {
+            if (!getenv("INK2_G6")) g6 = 16;
+            if (!getenv("INK2_GRAF")) graf = true;
+        }
         ds_ring = getenv("INK2_DS_RING") ? atoi(getenv("INK2_DS_RING")) != 0 : (NC == 1 || ctx > 65536);   // p14 (p33: always with one card)
-        kv8 = getenv("INK2_KV8") ? atoi(getenv("INK2_KV8")) != 0 : ctx > 262144;   // p18
+        kv_host = getenv("INK2_KV_HOST") ? atoi(getenv("INK2_KV_HOST")) != 0 : (k80 && NC == 2 && ctx > 163840);
+        kv8 = getenv("INK2_KV8") ? atoi(getenv("INK2_KV8")) != 0 : (kv_host || (k80 && NC == 2 ? ctx > 65536 : ctx > 262144));   // p18 (K80: >64k)
+        if (kv_host && !kv8) kv8 = true;   // INK2_KV_HOST places full-layer q8 arrays in NUMA-local mapped host RAM
+        pf_tile = getenv("INK2_PF_TILE") ? atoi(getenv("INK2_PF_TILE")) != 0 : (kv_host || (k80 && NC == 2 && ctx > 163840));
+        const int min_parts = std::max(32, (SWA + MAXT + KC2 - 1) / KC2 + 1);
+        max_parts = getenv("INK2_MAX_PARTS") ? (atoi(getenv("INK2_MAX_PARTS")) > 0 ? std::max(min_parts, atoi(getenv("INK2_MAX_PARTS"))) : 0) : ((kv_host || (k80 && NC == 2 && ctx > 163840)) ? 1025 : 0);
         if (getenv("INK2_KV8_F16")) kv8_f16 = std::max(0, atoi(getenv("INK2_KV8_F16")));
+        else if (k80 && NC == 2 && kv8) kv8_f16 = kv_host ? 65536 : (ctx <= 131072 ? 8192 : 0);
         if (getenv("INK2_KV8_ROT")) kv8_rot = atoi(getenv("INK2_KV8_ROT")) != 0;
         if (getenv("INK2_KV8_PART")) kv8_part = atoi(getenv("INK2_KV8_PART")) & 3;
         if (kv8 && (stare || attn_old)) throw std::runtime_error("INK2_KV8 needs the p4f attention (no INK2_STARE / INK2_ATTN_OLD)");
+        if (max_parts > 0 && (stare || attn_old)) throw std::runtime_error("INK2_MAX_PARTS needs the p4f attention (no INK2_STARE / INK2_ATTN_OLD)");
         if (!getenv("INK2_PF_QSF")) {   // p14: the full layers' score matrix 3 x QSF x (ctx + QSF) within the budget
-            const double mb = getenv("INK2_PF_SMB") ? atof(getenv("INK2_PF_SMB")) : NC == 1 ? 100.0 : (ctx <= 98304 ? 1100.0 : ctx <= 196608 ? 450.0 : 220.0);   // p31
-            while (pf_qs_full > 64 && 3.0 * pf_qs_full * (ctx + pf_qs_full) * 4 > mb * 1048576.0) pf_qs_full /= 2;
+            const double mb = getenv("INK2_PF_SMB") ? atof(getenv("INK2_PF_SMB"))
+                                                    : (NC == 1 ? 100.0 : (k80 ? 128.0 : (ctx <= 98304 ? 1100.0 : ctx <= 196608 ? 450.0 : 220.0)));   // p31
+            const double span = pf_tile ? 16384.0 : (double) ctx;
+            while (pf_qs_full > 64 && 3.0 * pf_qs_full * (span + (pf_tile ? 0.0 : (double) pf_qs_full)) * 4 > mb * 1048576.0) pf_qs_full /= 2;
         }
         const std::string a = "inkling2_loop.";
         if (g.s("general.architecture") != "inkling2_loop" || g.i(a + "block_count") != NPHYS || g.i(a + "embedding_length") != N ||
@@ -1086,6 +1134,36 @@ struct Engine {
         for (int c = 0; c < NC; ++c) {
             cards[c].dev = c;
             cards[c].c = c;
+            k80_maybe_set_yield(c);
+        }
+        if (kv_host && kv8) {
+            const std::vector<int64_t> swa = g.ia("inkling2_loop.attention.sliding_window_pattern");
+            size_t need = 0;
+            const size_t f = std::min((size_t) ctx, (size_t) kv8_f16), nq = (size_t) ctx - f;
+            const bool qk = (kv8_part & 1) && nq, qv = (kv8_part & 2) && nq;
+            for (int s = 0; s < NSLOT; ++s) {
+                const int p = s < NPHYS ? s : LS + (s - NPHYS) % NCORE;
+                if (swa[p]) continue;
+                if (qk) need += ((nq * KVC + 4095) & ~size_t(4095)) + ((nq * KQN * 2 + 4095) & ~size_t(4095));
+                if (qv) need += ((nq * KVC + 4095) & ~size_t(4095)) + ((nq * KQN * 2 + 4095) & ~size_t(4095));
+            }
+            need *= (size_t) NC;
+            size_t av_kb = 0;
+            if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                char line[128];
+                while (std::fgets(line, sizeof line, mf))
+                    if (std::sscanf(line, "MemAvailable: %zu kB", &av_kb) == 1) break;
+                std::fclose(mf);
+            }
+            const size_t av = av_kb * 1024;
+            const size_t reserve = (size_t) 2 << 30;   // leave at least 2 GiB headroom for host buffers & OS
+            if (need > 0 && av > 0 && av < need + reserve) {
+                char msg[256];
+                std::snprintf(msg, sizeof msg,
+                              "ink2_v1: INK2_KV_HOST needs %.2f GiB RAM (+2 GiB headroom) for ctx=%d, but only %.2f GiB is available (missing %.2f GiB)",
+                              need / 1073741824.0, ctx, av / 1073741824.0, (need + reserve - av) / 1073741824.0);
+                throw std::runtime_error(msg);
+            }
         }
         const double t0 = now_s();
         each_card([&](int c) { load_card(cards[c]); });
@@ -1110,6 +1188,10 @@ struct Engine {
             cards[c].ami_r = (int*) alloc(cards[c], MAXT * 4);
         });
         if (getenv("INK2_PF_CHUNK")) pfc = std::max(MAXT, atoi(getenv("INK2_PF_CHUNK")));
+        else if (k80 && NC == 2) pfc = std::min(pfc, ctx <= 32768 ? 2048 : ((ctx <= 65536 || kv_host) ? 1024 : 512));
+        if (k80)
+            INK2_K80_TRACE_ONCE(defaults, "K80 defaults active: ctx=%d kv8=%d(f16=%d,host=%d) pf_tile=%d max_parts=%d pf_chunk=%d pf_qsf=%d g6=%d graf=%d",
+                                ctx, (int) kv8, kv8_f16, (int) kv_host, (int) pf_tile, max_parts, pfc, pf_qs_full, g6, (int) graf);
         if (pfc + SWA - 1 > RING) throw std::runtime_error("INK2_PF_CHUNK: a chunk and its window (RING - SWA + 1) do not fit the ring");   // p31
         if (getenv("INK2_PF_MIN")) pf_min = std::max(1, atoi(getenv("INK2_PF_MIN")));
         if (getenv("INK2_PF_OFF")) pf_min = 1 << 30;
@@ -1202,8 +1284,9 @@ struct Engine {
         if (getenv("INK2_VRAM_LOG"))
             for (auto& [k, v] : vtag[0]) std::fprintf(stderr, "ink2_v1: VRAM %-20s %8.1f / %8.1f MiB\n", k.c_str(), v / 1048576.0, vtag[NC - 1][k] / 1048576.0);
         if (kv8)
-            std::fprintf(stderr, "ink2_v1: KV of the full layers int8 from row %d (rot %d, part %d), S %s, Kf/Vf/RB/PV %s\n", std::min(kv8_f16, ctx),
-                         kv8_rot, kv8_part, cards[0].P.S == cards[0].part ? "in K.part" : "its own", cards[0].P.shared ? "in Xg/EY/GU" : "their own");
+            std::fprintf(stderr, "ink2_v1: KV of the full layers int8 from row %d (rot %d, part %d, host %d %.2f GiB/card), S %s, Kf/Vf/RB/PV %s\n",
+                         std::min(kv8_f16, ctx), kv8_rot, kv8_part, (int) kv_host, cards[0].host_kv_bytes / 1073741824.0,
+                         cards[0].P.S == cards[0].part ? "in K.part" : "its own", cards[0].P.shared ? "in Xg/EY/GU" : "their own");
         if (rd_any()) {   // p84
             std::string ks;
             for (int i = 0; i < NPASS; ++i) ks += (i ? "," : "") + std::to_string(rd_k[i]);
@@ -1228,6 +1311,17 @@ struct Engine {
         quit = true;
         go.fetch_add(1);
         if (w1.joinable()) w1.join();
+        for (int c = 0; c < NC; ++c) {
+            if (cards[c].host_kv_allocs.empty()) continue;
+            cudaSetDevice(cards[c].dev);
+            cudaDeviceSynchronize();
+            for (const auto& it : cards[c].host_kv_allocs) {
+                cudaHostUnregister(it.first);
+                munmap(it.first, it.second);
+            }
+            cards[c].host_kv_allocs.clear();
+            cards[c].host_kv_map.clear();
+        }
     }
     void both(std::function<void(int)> f) {   // f(0) here and f(1) on card 1's thread, at the same time
         if (NC == 1) {   // p30
@@ -1673,7 +1767,28 @@ struct Engine {
         }
         if (!attn_old && !stare) {   // p4f: by KV head, 64 keys a block, the 3 query heads together (p5a: any T, grid z)
             const KV8 q8 = K.q8[slot];
-            const bool q8k = kv8 && L.full, big = q8k && 2 * nparts > K.nparts_max;   // p18: K.part holds nparts_max parts a head: then 128 keys a part
+            const bool q8k = kv8 && L.full;
+            if (L.full && nparts > K.nparts_max) {   // K80 capped K.part: strided multi-chunk attention into K.nparts_max partials
+                const int np_out = K.nparts_max;
+                const int tt = T >= 3 ? 4 : (T == 2 ? 2 : 1);
+                const dim3 gl(np_out, NKV_C, (T + tt - 1) / tt);
+                if (q8k) {
+                    if (tt == 4) k_attn_dec_long<4, true><<<gl, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np_out, q8, T);
+                    else if (tt == 2) k_attn_dec_long<2, true><<<gl, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np_out, q8, T);
+                    else k_attn_dec_long<1, true><<<gl, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np_out, q8, T);
+                } else {
+                    if (tt == 4) k_attn_dec_long<4, false><<<gl, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np_out, q8, T);
+                    else if (tt == 2) k_attn_dec_long<2, false><<<gl, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np_out, q8, T);
+                    else k_attn_dec_long<1, false><<<gl, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np_out, q8, T);
+                }
+                if (comb2 == 3 && np_out >= comb4_min && T <= 2) {
+                    k_attn_comb4<4, 32><<<dim3(NH_C * 4, T), 32, 0, K.st>>>(K.part, np_out, K.ao);
+                    k_attn_comb4b<<<dim3(NH_C, T), 128, 0, K.st>>>(K.gate, K.ao, q8k && q8.rot);
+                } else if (comb2 == 3 && np_out >= comb4_min) k_attn_comb5<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np_out, K.gate, K.ao, q8k && q8.rot);
+                else if (comb2) k_attn_comb2<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np_out, K.gate, K.ao, q8k && q8.rot);
+                else k_attn_comb<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np_out, K.gate, K.ao, q8k && q8.rot);
+            } else {
+            const bool big = q8k && 2 * nparts > K.nparts_max;   // p18: K.part holds nparts_max parts a head: then 128 keys a part
             const int np = big ? nparts : L.full ? 2 * nparts : std::min(2 * nparts, (SWA + MAXT + KC2 - 1) / KC2 + 1);
             // p18: the parts wholly below f0 (f16 rows) by the f16 kernel, as in the 256k profile; the int8 one only from there
             const int kcb = big ? 128 : KC2, npf = !q8k ? np : (q8.k || q8.v) ? std::min(np, q8.f0 / kcb) : np;
@@ -1724,6 +1839,7 @@ struct Engine {
             } else if (comb2 == 3 && np >= comb4_min) k_attn_comb5<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, q8k && q8.rot);   // p59
             else if (comb2) k_attn_comb2<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, q8k && q8.rot);   // p57
             else k_attn_comb<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, q8k && q8.rot);
+            }
         } else {
             const int np = L.full ? nparts : std::min(nparts, (SWA + KC - 1) / KC + 1);
             k_attn_part<<<dim3(np, NH_C, T), 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np);
@@ -2471,19 +2587,27 @@ struct Engine {
             P.Egu = dev(K, (size_t) EB * 2 * FF_C * N);
             P.Edn = dev(K, (size_t) EB * N * FF_C);
         }
-        const size_t kfr = (size_t) std::max(std::min(ctx, KFB), (int) C + SWA);   // p3f: a window chunk reads from p0 - (SWA - 1); p14: KFB
+        if (k80_expcublas != 0) {   // k80: single-expert F32 scratch (20.25 MiB) shared by gu & dn
+            P.k80_E = dev(K, (size_t) 2 * FF_C * N);
+            INK2_K80_TRACE_ONCE(expcublas_alloc, "allocated %.2f MiB chunked expert scratch (mode=%d, min_ne=%d)",
+                                (double) ((size_t) 2 * FF_C * N * 4) / 1048576.0, k80_expcublas, k80_cublas_min);
+        }
+        P.kfb_eff = pf_tile ? (C >= 1024 ? 16384 : 8192) : KFB;
+        const size_t kfr = (size_t) std::max(std::min(ctx, P.kfb_eff), (int) C + SWA);   // p3f: a window chunk reads from p0 - (SWA - 1); p14: KFB
+        const int pv_ctx = pf_tile ? std::min(ctx, P.kfb_eff) : ctx;
         // p18 (int8 mode): the attention's scratch (K / V rows in f32, R.B, the P.V pieces) lives in the MoE's (Xg, EY, GU): a
         // layer's attention and its experts run one after the other on the card's one stream, and every one of these is written
         // before it is read in its phase. ~274 MiB a card at 512k for the f16 rows below kv8_f16
         const bool share = (kv8 || share_on) && 2 * kfr * KVC <= CN * TOPK && (size_t) C * NH_C * (EXT + 1) <= CN * TOPK &&   // p19c: every mode
-                           (size_t) 3 * ((ctx + PVK - 1) / PVK) * pf_qs_full * HD <= C * TOPK * 2 * FF_C;
+                           (size_t) 3 * ((pv_ctx + PVK - 1) / PVK) * pf_qs_full * HD <= C * TOPK * 2 * FF_C;
         // p33: one card shares part by part
         const bool sh_kv = share || (NC == 1 && share_on && 2 * kfr * KVC <= CN * TOPK);
         const bool sh_rb = share || (NC == 1 && share_on);
-        const bool sh_pv = share || (NC == 1 && share_on && (size_t) 3 * ((ctx + PVK - 1) / PVK) * pf_qs_full * HD <= C * TOPK * 2 * FF_C);
+        const bool sh_pv = share || (NC == 1 && share_on && (size_t) 3 * ((pv_ctx + PVK - 1) / PVK) * pf_qs_full * HD <= C * TOPK * 2 * FF_C);
         P.Kf = sh_kv ? P.Xg : dev(K, kfr * KVC);
         P.Vf = sh_kv ? P.Xg + kfr * KVC : dev(K, kfr * KVC);
-        const size_t s_full = (size_t) 3 * pf_qs_full * (ctx + pf_qs_full), s_win = (size_t) (C / QS) * NH_C * QS * (QS + SWA - 1),
+        const size_t s_full = (size_t) 3 * pf_qs_full * (pf_tile ? (size_t) P.kfb_eff : (size_t) (ctx + pf_qs_full)),
+                     s_win = (size_t) (C / QS) * NH_C * QS * (QS + SWA - 1),
                      s_tail = (size_t) 3 * QS * (QS + SWA);
         P.S_n = std::max(s_full, std::max(s_win, s_tail));
         if ((kv8 || share_on) && P.S_n <= K.part_n) {   // p18: K.part is the writing path's scratch, S the reading path's; one stream a card (p19c: every mode)
@@ -2492,9 +2616,16 @@ struct Engine {
         } else {
             P.S = dev(K, P.S_n);
         }
-        P.pv_nsb = (ctx + PVK - 1) / PVK;   // p14b
+        P.pv_nsb = (pv_ctx + PVK - 1) / PVK;   // p14b
         P.PV = sh_pv ? P.GU : dev(K, (size_t) 3 * P.pv_nsb * pf_qs_full * HD);
         pv_cap = sh_pv ? (size_t) C * TOPK * 2 * FF_C : (size_t) 3 * P.pv_nsb * pf_qs_full * HD;   // p19c
+        if (pf_tile) {
+            const size_t qm = (size_t) std::min(std::max(qsf_max, pf_qs_full), (int) C);
+            P.pf_m = dev(K, 3 * qm);
+            P.pf_l = dev(K, 3 * qm);
+            P.pf_alpha = dev(K, 3 * qm);
+            P.pf_o = dev(K, 3 * qm * HD);
+        }
         P.RB = sh_rb ? P.EY : dev(K, C * NH_C * (EXT + 1));
         P.shared = share;
         {   // p3f: query block b, head h = g * 3 + a: entry b * NH_C + h; S of a window block QS x (QS + SWA - 1)
@@ -2805,10 +2936,12 @@ struct Engine {
     // below the int8 rows
     int qsf(const PFB& P, int nk) const {
         if (qsf_fixed) return pf_qs_full;
+        const int nk_eff = pf_tile ? std::min(nk, P.kfb_eff) : nk;
+        const int qcap = pf_tile ? std::min(qsf_max, P.C) : qsf_max;
         const size_t s_cap = std::min(P.S_n, (size_t) 3 << 25);
-        const size_t nsb = (size_t) (nk + PVK - 1) / PVK;
+        const size_t nsb = (size_t) (nk_eff + PVK - 1) / PVK;
         int q = pf_qs_full;
-        while (2 * q <= qsf_max && (size_t) 3 * (2 * q) * nk <= s_cap && 3 * nsb * (2 * q) * HD <= pv_cap) q *= 2;
+        while (2 * q <= qcap && (size_t) 3 * (2 * q) * nk_eff <= s_cap && 3 * nsb * (2 * q) * HD <= pv_cap) q *= 2;
         return q;
     }
     // attention of a chunk on one slot: positions p0 .. p0 + C - 1 are in the cache already
@@ -2825,7 +2958,32 @@ struct Engine {
         const bool bat = win && pf_attb;   // p3f: keys from p0 - (SWA - 1) even below 0 (zero rows, masked), so every block has the same shape
         const int klo = bat ? p0 - (SWA - 1) : win ? std::max(0, p0 - (SWA - 1)) : 0, khi = p0 + C;
         const int nkall = khi - klo;
-        const int QF = win ? QS : qsf(P, khi), nsbm = (khi + PVK - 1) / PVK;   // p19a: the block and the P.V pieces' stride
+        const int QF = win ? QS : qsf(P, khi), nsbm = ((pf_tile ? std::min(khi, P.kfb_eff) : khi) + PVK - 1) / PVK;   // p19a: the block and the P.V pieces' stride
+        if (!win && pf_tile && nkall > P.kfb_eff) {   // K80 online-softmax tiled long-context prefill (O(1) P.S, 1 KV pass/block)
+            for (int i0 = 0; i0 < C; i0 += QF) {
+                const int qs = std::min(QF, C - i0), nk = p0 + i0 + qs;
+                for (int g = 0; g < NKV_C; ++g) {
+                    const int h0 = g * (NH / NKV);
+                    for (int b0 = 0; b0 < nk; b0 += P.kfb_eff) {
+                        const int bn = std::min(P.kfb_eff, nk - b0);
+                        k_kv_f32g<<<(unsigned) (((size_t) bn * HD + 255) / 256), 256, 0, K.st>>>(K.kc[slot], K.vc[slot], b0, bn, g, P.Kf, P.Vf,
+                                                                                                   K.q8[slot]);
+                        cublasSgemmStridedBatched(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, bn, qs, HD, &one, P.Kf, HD, 0, P.q + (size_t) i0 * QC + h0 * HD, QC,
+                                                  HD, &zero, P.S, bn, (long long) bn * qs, NH / NKV);
+                        k_pf_online_softmax<<<dim3(qs, NH / NKV), 256, 0, K.st>>>(P.S, bn, b0, P.pos, i0, h0, P.RB, P.sink, scale,
+                                                                                  P.pf_m, P.pf_l, P.pf_alpha, b0 == 0 ? 1 : 0);
+                        cublasSgemmStridedBatched(P.cb, CUBLAS_OP_N, CUBLAS_OP_N, HD, qs, bn, &one, P.Vf, HD, 0, P.S, bn, (long long) bn * qs,
+                                                  &zero, P.pf_o, HD, (long long) qs * HD, NH / NKV);
+                        k_pf_online_acc<<<(unsigned) ((3 * (size_t) qs * HD + 255) / 256), 256, 0, K.st>>>(P.pf_o, P.pf_alpha, P.ao, qs, i0, h0,
+                                                                                                            b0 == 0 ? 1 : 0);
+                    }
+                    k_pf_online_norm<<<(unsigned) ((3 * (size_t) qs * HD + 255) / 256), 256, 0, K.st>>>(P.ao, P.pf_l, qs, i0, h0);
+                }
+            }
+            if (rot) k_rot<<<dim3(NH_C, C), 128, 0, K.st>>>(P.ao, QC);
+            k_sigmul<<<(unsigned) (((size_t) C * QC + 255) / 256), 256, 0, K.st>>>(P.ao, P.gate, (size_t) C * QC);
+            return;
+        }
         if (!win && nkall > KFB) {   // p14: long context: per query block and KV head, Q.K^T by key blocks into S, softmax, P.V by blocks
             for (int i0 = 0; i0 < C; i0 += QF) {
                 const int qs = std::min(QF, C - i0), nk = p0 + i0 + qs;
@@ -2939,6 +3097,70 @@ struct Engine {
         k_exp_fill<<<(n + 255) / 256, 256, 0, K.st>>>(P.topi, n, P.offs, P.cursor, P.slotrow, P.rowtok, P.rowexp);
         k_gather_rows<<<(unsigned) (((size_t) nk * (N / 4) + 255) / 256), 256, 0, K.st>>>(P.FN, P.rowtok, nk, P.Xg);
         const size_t gu_rows = 2 * FF_C, gu_e = gu_rows * N, dn_e = (size_t) N * FF_C;
+        const bool use_k80_cb = P.k80_E && !ilv && (k80_expcublas == 2 || (k80_expcublas == 1 && !L.fp4) || (k80_expcublas == 3 && L.fp4));
+        if (use_k80_cb) {
+            INK2_K80_TRACE_ONCE(expcublas_run, "chunked cublasSgemm expert prefill active (fp4=%d, mode=%d, min_ne=%d)",
+                                (int) L.fp4, k80_expcublas, k80_cublas_min);
+            int nt_sm = 0;
+            if (k80_cublas_min > 1) {
+                for (int pass = 0; pass < 3; ++pass)
+                    for (int e = 0; e < NE; ++e) {
+                        const int cnt = P.h_cnt[e];
+                        if (cnt <= 0 || cnt >= k80_cublas_min) continue;
+                        for (int t0 = 0; t0 < cnt;) {
+                            const int left = cnt - t0, tn = left > 32 ? 64 : left > 16 ? 32 : 16;
+                            if (tn == (pass == 0 ? 64 : pass == 1 ? 32 : 16))
+                                P.h_tiles[nt_sm++] = FTile{e, P.h_offs[e] + t0, std::min(tn, left)};
+                            t0 += tn;
+                        }
+                    }
+                if (nt_sm > 0)
+                    CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt_sm * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
+            }
+            // Pass 0: gate_up
+            for (int e = 0; e < NE; ++e) {
+                const int ne = P.h_cnt[e], o = P.h_offs[e];
+                if (ne < k80_cublas_min) continue;
+                if (L.fp4) {
+                    const size_t n4 = gu_rows * (size_t) (N / 4);
+                    k_fp4_planar_f32<<<(unsigned) ((n4 + 255) / 256), 256, 0, K.st>>>(L.h_gu[e], gu_rows, N, P.k80_E);
+                } else {
+                    const size_t n16 = gu_e / 16;
+                    k_q8s_f32<<<(unsigned) ((n16 + 255) / 256), 256, 0, K.st>>>(
+                        (const int8_t*) L.h_gu[e], (const __half*) (L.h_gu[e] + gu_e), gu_rows, N, P.k80_E);
+                }
+                cublasSgemm(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, (int) gu_rows, ne, N, &one, P.k80_E, N,
+                            P.Xg + (size_t) o * N, N, &zero, P.GU + (size_t) o * gu_rows, (int) gu_rows);
+            }
+            if (nt_sm > 0) {
+                if (L.fp4) fp4_gemm_pf(K, nt_sm, L.gu, gu_rows * (N / 64) * 36, (int) gu_rows, N, P.Xg, N, P.GU, (int) gu_rows, L.gu_t);
+                else k_q8_gemm5<<<dim3(gu_rows / F4M, nt_sm), 256, 0, K.st>>>((const int8_t*) L.gu, L.gu_d, gu_e, gu_rows * (N / 32), N,
+                                                                              P.tiles, P.Xg, N, P.GU, (int) gu_rows, tile_s, L.gu_t);
+            }
+            k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, L.fp4 ? L.gu_s : nullptr, situ_b, situ_lb);
+            // Pass 1: down
+            for (int e = 0; e < NE; ++e) {
+                const int ne = P.h_cnt[e], o = P.h_offs[e];
+                if (ne < k80_cublas_min) continue;
+                if (L.fp4) {
+                    const size_t n4 = (size_t) N * (size_t) (FF_C / 4);
+                    k_fp4_planar_f32<<<(unsigned) ((n4 + 255) / 256), 256, 0, K.st>>>(L.h_dn[e], N, FF_C, P.k80_E);
+                } else {
+                    const size_t n16 = dn_e / 16;
+                    k_q8s_f32<<<(unsigned) ((n16 + 255) / 256), 256, 0, K.st>>>(
+                        (const int8_t*) L.h_dn[e], (const __half*) (L.h_dn[e] + dn_e), N, FF_C, P.k80_E);
+                }
+                cublasSgemm(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, N, ne, FF_C, &one, P.k80_E, FF_C,
+                            P.HH + (size_t) o * FF_C, FF_C, &zero, P.EY + (size_t) o * N, N);
+            }
+            if (nt_sm > 0) {
+                if (L.fp4) fp4_gemm_pf(K, nt_sm, L.dn, (size_t) N * (FF_C / 64) * 36, N, FF_C, P.HH, FF_C, P.EY, N, L.dn_t);
+                else k_q8_gemm5<<<dim3(N / F4M, nt_sm), 256, 0, K.st>>>((const int8_t*) L.dn, L.dn_d, dn_e, (size_t) N * (FF_C / 32), FF_C,
+                                                                        P.tiles, P.HH, FF_C, P.EY, N, tile_s, L.dn_t);
+            }
+            if (comb) moe_comb(K, L, 0, C);
+            return;
+        }
         if (L.nres < NE && P.stg[0] && !pf_deq && gemm5 && !ilv && !gemm2 && (L.fp4 || q8g)) {   // p31
             experts_pf_staged(K, L, C);
             if (comb) moe_comb(K, L, 0, C);
@@ -3461,6 +3683,7 @@ struct Engine {
         // prompt is read with fewer experts (p84: k_read_trim), for a sampled reply (p36: temperature, seed, position) and for a picture's row (p17:
         // raw_rows); the last two as in SocketSmith's #168
         if (T == 1 && !all_rows && !dumping && graf && !(rd_read && rd_any()) && s_invT == 0.0f && !h_raw[0]) {
+            INK2_K80_TRACE_ONCE(graf, "CUDA graph decode active (T=1, greedy)");
             auto it = K.graphs.find(nparts);
             if (it == K.graphs.end()) {
                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
@@ -3652,9 +3875,13 @@ struct Engine {
             }
             int nparts = (n_past + T + KC - 1) / KC + 1;
             if (T == 1 && graf) {   // p4c: graphs by buckets of parts (empty parts return at once)
-                int b = 4;
-                while (b < nparts) b <<= 1;
-                nparts = std::min(b, cards[0].nparts_max);
+                if (nparts > cards[0].nparts_max) {
+                    nparts = cards[0].nparts_max + 1;   // single CUDA graph for all positions past capped K.part
+                } else {
+                    int b = 4;
+                    while (b < nparts) b <<= 1;
+                    nparts = std::min(b, cards[0].nparts_max);
+                }
             }
             const bool last = i + T >= n;
             both([&](int c) { forward_card(c, T, nparts, all_rows && last); });
@@ -3816,15 +4043,15 @@ struct Engine {
             if (win_slot(s)) continue;
             const KV8& q = K.q8[s];
             const int fk = q.k ? q.f0 : ctx, fv = q.v ? q.f0 : ctx;
-            a.push_back({(char*) K.kc[s], (size_t) KVC * 2, 0, fk});
+            a.push_back({(char*) K.kc[s], (size_t) KVC * 2, 0, fk, false});
             if (q.k) {
-                a.push_back({(char*) q.k, (size_t) KVC, fk, ctx});
-                a.push_back({(char*) q.ks, (size_t) KQN * 2, fk, ctx});
+                a.push_back({(char*) q.k, (size_t) KVC, fk, ctx, kv_host});
+                a.push_back({(char*) q.ks, (size_t) KQN * 2, fk, ctx, kv_host});
             }
-            a.push_back({(char*) K.vc[s], (size_t) KVC * 2, 0, fv});
+            a.push_back({(char*) K.vc[s], (size_t) KVC * 2, 0, fv, false});
             if (q.v) {
-                a.push_back({(char*) q.v, (size_t) KVC, fv, ctx});
-                a.push_back({(char*) q.vs, (size_t) KQN * 2, fv, ctx});
+                a.push_back({(char*) q.v, (size_t) KVC, fv, ctx, kv_host});
+                a.push_back({(char*) q.vs, (size_t) KQN * 2, fv, ctx, kv_host});
             }
         }
         if (ds_on && !ds_ring)
@@ -3847,7 +4074,13 @@ struct Engine {
         CK(cudaStreamSynchronize(K.st));
         for (const KvArr& x : kv_arrays(c)) {
             const size_t n = x.rb * kv_rows(x, std::min(upto, lay));
-            if (n) CK(save ? cudaMemcpy(h, x.p, n, cudaMemcpyDeviceToHost) : cudaMemcpy(x.p, h, n, cudaMemcpyHostToDevice));
+            if (n) {
+                if (x.host) {
+                    auto it = K.host_kv_map.find(x.p);
+                    char* hp = it != K.host_kv_map.end() ? (char*) it->second : x.p;
+                    std::memcpy(save ? h : hp, save ? hp : h, n);
+                } else CK(save ? cudaMemcpy(h, x.p, n, cudaMemcpyDeviceToHost) : cudaMemcpy(x.p, h, n, cudaMemcpyHostToDevice));
+            }
             h += x.rb * kv_rows(x, lay);
         }
     }
@@ -3875,7 +4108,7 @@ struct Engine {
         while (park_bytes + bytes > park_max && !parks.empty()) park_drop(park_lru());
         Park pk;
         for (int c = 0; c < NC; ++c)
-            if (!(pk.kv[c] = (char*) std::malloc(need[c]))) {
+            if (!(pk.kv[c] = (char*) k80_host_alloc(need[c]))) {
                 for (int d = 0; d < c; ++d) std::free(pk.kv[d]);
                 return false;
             }

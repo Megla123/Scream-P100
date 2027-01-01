@@ -1655,3 +1655,30 @@ exact, so measured only: the drafter's gate at 0.5 / 0.6 / 0.8 / 0.9 instead of 
 +0.3 %, worse on some kinds of prompt), and letting the drafter rest after a call that drafted nothing (p48: -1.5 to -2.4 %;
 after p47 such a call costs less than the drafts it would lose). Our own drafter (trained on the model's own answers, three
 rounds) is not in this build: the official one stays.
+
+## Tesla K80 (2× 12 GB, `sm_37`)
+
+Build with CUDA 11.8 and `g++-11` (standalone; `INK2_SKIP_LLAMA=1` builds only the CUDA engines):
+
+```bash
+CUDA=/usr/local/cuda-11.8 HOST_CXX=g++-11 bash engine-inkling2/build.sh --k80
+```
+
+Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU), Inkling 2 Mini 26.4B `NVFP4` + DFlash 2 + CPU
+Vision at 1M context (`INK2_KV_HOST=1 INK2_PF_TILE=1`, `KV8` **lossy** past row 65,536, `bench/bench.py`):
+
+| Metric | 130 W (1M + DFlash 2 + CPU Vision) |
+|---|---:|
+| Long prefill (39,602 tok) | **160.02 tok/s** (247.48 s) |
+| Generation after long prompt (200 tok) | **18.09 tok/s** |
+| Generation on 12 fresh prompts (3,600 tok) | **26.49 tok/s** |
+
+Also verified at 1M: `100%` experts in VRAM (`10.70 GiB/card`), `6/6` 70.4k cross-tier multi-needle (`152.1 / 14.50 tok/s`),
+and `11.59 s` CPU Vision PNG (`ink2_vis`).
+
+K80 / long-context switches in `ink2_v1` (Kepler defaults are runtime-gated on `k80_is_kepler(0)`, leaving P100/P5000/M40 unchanged):
+- `INK2_KV_HOST=1|0` (K80 auto on `ctx > 163840`, else `0`): places quantized full-layer KV8 rows in NUMA-local mapped host RAM (~16 GiB total at 1M; checks `/proc/meminfo` `MemAvailable` up front).
+- `INK2_PF_TILE=1|0` (K80 auto when `INK2_KV_HOST` or `ctx > 163840`, else `0`): tiles full-layer prefill attention with online softmax to bound score-matrix VRAM.
+- `INK2_MAX_PARTS=N` (K80 auto `1025` for long contexts, else `0`): caps decode attention split-K parts using `k_attn_dec_long` (requires default `p4f` attention).
+- `INK2_K80_YIELD=1` / `INK2_K80_HUGEPAGE=1` / `INK2_K80_TRACE=1`: opt-in `cudaDeviceScheduleYield`, 2 MiB hugepage host allocs, and dispatch tracing.
+- Note: `ink2_tpb` and `ink2_pp` are also compiled for `sm_37` by `--k80`, but only `ink2_v1` implements the K80 host-KV, tiled-prefill, and long-decode switches above.

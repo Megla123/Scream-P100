@@ -15,15 +15,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 H=$(pwd)
 MODE=${1:-}
+ARCH=${ARCH:-sm_60}
 case "$MODE" in
   "") ;;
-  --p5000) ;;
-  *) echo "build.sh: unknown option '$MODE' (the only one is --p5000)" >&2; exit 1 ;;
+  --p5000) ARCH=sm_61 ;;
+  --k80) ARCH=sm_37 ;;
+  *) echo "build.sh: unknown option '$MODE' (use --p5000 or --k80, or set ARCH=sm_37)" >&2; exit 1 ;;
 esac
-ARCH=sm_60
 P5000_DEF=()
 if [ "$MODE" = --p5000 ]; then
-  ARCH=sm_61
   P5000_DEF=(-DINK2_P5000=1)
   B=$H/build-p5000
 else
@@ -40,14 +40,22 @@ else
 fi
 [ -n "$NVCC" ] && [ -x "$NVCC" ] || { echo "build.sh: no nvcc (install CUDA 12.x, or set CUDA=<toolkit root>)" >&2; exit 1; }
 CUDA_VER=$("$NVCC" --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+EXTRA_NVFLAGS=
 case "$CUDA_VER" in
-  12.*) ;;
-  *) echo "build.sh: CUDA $CUDA_VER: a 12.x toolkit is needed (CUDA 13 dropped Pascal)" >&2; exit 1 ;;
+  12.*)
+    gcc_max=12
+    cuda_minor=${CUDA_VER#12.}
+    [ "$cuda_minor" -ge 4 ] && gcc_max=13
+    [ "$cuda_minor" -ge 8 ] && gcc_max=14
+    ;;
+  11.8)
+    case "$ARCH" in
+      sm_35|sm_37) gcc_max=11; EXTRA_NVFLAGS="-Wno-deprecated-gpu-targets" ;;
+      *) echo "build.sh: CUDA 11.8 is for Kepler (ARCH=sm_35|sm_37); use CUDA 12.x for $ARCH" >&2; exit 1 ;;
+    esac
+    ;;
+  *) echo "build.sh: CUDA $CUDA_VER: a 12.x toolkit (or 11.8 for sm_35/sm_37) is needed" >&2; exit 1 ;;
 esac
-gcc_max=12
-cuda_minor=${CUDA_VER#12.}
-[ "$cuda_minor" -ge 4 ] && gcc_max=13
-[ "$cuda_minor" -ge 8 ] && gcc_max=14
 try_cxx() {   # try_cxx NAME: sets HOST_CXX when NAME exists and is not newer than the toolkit accepts
   local c m
   c=$(command -v "$1" 2>/dev/null || true)
@@ -68,7 +76,7 @@ else
   done
   [ -n "${HOST_CXX:-}" ] || { echo "build.sh: no host C++ compiler CUDA $CUDA_VER accepts (gcc $gcc_max at most)" >&2; exit 1; }
 fi
-NV=("$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX")
+NV=("$NVCC" -O2 -std=c++17 -arch=$ARCH $EXTRA_NVFLAGS "${P5000_DEF[@]}" -ccbin "$HOST_CXX")
 # The CUDA translation units get a toolchain probe first (scripts/toolchain.sh: the shared probe and compatibility
 # header):
 #   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's
@@ -103,6 +111,10 @@ echo "== ink2_tpb (several conversations at once: slots and batches, nvcc $ARCH,
 (cd src-tpb && "${NVC[@]}" -I../src -o "$B/ink2_tpb" ink2_tpb.cu ../src/gguf_min.cpp -lcublas -lpthread)
 echo "== ink2_pp (several conversations at once: a pipeline over the two cards, nvcc $ARCH, host compiler $HOST_CXX)"
 (cd src-pp && "${NVC[@]}" -DINK2_RING=2048 -I../src -o "$B/ink2_pp" ink2_pp.cu ../src/gguf_min.cpp   -lcublas -lpthread)
+if [ "${INK2_SKIP_LLAMA:-0}" = 1 ]; then
+  echo "done (CUDA engines only): $B/ink2_v1, $B/ink2_1c, $B/ink2_tpb, $B/ink2_pp"
+  exit 0
+fi
 LC=690b87d; LB=$B/llama.cpp
 if [ ! -f "$LB/CMakeLists.txt" ] && [ "$MODE" = --p5000 ] && [ -d "$H/build/llama.cpp" ]; then
   ln -s "$H/build/llama.cpp" "$LB"   # CPU-only tokenizer/vision tools are shared with the default build
