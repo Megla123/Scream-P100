@@ -245,6 +245,43 @@ The guard breaks a loop, it does not keep the model from starting one.
 Strata's own `"reasoning_loop_recovery"` stays off. It looks for passages of 12 words that come back anywhere in the last 2,000
 words, and a long normal thinking about code has those.
 
+### Low temperatures and the card's penalty
+
+(2 Jan 2027) A request seldom names all of its sampling settings. Strata's server takes the missing ones from the model card, and for Qwen4
+without thinking the card says temperature 0.7, top-p 0.8, top-k 20 and a **presence penalty of 1.5**. These belong together. The engine
+takes the penalty off the logits of the words in the last 64 tokens and then divides by the temperature. So a request that named only
+`"temperature": 0.2`, as many agents and assistants do, got a penalty of 1.5 / 0.2 = 7.5 where the card means 1.5 / 0.7 = 2.1.
+
+Below temperature 0.6 the server now leaves the card's penalty out:
+
+| The request (no thinking) | Presence penalty before | Now |
+|---|---|---|
+| names no temperature, or 0.6 and more | 1.5 | 1.5 |
+| names a temperature below 0.6 and no penalty | 1.5 | none |
+| names a penalty itself, at any temperature | its own | its own |
+| temperature 0 | none (a greedy pick takes no penalty) | none |
+
+- A penalty in the config's `sampling` block or in the Chat settings counts as named and stays. Thinking has no penalty on the card.
+- It is on for `"family": "qwen4"`. `"card_penalty_min_temperature"` in the config sets another limit, and `0` turns it off.
+
+Measured with the same requests and seeds with and without the penalty, Q4_K_XL on `q4e`, two P100 at 125 W, thinking off, temperature 0.2
+(12 of the pairs at 0.5):
+
+| | With the penalty | Without |
+|---|---|---|
+| letters, stories, explanations, tool calls and exact texts, 83 pairs | 209 tok/s | 218 tok/s |
+| more letters, stories and explanations, 60 pairs | 194 tok/s | 202 tok/s |
+| the right tool call | 21 of 24 | 21 of 24 |
+| JSON, HTML, tables and a text copied word for word | 18 of 18 | 18 of 18, the same texts |
+| replies that went round in circles | none | none |
+| a blind reader's choice in 34 pairs of prose | better in 11 | better in 13, 10 equal |
+
+- Pair by pair the writing is 4.6 % faster in the first set (95 % interval 3.4 to 5.7) and 4.2 % in the second (3.2 to 5.2). More drafts stand,
+  and the sampler has less to do.
+- We expected better prose, too, and did not find it: the reader counted as many mistakes a thousand characters with the penalty as without.
+  The prose was not in English, and the reader was a language model that did not know which text was which.
+- Without a penalty a reply could repeat itself more easily. We saw none that did, and the [loop guard](#loops) ends one that does.
+
 ### Two parts for q4e only
 
 (31 Dec 2026) They sit behind config keys of their own, and [q4e](Q4E.md) has to be rebuilt for them:
@@ -254,8 +291,8 @@ words, and a long normal thinking about code has those.
 - `"engine": true` and `"prep"` in the `vision` part: q4e encodes the pictures on the cards, and `strata-vision` is started only for one that the
   cards cannot take ([more](Q4E.md#pictures)).
 
-**To get the parser rules and the loop guard on an installed q4e**, pull and run the patch again on the Strata folder, then restart the server.
-No rebuild:
+**To get the parser rules, the loop guard and the rule for low temperatures on an installed q4e**, pull and run the patch again on the Strata
+folder, then restart the server. No rebuild:
 
 ```bash
 git pull
@@ -267,7 +304,8 @@ The tests are in `engine-q35/serve_tests/`. Copy them into the taught checkout's
 ```bash
 cp engine-q35/serve_tests/test_*.py "$STRATA/serve/"
 (cd "$STRATA" && .venv/bin/python -m unittest serve.test_tool_name_case serve.test_parser_think_end_quotes \
-  serve.test_closing_tag_stub serve.test_parser_other_families serve.test_call_in_thinking serve.test_loop_guard)
+  serve.test_closing_tag_stub serve.test_parser_other_families serve.test_call_in_thinking serve.test_loop_guard \
+  serve.test_card_penalty)
 ```
 
 ## A DFlash 2 drafter beside the MTP layer (`FNX_DFLASH2`, off by default)

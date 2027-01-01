@@ -3,7 +3,7 @@
 serve/server.py) and its pre-tokenizer in the picture encoder (tools/vision/gguf_meta.h).
 
 The server's changes are behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a
-config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Eleven changes:
+config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Twelve changes:
   - the reasoning-effort words: Qwen4's template takes off / low / high (its default) / xhigh. A client's "medium" reads as high,
     "high" as high, "max" as xhigh, "none" turns thinking off (the template's empty <think></think>).
   - transformers' {% generation %} / {% endgeneration %} tags (the assistant-token mask) are dropped before Jinja compiles the
@@ -27,6 +27,8 @@ config without it runs as before, so one Strata checkout serves Flash-Next and Q
     sent back as "reasoning" is read like "reasoning_content".
   - loops ("loop_guard", serve/loops.py, 31 Dec): an agent that runs the same calls again and again with the same results gets a
     note, and a reply that repeats the same block for long is ended. On for Qwen4; "loop_guard": false turns it off.
+  - low temperatures ("card_penalty_min_temperature", 2 Jan 2027): the card's presence penalty (1.5, given with temperature 0.7) is
+    not added to a request without thinking that asks for a temperature below 0.6 and names no penalty. On for Qwen4; 0 turns it off.
   - the shared start ("auto_pin": true, 31 Dec): the system prompt with its tools, the same at the start of all of a program's
     conversations, is marked for q4e (pin=N), so a new conversation reads only what follows it.
   - pictures on the cards ("engine": true and "prep" in the config's "vision", 31 Dec): q4e's own encoder makes a picture's rows
@@ -823,5 +825,33 @@ sub(sv, r'''            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding
 ''', r'''            pictures = EnginePictures if vcfg.get("engine") is True and vcfg.get("prep") else Vision     # q4e: on the cards
             vision = pictures(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                               env=vision_env(cfg, env), lazy=lazy)
+''')
+# The card's presence penalty at low temperatures ("card_penalty_min_temperature", 0.6 for "family": "qwen4", 0 turns it off; 2 Jan
+# 2027).  Strata completes a request that names only some settings with the model card's others; for Qwen4 without thinking these are
+# temperature 0.7 and presence_penalty 1.5.  The penalty is taken off the logits before they are divided by the temperature, so at
+# 0.2, as agents and assistants ask for, it weighed 7.5 where the card means 2.1.
+sub(sv, '''        self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
+''', '''        self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
+        self.card_penalty_min_temperature = 0.0          # the card's presence_penalty is left out below it (Qwen4: 0.6; 0: never)
+''')
+sub(sv, '''            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+            sampling = {**defaults, **req_values}
+''', '''            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+            sampling = {**defaults, **req_values}
+            # "card_penalty_min_temperature": the card gives its presence penalty together with its temperature (Qwen4: 1.5 with 0.7).
+            # The engine takes the penalty off the logits before it divides them by the temperature, so a request that names only a low
+            # temperature would get it several times as strong.  A penalty from the request, the config's `sampling` block or the Chat
+            # settings stays as it is.
+            if (self.card_penalty_min_temperature and sampling.get("presence_penalty")
+                    and not any("presence_penalty" in d for d in (self.sampling_defaults, self.shared, req_values))
+                    and float(sampling.get("temperature") or 0) < self.card_penalty_min_temperature):
+                sampling["presence_penalty"] = 0
+''')
+sub(sv, '''    svc.auto_pin = cfg.get("auto_pin") is True          # Qwen4 on q4e: Service.shared_start()
+''', '''    svc.auto_pin = cfg.get("auto_pin") is True          # Qwen4 on q4e: Service.shared_start()
+    low = cfg.get("card_penalty_min_temperature", 0.6 if svc.family == "qwen4" else 0)
+    if isinstance(low, bool) or not isinstance(low, (int, float)) or not 0 <= low <= 2:
+        raise SystemExit(f"[strata] config \\"card_penalty_min_temperature\\" must be a number from 0 to 2, not {low!r}")
+    svc.card_penalty_min_temperature = float(low)
 ''')
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")
