@@ -1264,8 +1264,9 @@ earlier one again runs on that one's weights: 40 layers' weights are on the card
 
 Two Titan Xp 12 GB ([their config](#titan-xp-sm_61-12-gb-cards)) with 128k of context, `Q4E_KV_KEEP_MIB=240 Q4E_KV_KEEP_TIER_MIB=240` and that Q4_K_M, temperature 0: a fresh story at 122
 tokens/s, a new program at 208 (Qwen4-35B-A3B there: 146 and 195), short prompts read at 500-560 in chunks of 256, 77 MB free on a card. llama.cpp b13494 writes at 31 on
-the same cards, without drafts. In eight replies of 160 tokens the two engines part after 4 to 67 tokens, each time where two or three words are close. Not run on a P100 yet, and `setup.sh` does not
-know the model.
+the same cards, without drafts. In eight replies of 160 tokens the two engines part after 4 to 67 tokens, each time where two or three words are close. Agnes has not run on a P100 yet, and
+`setup.sh` does not know the model. A stand-in has run there: our Qwen4 file read as 48 layers, with 16-19 three times. One copy of their weights writes what a copy for each layer writes (13 of 13 replies), and the same
+without drafts (12 of 12).
 
 ## Titan Xp (sm_61, 12 GB cards)
 
@@ -1278,7 +1279,7 @@ the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN`
 - **12 GB instead of 16.** The Q6_K down experts (20 layers of the file it was made with; none of the 40 main layers in
   ggml-org's Q4_K_M as of 22 Dec, [#64](https://github.com/Megla123/Scream-P100/issues/64)) become Q5_K at load, with a port of llama.cpp's
   `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K=1`
-  keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size; `Q4E_GRAPH_T`: exact graphs only up to
+  keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size (with a `--spec` or `--lookup` that needs more the engine stops at the start); `Q4E_GRAPH_T`: exact graphs only up to
   that size (larger windows run their parts directly since [#75](https://github.com/Megla123/Scream-P100/pull/75)); the
   reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
   `Q4E_NVFLAGS`); the two-tier K/V threshold follows `Q4E_PF_CHUNK`; `Q4E_NO_MTP_LAYER=1` loads no MTP layer.
@@ -1328,7 +1329,8 @@ picture as before. Same cards at 180 W, UD projector `mmproj-F16.gguf`; the CPU 
 | 1280 x 800, 1920 x 1080 | ~1,000 | 20.4 s | **0.86-0.88 s** | 2.22 s |
 
 Through our server (`serve_qwen4.py` on Strata 0.2.9), one run, chunks of 512. Add to the command above `--vision` and `Q4E_VIT=/path/to/mmproj-F16.gguf`, and to the
-config the `vision` lines of [Pictures](#pictures). VRAM is tight: with a desktop on the first card (226 MiB for Xorg and GNOME) the engine did not
+config the `vision` lines of [Pictures](#pictures). With pictures take `Q4E_SNAP_T=5` and at most `--lookup 4`: a screenshot wants 0.09 GB of a card's free VRAM, and `Q4E_SNAP_T=8`
+leaves less than 0.08, so the CPU would read it (by the numbers here, not tried). VRAM is tight anyway: with a desktop on the first card (226 MiB for Xorg and GNOME) the engine did not
 load at all with 64k of context, so give the desktop another card or none.
 
 Limits: prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp

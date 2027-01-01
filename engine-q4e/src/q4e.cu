@@ -508,7 +508,7 @@ std::vector<uint8_t> any_to_q8(int type, const std::vector<uint8_t>& bytes, int 
 #ifdef Q4E_TITAN
 // ------------------------------------------------------------------ Titan Xp: sm_61, 12 GB cards (Dec 8-9, 2026; ARCH=sm_61)
 // draft windows of at most Q4E_SNAP_T tokens (GDN snapshots are written only there); with prompt lookup
-// (Q4E_LOOKUP, drafts up to 15) back to TMAX
+// (Q4E_LOOKUP, drafts up to 15) back to TMAX, and with several conversations, whose rows share a window
 inline int titan_graph_t() {   // Q4E_GRAPH_T: graphs for windows up to this size
     static const int v = [] {
         const char* e = std::getenv("Q4E_GRAPH_T");
@@ -527,7 +527,7 @@ inline bool titan_pf32() {   // Q4E_PF32: the prompt-path product in f32 (on by 
 inline int titan_snap_t() {
     static const int v = [] {
         const char* e = std::getenv("Q4E_SNAP_T");
-        if (!e || std::getenv("Q4E_LOOKUP")) return TMAX;
+        if (!e || std::getenv("Q4E_LOOKUP") || std::getenv("Q4E_MULTI") || KV_SLOTS > 1) return TMAX;
         return std::max(2, std::min(TMAX, std::atoi(e)));
     }();
     return v;
@@ -7876,6 +7876,16 @@ int serve_main(int argc, char** argv) {
     const std::vector<int> slot_ctxs = slot_ctx_env(16384);
     if (a.batch > 1) KV_SLOTS = std::min(a.batch, TMAX), KV_SLOT_CTXS = slot_ctxs;
     VISION = a.vision;
+    // lookup drafts at most Q4E_SERVE_LOOKUP (default the args' --lookup): the serving loop starts a reply at 4 drafts a window and
+    // doubles them while they are all taken (5 Dec, Strata's server: edits py / md 242.6 / 250.5 at 15 against 227.0 / 230.6 at 4;
+    // fresh text stays at 4: 137.1, at a fixed 15 it was 129.5)
+    const char* lv = std::getenv("Q4E_SERVE_LOOKUP");
+    const int spec = std::min(a.spec, TS - 1), lookup = std::min(a.lookup, lv ? std::min(std::atoi(lv), TMAX - 1) : TMAX - 1);
+#ifdef Q4E_TITAN
+    // (1 Jan 2027) a longer window's snapshots would be written over what lies behind them
+    if (const int d = std::max(spec, lookup); d + 1 > titan_snap_t())
+        throw std::runtime_error("q4e titan: " + std::to_string(d) + " drafts a window (--spec, --lookup) need Q4E_SNAP_T=" + std::to_string(d + 1) + " or more");
+#endif
     Engine en(a.model);
     // (12 Dec) the cards' least free memory after each step of the start, in one line (where the memory goes, e.g. for UD-Q5_K_XL)
     std::string mem;
@@ -7962,12 +7972,8 @@ int serve_main(int argc, char** argv) {
     std::fprintf(stderr, "q4e serve: loaded in %.1f s, spec %d, lookup %d, max context %d\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), a.spec, a.lookup, MAXPOS);
     ServeArgs b = a;
-    b.spec = std::min(a.spec, TS - 1);
-    // lookup drafts at most Q4E_SERVE_LOOKUP (default the args' --lookup): the serving loop starts a reply at 4 drafts a window and
-    // doubles them while they are all taken (5 Dec, Strata's server: edits py / md 242.6 / 250.5 at 15 against 227.0 / 230.6 at 4;
-    // fresh text stays at 4: 137.1, at a fixed 15 it was 129.5)
-    const char* lv = std::getenv("Q4E_SERVE_LOOKUP");
-    b.lookup = std::min(a.lookup, lv ? std::min(std::atoi(lv), TMAX - 1) : TMAX - 1);
+    b.spec = spec;
+    b.lookup = lookup;
     Served s(en, mtp);
     s.mtp_cap = std::max(1, b.spec);
     if (const char* m = std::getenv("Q4E_VIT"); a.vision && m && *m) {   // the picture encoder's file (mmproj); without it, or when it cannot be used: no VIS

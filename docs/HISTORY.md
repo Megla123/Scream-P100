@@ -106,6 +106,12 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **1 Jan 2027 (night):** 🤝 **Agnes 3.1 Flash on q4e, and copied text on two Titan Xp.**
+  - **Agnes 3.1 Flash** (dexmac221, [#160](https://github.com/Megla123/Scream-P100/pull/160), asked for in [#148](https://github.com/Megla123/Scream-P100/issues/148)): Qwen4-35B-A3B's sizes with 48 layers; 16-19 come again as 20-23 and as 24-27, with states and K/V of their own but on one copy of the weights. q4e takes the number of layers from the file.
+    Two Titan Xp, Q4_K_M, 128k of context: a story at 122 tok/s, a program at 208. Agnes has not run on a P100. A stand-in has: our Qwen4 file read as 48 layers writes the same replies with one copy of the repeated layers as with a copy for each (13 of 13), and the same without drafts (12 of 12). Qwen4 is as before: in our five files of it (Q2 to Q5 and an abliterated one) the engine finds 40 layers and no repeated one, and no kernel has changed.
+  - **`--lookup 7` on two Titan Xp** (dexmac221, [#161](https://github.com/Megla123/Scream-P100/pull/161)): a name changed all over a file at 328 tok/s instead of 185, with `Q4E_SNAP_T=8` for 120 MiB a card; the same replies. Ours beside it: with a `--spec` or `--lookup` too long for `Q4E_SNAP_T` that build now stops at the start.
+    Until now it began, and a long window wrote its states over what lay behind them.
+  - **Mistral on cards with fewer than 56 SMs**: a window's dense products go in blocks of 512 threads, 76.85 tok/s instead of 76.7 on two P40 (spamferkel's measurement, [#81](https://github.com/Megla123/Scream-P100/issues/81)), with the same replies. `M5N_MVPB=640` is the size before.
 - **1 Jan 2027 (evening):** 🤝 **Fourteen contributions merged, and a repair for four servers.**
   - **A reply that failed halfway went on to the next request** (justinbukoski, [#139](https://github.com/Megla123/Scream-P100/pull/139)): when Mistral's server met an error in the middle of a reply (a tool call with a lone surrogate in its arguments was enough), the rest of it stayed in the queue, and each request after it
     got the answer of the one before, until a restart. The servers of Muse Glimmer, Hy4.1 and DeepSeek were made from that one, so they have the repair, too. Of eleven checks with a stand-in for the engine each of the four passed 2 before and passes 11 now. Inkling's server
