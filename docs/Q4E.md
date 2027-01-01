@@ -425,6 +425,11 @@ either layer; only how many drafts stand changes.
   The QSA indexer's raw and pooled keys stay f16. K/V values are dequantized to f32 and staged as f32 in the attention kernels
   (the f16 staging paths `Q4E_ATT_KH` / `Q4E_PF_QSAH`, `Q4E_PF_QSA2` and the f16 K/V-only `Q4E_ON=att1` / `lqsa` / `a3f` / `lline`
   kernels are off in the int8 build).
+  Measured by its author, guylain-lavoie ([#117](https://github.com/Megla123/Scream-P100/pull/117)), on two GTX 1080 Ti with UD-Q3_K_XL and 32k of context: after a 30,200-token
+  prompt the first token's probabilities differ from the f16 build's by a KL of 0.0083 nats, with the same first choice. It writes at
+  125.9 tok/s instead of 128.1, reads at 387.8 instead of 389.9 and leaves 576 MB free a card instead of 438. On two P100 it has not run
+  yet: it compiles, and its test program passes on our GTX 1660. The kernels of 1 Jan 2027 for long conversations (`a3f`, `lline`) are off
+  in it, so take it where memory is short, not for speed. `--v100` refuses it, because nobody has tried the two together.
   Non-finite K/V values: a +inf or -inf lane gives its 32-value block scale 0 and stores 0 in all 32 lanes; a NaN lane is
   ignored by the block's amax reduction (finite siblings keep their scale and values) and stores 0 in its own lane.
   `engine-q4e/tests/test_kv_int8.cu` (built with `-DQ4E_KV_INT8=1`) checks the block scale (zero, tiny, rounding, NaN / +inf),
