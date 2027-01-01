@@ -3457,7 +3457,7 @@ struct Engine {
     void forward_card(int c, int T, int nparts, bool all_rows) {
         Card& K = cards[c];
         CK(cudaSetDevice(K.dev));
-        if (T == 1 && !all_rows && !dumping && graf) {   // p4c: replay (or first capture) this parts bucket's graph
+        if (T == 1 && !all_rows && !dumping && graf && !(rd_read && rd_any())) {   // p4c: replay (or first capture) this parts bucket's graph (1 Jan: never while the lighter reading of p84 is on: k_read_trim would stay in the graph that writing replays)
             auto it = K.graphs.find(nparts);
             if (it == K.graphs.end()) {
                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
