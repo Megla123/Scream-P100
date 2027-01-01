@@ -436,7 +436,11 @@ struct Rows {   // the buffers a row of which belongs to a token (DS4_ROWS: thei
     __half* xh;
     int *sel, *list;
     unsigned* cand;
+#if DS4_V41X
     int* clist;
+#else
+    unsigned* cbits;
+#endif
 };
 struct Card : Rows {
     Rows win{}, big{};      // a window's (TW rows) and a chunk's: in use is the copy in the base
@@ -1045,7 +1049,8 @@ struct Engine {
         need("ple.ngram_size", 4), need("ple.heads_per_ngram", EGR / 3), need("embedding_length_per_layer_input", EGD);
         eg_open(k, (int) egs.size());
         {
-            const int kh = env_i("DS4_KV_HOST", DS4_ARCH < 53 ? -1 : 0), kq = env_i("DS4_KI_Q8", DS4_ARCH < 53 ? -1 : 0);
+            const int kh = env_i("DS4_KV_HOST", DS4_V41X ? -1 : 0), kq = env_i("DS4_KI_Q8", 0);   // (int8 index keys can pick other passages: only when asked for)
+            if (!DS4_V41X && (kh || kq)) throw std::runtime_error("ds4: DS4_KV_HOST, DS4_KI_Q8: this build has no kernels for them (the Tesla K80's has; for others NVCC_APPEND_FLAGS=-DDS4_V41X=1 MODEL=v41 bash engine-ds4/build.sh)");
             kv_vram = std::max(0, env_i("DS4_KV_VRAM", 65536));
             kv_host = kh < 0 ? (ctx > 262144) : (kh != 0);
             ki_q8 = kq < 0 ? (ctx > 262144) : (kq != 0);
@@ -1828,6 +1833,9 @@ struct Engine {
     }
     static constexpr int RMIN = V41 ? 1 : R4;   // the smallest compression ratio with lists
     int CTB = 2048;                                                  // V4.1: a token's candidate blocks of 8 latents (attention.indexer.candidate_top_k_blocks)
+#if !DS4_V41X
+    int cwords() const { return ctx > 8 * CTB ? (ctx / 8 + 32) / 32 : 1; }
+#endif
     template <class F> void rows_at(Card& K, Rows& R, size_t T, size_t A, size_t AI, F get, bool win_buf = false) {
         auto f = [&](size_t n) { return (float*) get(n * 4); };
         R.st = f(T * HC * N), R.rs = f(T), R.mix = f(T * NMIX), R.hw = f(T * HWN), R.x = f(T * N), R.xs = f(T);
@@ -1840,7 +1848,11 @@ struct Engine {
         R.gu = f(T * 2 * FEC), R.sh = f(T * FEC);
         R.sel = (int*) get(T * TK * 4), R.list = (int*) get(T * ITOP * 4);
         R.cand = (unsigned*) get((ctx / RMIN >= TKMIN ? (size_t) AI : 1) * 2 * TKC * 4);
+#if DS4_V41X
         R.clist = (int*) get((V41 && ctx > 8 * CTB ? T * (size_t) CTB : 1) * 4);
+#else
+        R.cbits = (unsigned*) get((V41 ? T * (size_t) cwords() : 1) * 4);
+#endif
     }
     // the buffers of a chunk of T tokens at base; what they need. They are the memory of the last slots of pool 0 (Engine::lent) that a chunk
     // borrows: between prompts it holds experts, and a short prompt takes only a few of them
@@ -1854,8 +1866,12 @@ struct Engine {
         // slices: attention's (a long context's scores take room), the indexer's
         static const int ta = env_i("DS4_PF_TA", 0), ti_env = env_i("DS4_PF_TI", 0);
         K.pf.TA = std::min(T, ta ? ta : std::max(384, std::min(1024, (2 << 20) / K.ldS / 128 * 128)));
+#if DS4_V41X
         const int ti_min = (V41 && K.ldi > 262144) ? 64 : 128;
         K.pf.TI = std::min(T, ti_env ? ti_env : std::max(ti_min, std::min(1152, (8 << 20) / K.ldi / 64 * 64)));
+#else
+        K.pf.TI = std::min(T, ti_env ? ti_env : std::max(128, std::min(1152, (8 << 20) / K.ldi / 128 * 128)));
+#endif
         rows_at(K, K.big, (size_t) std::max(TW, T), (size_t) std::max(TW, std::min(T, K.pf.TA + 128)), (size_t) std::max(TW, K.pf.TI), get);
         pf_rows(K, (size_t) T, get);
         return at;
@@ -2117,10 +2133,13 @@ struct Engine {
 #ifdef DS41
         if (nb) {
             float *lat = (float*) P.ey, *key = lat + (size_t) nb * HD;
-            k_latent41<<<nb, HD, 0, K.s>>>(P.ck, P.cs, c1, L.cr, pa, L.cn, L.freq, L.comp, L.comp_hd, L.comp_vram, lat, eps);
+            k_latent41<<<nb, HD, 0, K.s>>>(P.ck, P.cs, c1, L.cr, pa, L.cn, L.freq, L.comp DS4_V41X_ARG(L.comp_hd, L.comp_vram), lat, eps);
             sgemm(K, L.ik41, ID, HD, lat, HD, nb, key, ID, 0.f);
+#if DS4_V41X
             if (L.icomp_q8) k_ikey41_q8<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, b0, L.freq, L.icomp_q8, L.icomp_s, eps);
-            else k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, b0, L.freq, L.icomp, eps);
+            else
+#endif
+            k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, b0, L.freq, L.icomp, eps);
         }
 #else
         if (nb && L.ratio == R4) {
@@ -2172,12 +2191,22 @@ struct Engine {
     // the indexer: the lists of the tokens with more than ITOP blocks
     bool picks_blocks(const Layer& L, int i, int p0) const { return L.lists && p0 + sl[(size_t) i].b() > L.ratio * (ITOP + 1) - 1; }
 #ifdef DS41
+#if DS4_V41X
     // from 16384 latents on: the candidate layer names a token's best blocks of 8 in ascending order in K.clist;
     // the later layers (L.cand == 2) only score and top-k those 8*CTB candidates directly (64x less work at 1M, bit-identical)
     void candidates(Card& K, const Layer& L, float* score, int p0, int t0, int n, unsigned* tmp, cudaStream_t s) {
         const int nc = (p0 + t0 + n) / L.ratio;
         if (L.cand == 1 && nc > 8 * CTB) k_cand41<<<n, 1024, 0, s>>>(score, K.ldi, p0, t0, L.ratio, CTB, tmp, K.ldi / 8, K.clist);
     }
+#else
+    // from 16384 latents on: the candidate layer names a token's best blocks of 8, the lists of the layers behind it take from those only
+    void candidates(Card& K, const Layer& L, float* score, int p0, int t0, int n, unsigned* tmp, cudaStream_t s) {
+        const int nc = (p0 + t0 + n) / L.ratio;
+        if (!L.cand || nc <= 8 * CTB) return;
+        if (L.cand == 1) k_cand41<<<n, 1024, 0, s>>>(score, K.ldi, p0, t0, L.ratio, CTB, tmp, K.ldi / 8, K.cbits, cwords());
+        else k_mask41<<<dim3((nc + 2047) / 2048, n), 256, 0, s>>>(score, K.ldi, p0, t0, L.ratio, CTB, K.cbits, cwords());
+    }
+#endif
 #endif
     void pf_lists(Card& K, int il, int i, int p0) {
         Pf& P = K.pf;
@@ -2197,7 +2226,7 @@ struct Engine {
             k_q<ID, false><<<dim3(IH / 8, n), 256, 0, K.s>>>(K.iq, IH, p0 + t0, L.freq, eps);
             k_rows_half<0><<<n, 256, 0, K.s>>>(K.iq, IH * ID, IH * ID, P.ih, P.is16);
             K.mark("idx: q");
-#ifdef DS41
+#if defined(DS41) && DS4_V41X
             const bool cand2 = L.cand == 2 && nc > 8 * CTB;
             const int m_lim = cand2 ? 8 * CTB : nc;
             const dim3 gr((m_lim + 511) / 512, n);
@@ -2209,16 +2238,18 @@ struct Engine {
                 else k_idx_score41<4, false, false><<<gr, 64, 0, K.s>>>(P.ih, K.iw + (size_t) t0 * IH, L.icomp, nullptr, nullptr, p0, t0, K.ldi, L.ratio, nullptr, 0, K.score);
             }
             candidates(K, L, K.score, p0, t0, n, (unsigned*) P.ey, K.s);
+#elif defined(DS41)
+            k_idx_score41<4><<<dim3((nc + 511) / 512, n), 64, 0, K.s>>>(P.ih, K.iw + (size_t) t0 * IH, L.icomp, p0 + t0, K.ldi, L.ratio, K.score);
+            candidates(K, L, K.score, p0, t0, n, (unsigned*) P.ey, K.s);
 #else
             k_idx_score8<4><<<dim3((nc + 255) / 256, n), 64, 0, K.s>>>(P.ih, P.is16, K.iw + (size_t) t0 * IH, L.icomp, p0 + t0, K.ldi, K.score);
 #endif
             K.mark("idx: scores");
-#ifdef DS41
+#if defined(DS41) && DS4_V41X
             if (cand2) k_topk_cand<<<n, 1024, 0, K.s>>>(K.score, K.ldi, p0, t0, K.list, K.clist, CTB, L.ratio);
-            else k_topk<<<n, 1024, 0, K.s>>>(K.score, K.ldi, p0, t0, K.list, K.cand, L.ratio);
-#else
-            k_topk<<<n, 1024, 0, K.s>>>(K.score, K.ldi, p0, t0, K.list, K.cand, L.ratio);
+            else
 #endif
+            k_topk<<<n, 1024, 0, K.s>>>(K.score, K.ldi, p0, t0, K.list, K.cand, L.ratio);
             if (two) { after(K, P.px); for (int dst = 0; dst < NC; ++dst) if (dst != K.c) send_to(K, dst, K.list + (size_t) t0 * ITOP, cards[dst].list + (size_t) t0 * ITOP, (size_t) n * ITOP * 4); }
             K.mark("idx: top");
         }
@@ -2228,7 +2259,7 @@ struct Engine {
         Pf& P = K.pf;
         Layer& L = K.L[(size_t) il];
         const int t0 = std::max(sl[(size_t) i].a(), lo_[(size_t) il]), n = sl[(size_t) i].b() - t0, pe = p0 + t0 + n, nc = L.ratio ? pe / L.ratio : 0;
-        const Keys Y{P.raw, in_chunk(WIN, p0), L.comp, K.list, L.ratio, listed(L), L.comp_hd, L.comp_vram};
+        const Keys Y{P.raw, in_chunk(WIN, p0), L.comp, K.list, L.ratio, listed(L) DS4_V41X_ARG(L.comp_hd, L.comp_vram)};
         if (i) CK(cudaStreamWaitEvent(K.s, P.ev_f[i - 1], 0));
         if (two) for (int src = 0; src < NC; ++src) if (src != K.c) CK(cudaStreamWaitEvent(K.s, cards[src].pf.ev_q[i], 0));
         K.mark("wait: blocks");
@@ -3367,11 +3398,14 @@ struct Engine {
         dump(K, "qr_norm", il, K.qr, (size_t) T * QR);
         if (const int nb = L.cr ? (p0 + T) / L.cr - p0 / L.cr : 0; nb) {   // the latents this window completes
             float *lat = K.ey, *key = lat + (size_t) nb * HD;
-            k_latent41<<<nb, HD, 0, K.s>>>(L.ck, L.cs, A.rc, L.cr, p0, L.cn, L.freq, L.comp, L.comp_hd, L.comp_vram, lat, eps);
+            k_latent41<<<nb, HD, 0, K.s>>>(L.ck, L.cs, A.rc, L.cr, p0, L.cn, L.freq, L.comp DS4_V41X_ARG(L.comp_hd, L.comp_vram), lat, eps);
             dump(K, "comp_latent", il, lat, (size_t) nb * HD);
             k_mvf<256><<<dim3(ID, nb), 256, 0, K.s>>>(L.ik41, HD, lat, HD, key, ID);
+#if DS4_V41X
             if (L.icomp_q8) k_ikey41_q8<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, p0 / L.cr, L.freq, L.icomp_q8, L.icomp_s, eps);
-            else k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, p0 / L.cr, L.freq, L.icomp, eps);
+            else
+#endif
+            k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, p0 / L.cr, L.freq, L.icomp, eps);
         }
         K.mark("att: rows, compress");
 #else
@@ -3401,7 +3435,7 @@ struct Engine {
             k_q<ID, false><<<dim3(IH / 8, T), 256, 0, s2>>>(K.iq, IH, p0, L.freq, eps);
             k_mvf<256><<<dim3(IH, T), 256, 0, s2>>>(L.iproj, N, K.x, N, K.iw, IH);
             if (!overlap) K.mark("idx: q");
-#ifdef DS41
+#if defined(DS41) && DS4_V41X
             const bool cand2 = L.cand == 2 && nc > 8 * CTB;
             if (cand2) {
                 const dim3 gr((8 * CTB + 127) / 128, T);
@@ -3421,6 +3455,9 @@ struct Engine {
 #else
             if (nc <= 8192) k_idx_score_w<<<dim3(SMS, T), 32 * HGN, 0, s2>>>(K.iq, K.iw, L.icomp, p0, 0, K.ldi, K.score, L.ratio);
             else k_idx_score<<<dim3((nc + 127) / 128, T), 128, 0, s2>>>(K.iq, K.iw, L.icomp, p0, 0, K.ldi, K.score, L.ratio);
+#ifdef DS41
+            candidates(K, L, K.score, p0, 0, T, (unsigned*) K.ey, s2);
+#endif
             if (!overlap) K.mark("idx: scores");
             k_topk<<<T, 1024, 0, s2>>>(K.score, K.ldi, p0, 0, K.list, K.cand, L.ratio);
 #endif
@@ -3431,7 +3468,7 @@ struct Engine {
         k_qw<<<dim3(NHC, T), HD / 4, 0, K.s>>>(K.q, NHC, p0, L.freq, eps);
         K.mark("att: q rope");
         if (ix) joined(K);
-        Keys Y{L.raw, A.rk, L.comp, K.list, L.ratio, listed(L), L.comp_hd, L.comp_vram};
+        Keys Y{L.raw, A.rk, L.comp, K.list, L.ratio, listed(L) DS4_V41X_ARG(L.comp_hd, L.comp_vram)};
 #ifdef DS41
         if (il >= NM) Y.lo = dlo, Y.end = p0 + T - 1, Y.most = WIN + T;   // (the WIN positions before the block, and the block)
         const int nk = std::min(p0 + T - Y.lo, Y.most) + (listed(L) ? std::min(nc, ITOP) : nc);

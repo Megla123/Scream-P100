@@ -5,6 +5,19 @@
 #pragma once
 #include <cuda_fp16.h>
 #include "../../scripts/kepler_fp16_compat.cuh"
+// Three things of V4.1 are compiled into the builds for cards before Pascal only (the Tesla K80's 12 GB): compressed rows in RAM (DS4_KV_HOST), int8 index keys (DS4_KI_Q8),
+// and a list of the candidates, so that the later layers score those alone. Every other card keeps the kernels it was measured with; -DDS4_V41X=1 brings them in there too
+#ifndef DS4_ARCH
+#define DS4_ARCH 60
+#endif
+#ifndef DS4_V41X
+#define DS4_V41X (DS4_ARCH < 53)
+#endif
+#if DS4_V41X
+#define DS4_V41X_ARG(...) , __VA_ARGS__
+#else
+#define DS4_V41X_ARG(...)
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -1067,6 +1080,7 @@ __global__ void __launch_bounds__(32 * HGN) k_idx_score_w(const float* __restric
         score[(size_t) t * ld + b] = a;
     }
 }
+#if DS4_V41X
 // the same scores with INT8+F32 indexer keys and/or sparse candidate blocks (V4.1 L.cand == 2): grid ((m_lim + 127) / 128, T)
 template <bool Q8, bool CAND>
 __global__ void __launch_bounds__(128) k_idx_score_ex(const float* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ Ki,
@@ -1170,6 +1184,7 @@ __global__ void __launch_bounds__(32 * HGN) k_idx_score_w_q8(const float* __rest
         score[(size_t) t * ld + b] = a;
     }
 }
+#endif
 __device__ __forceinline__ unsigned fkey(float f) {   // order-preserving: larger float, larger key
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -1330,6 +1345,7 @@ __global__ void __launch_bounds__(1024) k_topk(const float* __restrict__ score, 
     tk_select_list([ck](int i) { return ck[i]; }, [cp](int i) { return cp[i]; }, base, out);
 }
 
+#if DS4_V41X
 __global__ void __launch_bounds__(1024) k_topk_cand(const float* __restrict__ score, int ld, int p0, int t0, int* __restrict__ list,
                                                     const int* __restrict__ clist, int CB, int ratio = R4) {
     const int qi = blockIdx.x, tok = t0 + qi, n = (p0 + tok + 1) / ratio;
@@ -1343,6 +1359,7 @@ __global__ void __launch_bounds__(1024) k_topk_cand(const float* __restrict__ sc
         tk_select_list([sc](int m) { return fkey(sc[m]); }, [cl](int m) { return __ldg(cl + (m >> 3)) * 8 + (m & 7); }, 8 * CB, out);
     }
 }
+#endif
 // ------------------------------------------------------------------ attention of a token's 32 heads over its keys: the raw window (at most 128
 // positions, the oldest first), then its compressed blocks (all, or its list). One K = V row serves every head, so the scores
 // and the sums are two small matrix products. S: [t][32 heads][ldS]
@@ -1352,8 +1369,10 @@ struct Keys {
     const __half* comp;
     const int* list;   // [t][ITOP], used by tokens with more than ITOP blocks when lid
     int ratio, lid;
-    const __half* comp_h = nullptr;   // optional mapped host-RAM tier for comp rows >= comp_vram
+#if DS4_V41X
+    const __half* comp_h = nullptr;   // DS4_KV_HOST: the compressed rows from comp_vram on, in RAM
     int comp_vram = 0x7fffffff;
+#endif
 #ifdef DS41
     int lo = 0, end = -1, most = WIN;   // the drafter: its first row that holds something; its last one, which every token of a block sees; the rows a token sees
     __device__ __forceinline__ int last(int p) const { return end >= 0 ? end : p; }
@@ -1363,7 +1382,7 @@ struct Keys {
     __device__ __forceinline__ int nraw(int p) const { return min(p + 1, WIN); }
 #endif
     __device__ __forceinline__ const __half* comp_row(int i) const {
-#ifdef DS41
+#if defined(DS41) && DS4_V41X
         return i < comp_vram ? comp + (size_t) i * HD : comp_h + (size_t) (i - comp_vram) * HD;
 #else
         return comp + (size_t) i * HD;

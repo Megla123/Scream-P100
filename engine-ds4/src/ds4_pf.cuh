@@ -1063,17 +1063,20 @@ __global__ void __launch_bounds__(128 * WK) k_att_sm(const uint32_t* __restrict_
         r[i] = k < nk ? (const uint4*) K.row(p, t, k) + (u & 3) : nullptr;
     }
     const uint32_t* qt = q + (size_t) blockIdx.y * (NHC * HD / 2);
+#if DS4_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
     float sum[8][LK];
-#if !DS4_P5000 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
+#else
     __half2 acc[8][LK];
+    float sum[8][LK];
 #endif
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
         for (int j = 0; j < LK; ++j) {
+#if DS4_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
             sum[h][j] = 0.f;
-#if !DS4_P5000 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
-            acc[h][j] = as_h2(0u);
+#else
+            acc[h][j] = as_h2(0u), sum[h][j] = 0.f;
 #endif
         }
     const int kc = (wk * 32 + lane) * LK;
