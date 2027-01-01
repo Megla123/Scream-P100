@@ -9,8 +9,25 @@ from oq import dequant_oq, dequant_packed_bytes, deduce_bits
 
 
 class Config:
+    # Raw JSON key -> cap. Checked FIRST, before any arithmetic, list
+    # multiplication (["moe"] * layers), or derived-size computation.
+    _RAW_CAPS = {"hidden_size": 1_000_000, "num_hidden_layers": 4096,
+                 "vocab_size": 10_000_000, "num_attention_heads": 65536,
+                 "num_key_value_heads": 65536, "head_dim": 1_000_000,
+                 "mamba_num_heads": 1_000_000, "mamba_head_dim": 1_000_000,
+                 "ssm_state_size": 1_000_000, "conv_kernel": 1024,
+                 "chunk_size": 1_000_000, "n_groups": 1_000_000,
+                 "moe_intermediate_size": 100_000_000,
+                 "moe_shared_expert_intermediate_size": 100_000_000,
+                 "n_routed_experts": 1_000_000, "num_experts_per_tok": 1_000_000}
+
     def __init__(self, d):
         self.d = d
+        for k, cap in self._RAW_CAPS.items():
+            if k in d:
+                v = d[k]
+                if not isinstance(v, int) or isinstance(v, bool) or not (0 < v <= cap):
+                    raise ValueError(f"config {k}={v!r} out of range (1..{cap})")
         self.hidden = d["hidden_size"]
         self.layers = d["num_hidden_layers"]
         self.vocab = d["vocab_size"]
@@ -63,6 +80,29 @@ class Config:
             raise ValueError("config n_groups must divide mamba_heads")
         if self.topk > self.n_experts:
             raise ValueError("config topk exceeds n_experts")
+        # Cap the products that actually drive allocations (per-field caps
+        # alone allow e.g. 10^6 x 10^6).
+        if self.d_inner > 10_000_000 or self.conv_dim > 10_000_000:
+            raise ValueError("config mamba dims product too large")
+        if self.heads * self.head_dim > 10_000_000:
+            raise ValueError("config attention dims product too large")
+        if self.layers * self.d_inner > 1_000_000_000:
+            raise ValueError("config layers*mamba product too large")
+
+
+def _u32_bits(w, s, b, name):
+    """Mirror of _u8_bits for U32-packed triples: bits exactly {4,8} and
+    packed width == cols*bits/32."""
+    if s.ndim == 0 or b.shape != s.shape or w.shape[:-1] != s.shape[:-1]:
+        raise ValueError(f"{name}: scales/biases/packed row shapes disagree")
+    cols = s.shape[-1] * 64
+    pw = w.shape[-1]
+    if cols <= 0 or pw <= 0 or (pw * 32) % cols:
+        raise ValueError(f"{name}: packed width {pw} is not a whole number of codes for {cols} cols")
+    bits = pw * 32 // cols
+    if bits not in (4, 8) or pw != cols * bits // 32:
+        raise ValueError(f"{name}: invalid U32 bit width {bits} (packed {pw}, cols {cols})")
+    return bits
 
 
 def _u8_bits(w, s, b, name):
@@ -109,6 +149,7 @@ class Weights:
             b = self.ckpt.raw(name + ".biases")
             cols = s.shape[-1] * 64
             if w.dtype == np.dtype("<u4"):
+                _u32_bits(w, s, b, name)
                 arr = dequant_oq(w, s, b)
             elif w.dtype == np.uint8:
                 bits = _u8_bits(w, s, b, name)
@@ -151,6 +192,7 @@ class Weights:
         b = self.ckpt.raw(name + ".biases")[e]
         cols = s.shape[-1] * 64
         if w.dtype == np.dtype("<u4"):
+            _u32_bits(w, s, b, name)
             return dequant_oq(w, s, b)
         bits = _u8_bits(w, s, b, name)
         return dequant_packed_bytes(w, s, b, bits=bits)

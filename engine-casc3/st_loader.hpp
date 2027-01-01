@@ -115,14 +115,20 @@ inline Json parse_json(const char* data, size_t n) {
     return ps.value();
 }
 inline Json parse_json_file(const std::string& path) {
+    // Fail-closed: callers treat this as the (required) config file, so an
+    // unreadable/malformed file must never fall back to built-in defaults.
+    auto fail = [&](const char* why) -> Json {
+        std::fprintf(stderr, "st: cannot read %s: %s\n", path.c_str(), why);
+        std::exit(1);
+    };
     FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return Json();
-    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return Json(); }
+    if (!f) fail("open failed");
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); fail("seek failed"); }
     long n = std::ftell(f);
-    if (n < 0 || n > (1L << 31)) { std::fclose(f); return Json(); }
-    if (std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); return Json(); }
+    if (n < 0 || n > (1L << 31)) { std::fclose(f); fail("bad file size"); }
+    if (std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); fail("seek failed"); }
     std::string buf((size_t)n, 0);
-    if (n > 0 && std::fread(&buf[0], 1, (size_t)n, f) != (size_t)n) { std::fclose(f); return Json(); }
+    if (n > 0 && std::fread(&buf[0], 1, (size_t)n, f) != (size_t)n) { std::fclose(f); fail("short read"); }
     std::fclose(f);
     return parse_json(buf.data(), buf.size());
 }
@@ -215,10 +221,20 @@ struct Store {
             if (shp->a.size() > 16) bad("rank > 16");
             __int128 numel = 1;
             for (auto& d : shp->a) {
-                if (d.type != Json::Num || d.num < 0 || d.num != (double)(long long)d.num)
+                // Check range BEFORE any (long long) cast: d.num >= 2^63
+                // would make the cast undefined. A valid dim cannot exceed
+                // the file size (dtype_size >= 1, extent <= filesize).
+                if (d.type != Json::Num || d.num < 0 || d.num >= 9.223372036854776e18)
                     bad("invalid shape dim");
-                t.shape.push_back((int64_t)d.num);
-                numel *= (long long)d.num;
+                long long dim = (long long)d.num;
+                if (d.num != (double)dim) bad("non-integral shape dim");
+                if (dim == 0) bad("zero shape dim");
+                if (dim > (long long)sb.st_size) bad("shape dim exceeds file size");
+                t.shape.push_back((int64_t)dim);
+                // Bail before multiplying so numel can never overflow
+                // __int128 (and in practice stays <= filesize).
+                if (numel > (__int128)sb.st_size / dim) bad("numel exceeds file size");
+                numel *= dim;
             }
             if (off->a[0].num < 0 || off->a[1].num < 0 ||
                 off->a[0].num != (double)(long long)off->a[0].num ||

@@ -162,9 +162,15 @@ struct Engine {
     void load(const std::string& dir) {
         store.load_dir(dir);
         cfg = st::parse_json_file(dir + "/config.json");
+        if (cfg.type != st::Json::Obj) {
+            std::fprintf(stderr, "casc3: %s/config.json is not a JSON object\n", dir.c_str());
+            std::exit(1);
+        }
         auto gi = [&](const char* k, int d) -> int {
             const st::Json* j = cfg.get(k);
-            return j ? (int)j->i64(d) : d;
+            if (!j || j->type != st::Json::Num) return d;
+            if (j->num > 4.0e9 || j->num < -4.0e9) return -1;  // rejected by _validate below
+            return (int)(long long)j->num;
         };
         H = gi("hidden_size", H);
         LAYERS = gi("num_hidden_layers", LAYERS);
@@ -183,6 +189,35 @@ struct Engine {
         eps = (float)(cfg.get("layer_norm_epsilon") ? cfg.get("layer_norm_epsilon")->f64(1e-5) : 1e-5);
         const st::Json* rs = cfg.get("routed_scaling_factor");
         routed_scaling = rs ? (float)rs->f64(1.0) : 1.0f;
+        // Validate config dims (positive, bounded, divisible, product caps)
+        // before any product/allocation below -- mirrors Python _validate.
+        {
+            auto badcfg = [&](const char* what, long long v) {
+                std::fprintf(stderr, "casc3: invalid config %s=%lld\n", what, v);
+                std::exit(1);
+            };
+            struct { const char* name; int* p; int cap; } dims[] = {
+                {"hidden_size", &H, 1000000}, {"num_hidden_layers", &LAYERS, 4096},
+                {"vocab_size", &VOCAB, 10000000}, {"num_attention_heads", &HEADS, 65536},
+                {"num_key_value_heads", &KVH, 65536}, {"head_dim", &HD, 1000000},
+                {"mamba_num_heads", &MH, 1000000}, {"mamba_head_dim", &MHD, 1000000},
+                {"ssm_state_size", &NSTATE, 1000000}, {"n_groups", &NGROUP, 1000000},
+                {"moe_intermediate_size", &EPSI, 100000000},
+                {"moe_shared_expert_intermediate_size", &SHI, 100000000},
+                {"n_routed_experts", &NEXP, 1000000}, {"num_experts_per_tok", &TOPK, 1000000},
+            };
+            for (auto& d : dims)
+                if (*d.p <= 0 || *d.p > d.cap) badcfg(d.name, *d.p);
+            if (H % HEADS || HEADS % KVH) badcfg("heads divisibility", HEADS);
+            if (MH % NGROUP) badcfg("n_groups divisibility", NGROUP);
+            if (TOPK > NEXP) badcfg("num_experts_per_tok", TOPK);
+            if ((long long)HEADS * HD > 10000000LL) badcfg("heads*head_dim", (long long)HEADS * HD);
+            if ((long long)MH * MHD > 10000000LL ||
+                (long long)MH * MHD + 2LL * NGROUP * NSTATE > 10000000LL)
+                badcfg("mamba dims product", (long long)MH * MHD);
+            if ((long long)LAYERS * MH * MHD > 1000000000LL)
+                badcfg("layers*mamba product", (long long)LAYERS * MH * MHD);
+        }
         DIN = MH * MHD;
         CONVD = DIN + 2 * NGROUP * NSTATE;
         std::string pat;
