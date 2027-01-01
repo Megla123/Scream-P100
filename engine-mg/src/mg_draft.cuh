@@ -14,6 +14,19 @@ struct Drafter {
         float *an, *fn, *qn, *kn, *ab, *fb;
         __half *K, *V;                                               // [D2KV][D2RING][HD]
     };
+    struct D2InjParam {
+        int pos0;
+        unsigned jk0;
+        unsigned mk0;
+        unsigned pad;
+    };
+    struct D2BlkParam {
+        int P;
+        unsigned jk0;
+        unsigned mk0;
+        unsigned pad;
+        At1GraphDyn at1;
+    };
     struct Dev {
         Lay L[D2L];
         Mat fc, kv;                                                  // kv: every layer's k and v rows (the context's rows go into all layers at once)
@@ -25,6 +38,10 @@ struct Drafter {
         float *x, *xn, *cx, *dyn, *dynp, *qkv, *ap, *o, *gu, *logits, *half, *kvb, *tv1, *tv, *gate, *gatep;
         int *ti1, *ti;
         __half* ff;                                                  // a read chunk's piece
+        D2InjParam *ddp_inj = nullptr, *hdp_inj = nullptr;
+        D2BlkParam *ddp_blk = nullptr, *hdp_blk = nullptr;
+        cudaGraphExec_t g_inj[WMAX + 1] = {};
+        cudaGraphExec_t g_blk[WMAX + 1] = {};
     } D[NC];
     // 30 Dec: the block through the windows' kernels (Engine::nw; MG_D2_NW=0: its launches of 21-22 Dec)
     const bool nw = E.nw && !(env("MG_D2_NW") && std::atoi(env("MG_D2_NW")) == 0);
@@ -192,6 +209,14 @@ struct Drafter {
         K.wfeat = falloc(K, W * D2FC), K.rfeat = halloc(K, (size_t) M.tmax * D2FC);
         CK(cudaHostAlloc((void**) &htv[c], W * D2TS * D2K * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc((void**) &hti[c], W * D2TS * D2K * 4, cudaHostAllocPortable));
+        if (nw && E.wgraph_ok()) {
+            d.ddp_inj = (D2InjParam*) dalloc(K, sizeof(D2InjParam));
+            d.ddp_blk = (D2BlkParam*) dalloc(K, sizeof(D2BlkParam));
+            CK(cudaHostAlloc((void**) &d.hdp_inj, sizeof(D2InjParam), cudaHostAllocPortable));
+            CK(cudaHostAlloc((void**) &d.hdp_blk, sizeof(D2BlkParam), cudaHostAllocPortable));
+            std::memset(d.hdp_inj, 0, sizeof(D2InjParam));
+            std::memset(d.hdp_blk, 0, sizeof(D2BlkParam));
+        }
         std::fprintf(stderr, "mg: drafter: card %d: %.2f GiB\n", c, (K.vram - v0) / 1073741824.0);
     }
     static constexpr int PIECE = 256;   // rows of a read chunk's features at a time
@@ -222,14 +247,15 @@ struct Drafter {
         };
     }
     // ---- the context
-    void kv_of(Card& K, Dev& d, int pos0, int n) {   // n rows into every layer's rings: from the vector in K.lx (a window's), or a read's piece in K.xa16
+    void kv_of(Card& K, Dev& d, int pos0, int n, const int* dpos = nullptr) {   // n rows into every layer's rings: from the vector in K.lx (a window's), or a read's piece in K.xa16
         const dim3 g(D2KV, n, D2L);
         if (n > WMAX) {
             gemm_q4k(d.kv.d, d.kv.rows, d.kv.nb, K.xa16, n, d.kvb, KV5, K.st, d.kv.compact);
             k_d2_heads<1><<<g, HD, 0, K.st>>>(d.kvb, KV5, 0, nullptr, d.kns, pos0, THETA, d.Ks, d.Vs);
         } else if (nw) {
             E.lw_T(K, Engine::QKV, d.kv, K.lx, n, d.kvb, KV5);
-            k_d2_heads<LWP><<<g, HD, 0, K.st>>>(d.kvb, KV5, 0, nullptr, d.kns, pos0, THETA, d.Ks, d.Vs, (size_t) n * KV5);
+            if (dpos) k_d2_heads<LWP><<<g, HD, 0, K.st>>>(d.kvb, KV5, 0, nullptr, d.kns, dpos, THETA, d.Ks, d.Vs, (size_t) n * KV5);
+            else k_d2_heads<LWP><<<g, HD, 0, K.st>>>(d.kvb, KV5, 0, nullptr, d.kns, pos0, THETA, d.Ks, d.Vs, (size_t) n * KV5);
         } else {
             E.lr_T(K, Engine::D2KVK, d.kv, K.lx, n, d.kvb, KV5);
             k_d2_heads<SG_D2KV><<<g, HD, 0, K.st>>>(d.kvb, KV5, 0, nullptr, d.kns, pos0, THETA, d.Ks, d.Vs, (size_t) n * KV5);
@@ -244,23 +270,52 @@ struct Drafter {
         else if (E.xw == 2) k_d2_joinp<2, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);
         else k_d2_joinp<1, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);
     }
-    void inject_window(int c, int pos0, int n) {
-        Card& K = M.cards[c];
-        Dev& d = D[c];
+    void inject_window_body(Card& K, Dev& d, int pos0, int n, const D2InjParam* ddp) {
+        if (ddp) CK(cudaMemcpyAsync(d.ddp_inj, d.hdp_inj, sizeof(D2InjParam), cudaMemcpyHostToDevice, K.st));
         k_lrprep<0, D2FC / QK><<<n, 1024, 0, K.st>>>(K.wfeat, D2FC, d.fc.nb, d.lx);
         E.lr_T(K, Engine::D2FCK, d.fc, d.lx, n, d.half, N / 2);
         if (nw) {
-            const unsigned k = K.jk++;
-            if (E.xdma_win && M.p2p)
-                k_d2_fcq<SG_D2FC, false><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv, k, c, d.encn, K.lx, K.meet, K.mk++);
-            else
-                k_d2_fcq<SG_D2FC, true><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv, k, c, d.encn, K.lx, K.meet, K.mk++);
+            if (ddp) {
+                k_d2_fcq<SG_D2FC, true><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv,
+                                                                        &ddp->jk0, 0u, K.c, d.encn, K.lx, K.meet, &ddp->mk0, 0u);
+            } else {
+                const unsigned k = K.jk++;
+                if (E.xdma_win && M.p2p)
+                    k_d2_fcq<SG_D2FC, false><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv, k, K.c, d.encn, K.lx, K.meet, K.mk++);
+                else
+                    k_d2_fcq<SG_D2FC, true><<<dim3(n, LWP), XQT, 0, K.st>>>(d.half, (size_t) n * (N / 2), (uint4*) K.XF.send, (uint4*) K.XF.recv, k, K.c, d.encn, K.lx, K.meet, K.mk++);
+            }
         } else {
-            k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part, E.seg[Engine::D2FCK], (size_t) n * (N / 2));
+            k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, K.c, K.part, E.seg[Engine::D2FCK], (size_t) n * (N / 2));
             joinp<1>(K, n, nullptr, nullptr, d.x, d.encn, d.xn);
             k_lrprep<0><<<n, 1024, 0, K.st>>>(d.xn, N, NBN, K.lx);
         }
-        kv_of(K, d, pos0, n);
+        kv_of(K, d, pos0, n, ddp ? &ddp->pos0 : nullptr);
+    }
+    void inject_window(int c, int pos0, int n) {
+        Card& K = M.cards[c];
+        Dev& d = D[c];
+        if (E.wgraph_ok() && nw && n >= 1 && n <= WMAX) {
+            d.hdp_inj->pos0 = pos0;
+            d.hdp_inj->jk0 = K.jk;
+            d.hdp_inj->mk0 = K.mk;
+            d.hdp_inj->pad = 0;
+            cudaGraphExec_t& exec = d.g_inj[n];
+            if (!exec) {
+                cudaGraph_t g;
+                CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+                inject_window_body(K, d, pos0, n, d.ddp_inj);
+                CK(cudaStreamEndCapture(K.st, &g));
+                CK(cudaGraphInstantiate(&exec, g, 0));
+                CK(cudaGraphUpload(exec, K.st));
+                CK(cudaGraphDestroy(g));
+            }
+            CK(cudaGraphLaunch(exec, K.st));
+            K.jk += 1;
+            K.mk += 1;
+        } else {
+            inject_window_body(K, d, pos0, n, nullptr);
+        }
     }
     // the last read chunk's rows [r0, T) (features in K.rfeat), the chunk at pos0. (A last piece of 1 .. WMAX rows: from K.lx, as a window's)
     void inject_chunk(int c, int pos0, int r0, int T) {
@@ -368,12 +423,21 @@ struct Drafter {
         k_d2_seg<<<cdiv(rows * T, 256), 256, 0, K.st>>>(p, rows, T, y);
     }
     // the same through the windows' kernels of 30 Dec (Engine::nw); the convolutions' projections are split between the cards
-    void convq(Card& K, Dev& d, const uint4* W, const float* b) {
+    void convq(Card& K, Dev& d, const uint4* W, const float* b, const unsigned* djk = nullptr, unsigned off = 0) {
         hmvp(K, W, D2DYN / 2, d.xn, R, d.dynp);
+        if (djk) {
+            k_d2_convq<<<dim3(R, LWP), XQT, 0, K.st>>>(d.xn, d.dynp, R, b, d.dyn, (uint4*) K.XF.send, (uint4*) K.XF.recv, djk, off, K.c, K.lx);
+            return;
+        }
         const unsigned k = K.jk++;
         k_d2_convq<<<dim3(R, LWP), XQT, 0, K.st>>>(d.xn, d.dynp, R, b, d.dyn, (uint4*) K.XF.send, (uint4*) K.XF.recv, k, K.c, K.lx);
     }
-    void joinq(Card& K, Dev& d, const float* b, const float* wn) {
+    void joinq(Card& K, Dev& d, const float* b, const float* wn,
+               const unsigned* djk = nullptr, unsigned off = 0, const unsigned* dmk = nullptr, unsigned moff = 0) {
+        if (djk) {
+            k_d2_joinq<LWP><<<dim3(R, LWP), XQT, 0, K.st>>>(K.part, (size_t) R * N, (uint4*) K.XF.send, (uint4*) K.XF.recv, djk, off, d.dyn, b, d.x, wn, d.xn, K.meet, dmk, moff);
+            return;
+        }
         const unsigned k = K.jk++;
         const unsigned mk = K.mk++;
         if (E.xdma_win && M.p2p) {
@@ -389,23 +453,31 @@ struct Drafter {
         }
         k_d2_joinq<LWP><<<dim3(R, LWP), XQT, 0, K.st>>>(K.part, (size_t) R * N, (uint4*) K.XF.send, (uint4*) K.XF.recv, k, d.dyn, b, d.x, wn, d.xn, K.meet, mk);
     }
-    void block_nw(Card& K, Dev& d, int P) {
-        k_wrot<<<R, 64, 0, K.st>>>(P, THETA, K.rot), K.rotp = M.rope_base == THETA ? P : -1, K.rotn = R;   // (also for the window that begins here)
+    void block_nw_body(Card& K, Dev& d, int P, const D2BlkParam* ddp) {
+        if (ddp) CK(cudaMemcpyAsync(d.ddp_blk, d.hdp_blk, sizeof(D2BlkParam), cudaMemcpyHostToDevice, K.st));
+        CK(cudaMemcpyAsync(d.x, hx, N * 4, cudaMemcpyHostToDevice, K.st));
+        k_d2_mask<<<cdiv((R - 1) * N, 256), 256, 0, K.st>>>(d.maskrow, R, d.x);
+        if (ddp) k_wrot<<<R, 64, 0, K.st>>>(&ddp->P, THETA, K.rot);
+        else k_wrot<<<R, 64, 0, K.st>>>(P, THETA, K.rot), K.rotp = M.rope_base == THETA ? P : -1, K.rotn = R;   // (also for the window that begins here)
         k_rms_t<<<R, 1024, 0, K.st>>>(d.x, d.L[0].an, d.xn, nullptr, N, EPS);
+        const unsigned* const djk = ddp ? &ddp->jk0 : nullptr;
+        const unsigned* const dmk = ddp ? &ddp->mk0 : nullptr;
+        int n_swa = 0, n_g0 = 0, n_g1 = 0;
         for (int il = 0; il < D2L; ++il) {
             Lay& L = d.L[il];
-            convq(K, d, L.pa, L.ab);
+            convq(K, d, L.pa, L.ab, djk, 4u * il);
             E.lw_T(K, Engine::QKV, L.qkv, K.lx, R, d.qkv, D2QKV);
             At1 A{d.qkv, (size_t) R * D2QKV, D2QKV, L.qn, L.kn, (const float4*) K.rot, L.K, L.V, D2RING, P, R, 0, 0, D2WIN, 0, 0, 0, 1.f / sqrtf((float) HD), K.at1p, K.acnt, 0u, K.lx, L.o.nb};
             A.vcol = D2KV * HD, A.hcol = HD, A.hkv = (size_t) D2RING * HD, A.from = inj_lo, A.all = true;
-            at1_launch(A, K.come, K.st);
+            if (ddp) at1_launch_graph(A, true, &ddp->at1, 0, n_swa, n_g0, n_g1, K.st);
+            else at1_launch(A, K.come, K.st);
             E.lw_T(K, Engine::WO, L.o, K.lx, R, K.part, N);
-            joinq(K, d, L.ab + 2 * N, L.fn);
-            convq(K, d, L.pf, L.fb);
+            joinq(K, d, L.ab + 2 * N, L.fn, djk, 4u * il + 1u, dmk, 2u * il);
+            convq(K, d, L.pf, L.fb, djk, 4u * il + 2u);
             E.lw_T(K, Engine::GU, L.gu, K.lx, R, d.gu, 2 * FFC);
             k_silup<LWP><<<dim3(R, LWP), 320, 0, K.st>>>(d.gu, 2 * FFC, (size_t) R * 2 * FFC, L.fd.nb, K.lx);
             E.lw_T(K, Engine::WD, L.fd, K.lx, R, K.part, N);
-            joinq(K, d, L.fb + 2 * N, il + 1 < D2L ? d.L[il + 1].an : d.outn);
+            joinq(K, d, L.fb + 2 * N, il + 1 < D2L ? d.L[il + 1].an : d.outn, djk, 4u * il + 3u, dmk, 2u * il + 1u);
         }
         // the head's values stay in their column parts (the window's logits buffer: nobody reads the last window's any more), the first pass of the top-16; the host merges its lists
         const int n = R - 1;
@@ -417,7 +489,79 @@ struct Drafter {
         CK(cudaMemcpyAsync(hti[K.c], d.ti1, (size_t) n * D2TS * D2K * 4, cudaMemcpyDeviceToHost, K.st));
         hmv(K, d.sel, D2R / 2, hid, R, d.gatep, d.gate);   // (half of the gate's rows a card; R rows, one of them for nothing: the kernel of this block's size is near the SMs)
         CK(cudaMemcpyAsync(hgate + (size_t) K.c * WMAX * D2R / 2, d.gate, (size_t) n * D2R / 2 * 4, cudaMemcpyDeviceToHost, K.st));
+    }
+    void block_nw(Card& K, Dev& d, int P) {
+        const int lo = std::max({P - (D2WIN - 1), inj_lo, 0}), zb = lo / 160, S = (P + R - 1) / 160 - zb + 1;
+        if (E.wgraph_ok() && S <= AMS && R >= 2 && R <= WMAX) {
+            d.hdp_blk->P = P;
+            d.hdp_blk->jk0 = K.jk;
+            d.hdp_blk->mk0 = K.mk;
+            d.hdp_blk->pad = 0;
+            d.hdp_blk->at1 = At1GraphDyn{P, inj_lo, zb, S, 0, 0, 0, 0, 1, K.come};
+            cudaGraphExec_t& exec = d.g_blk[R];
+            if (!exec) {
+                cudaGraph_t g;
+                CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+                block_nw_body(K, d, P, d.ddp_blk);
+                CK(cudaStreamEndCapture(K.st, &g));
+                CK(cudaGraphInstantiate(&exec, g, 0));
+                CK(cudaGraphUpload(exec, K.st));
+                CK(cudaGraphDestroy(g));
+            }
+            CK(cudaGraphLaunch(exec, K.st));
+            K.jk += 4 * D2L;
+            K.mk += 2 * D2L;
+            K.come += (unsigned) (D2L * S);
+            K.rotp = M.rope_base == THETA ? P : -1, K.rotn = R;
+        } else {
+            block_nw_body(K, d, P, nullptr);
+        }
         CK(cudaPeekAtLastError());
+    }
+    void precapture_graphs() {
+        if (!E.wgraph_ok() || !nw) return;
+        const double t0 = now_s();
+        g_pool.both([&](int c) {
+            Card& K = M.cards[c];
+            Dev& d = D[c];
+            CK(cudaSetDevice(c));
+            for (int n = 1; n <= WMAX; ++n) {
+                cudaGraphExec_t& exec = d.g_inj[n];
+                if (exec) continue;
+                cudaGraph_t g;
+                CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+                inject_window_body(K, d, 0, n, d.ddp_inj);
+                CK(cudaStreamEndCapture(K.st, &g));
+                CK(cudaGraphInstantiate(&exec, g, 0));
+                CK(cudaGraphUpload(exec, K.st));
+                CK(cudaGraphDestroy(g));
+            }
+            CK(cudaStreamSynchronize(K.st));
+        });
+        const int saved_R = R;
+        const int rs[2] = {own_rows ? 4 : R, own_rows ? 8 : R};
+        const int nr = own_rows ? 2 : 1;
+        for (int ri = 0; ri < nr; ++ri) {
+            R = rs[ri];
+            if (R < 2 || R > WMAX) continue;
+            g_pool.both([&](int c) {
+                Card& K = M.cards[c];
+                Dev& d = D[c];
+                CK(cudaSetDevice(c));
+                cudaGraphExec_t& exec = d.g_blk[R];
+                if (exec) return;
+                cudaGraph_t g;
+                CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+                block_nw_body(K, d, 0, d.ddp_blk);
+                CK(cudaStreamEndCapture(K.st, &g));
+                CK(cudaGraphInstantiate(&exec, g, 0));
+                CK(cudaGraphUpload(exec, K.st));
+                CK(cudaGraphDestroy(g));
+                CK(cudaStreamSynchronize(K.st));
+            });
+        }
+        R = saved_R;
+        std::fprintf(stderr, "mg: pre-captured drafter CUDA graphs in %.0f ms\n", (now_s() - t0) * 1e3);
     }
     // row e's 16 best of the cards' lists (each sorted: values descending, ties: the smaller id first)
     void merge16(int e, float* u, int* id) const {
@@ -437,9 +581,9 @@ struct Drafter {
     void block(int c, int P) {
         Card& K = M.cards[c];
         Dev& d = D[c];
+        if (nw) return block_nw(K, d, P);
         CK(cudaMemcpyAsync(d.x, hx, N * 4, cudaMemcpyHostToDevice, K.st));
         k_d2_mask<<<cdiv((R - 1) * N, 256), 256, 0, K.st>>>(d.maskrow, R, d.x);
-        if (nw) return block_nw(K, d, P);
         const int lo = std::max({P - (D2WIN - 1), inj_lo, 0}), zb = lo / WT, S = (P + R - 1) / WT - zb + 1;
         const dim3 ag(S, 8);
         const float scale = 1.f / sqrtf((float) HD);
