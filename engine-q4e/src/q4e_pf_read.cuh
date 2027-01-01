@@ -1941,9 +1941,10 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
 #endif
 #ifdef Q4E_G3
     if (const char* e = std::getenv("Q4E_PF_RD")) g_rd = std::atoi(e) & RD_ALL;
-    else   // checked with UD-Q4_K_XL's expert types: a model with others (UD-Q3_K_XL, UD-Q5_K_XL) keeps the read from before (Q4E_PF_RD=63 to try it there)
+    else   // checked with UD-Q4_K_XL's expert types, and Q4_K for down (stomym, Agnes 3.1 Flash's Q4_K_M on two P100: the same bits in 61 prompts of up to 38,000 tokens, read 13 %
+           // faster; #148): a model with others (UD-Q3_K_XL, UD-Q5_K_XL) keeps the read from before (Q4E_PF_RD=63 to try it there)
         for (const Layer& L : en.k[0].L)
-            if ((L.gu_type != T_Q4_K && L.gu_type != T_Q5_K) || (L.d_type != T_Q5_K && L.d_type != T_Q6_K && L.d_type != T_Q6_KX)) g_rd = 0;
+            if ((L.gu_type != T_Q4_K && L.gu_type != T_Q5_K) || (L.d_type != T_Q4_K && L.d_type != T_Q5_K && L.d_type != T_Q6_K && L.d_type != T_Q6_KX)) g_rd = 0;
     if (const char* e = std::getenv("Q4E_PF_OWN")) g_own = std::max(10, std::min(90, std::atoi(e)));
     if (const char* e = std::getenv("Q4E_PF_KNOBS")) set_knobs(e);   // (Q4E_PF_SWEEP's form)
     if (g_rd != RD_ALL) std::fprintf(stderr, "q4e: Q4E_PF_RD=%d of %d: which of the read's shapes of 1 Jan 2027 are on (the same bits)\n", g_rd, RD_ALL);

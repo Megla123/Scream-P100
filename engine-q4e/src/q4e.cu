@@ -464,8 +464,25 @@ void q8_0_row(const uint8_t* row, int n, float* y) {
         for (int l = 0; l < 32; ++l) y[32 * b + l] = d * (float) (int8_t) row[34 * b + 2 + l];
     }
 }
+// Q4_0 (as ggml's dequantize_row_q4_0): the PLE table of some Agnes 3.1 Flash files (1 Jan 2027, stomym, #148)
+void q4_0_row(const uint8_t* row, int n, float* y) {
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t* p = row + 18 * b;
+        const float d = h2f_host(p);
+        for (int j = 0; j < 16; ++j) {
+            y[32 * b + j] = d * (float) ((p[2 + j] & 0x0F) - 8);
+            y[32 * b + j + 16] = d * (float) ((p[2 + j] >> 4) - 8);
+        }
+    }
+}
+// what table_row reads: blocks of 32, and K-quants in whole blocks of 256 (a row of PLE's 128 values has none: deq_k_row would write nothing)
+bool table_ok(int type, int n) {
+    if (type == T_IQ4_NL || type == (int) G_Q4_0 || type == (int) G_Q5_0 || type == (int) G_Q5_1 || type == T_Q8_0) return n % 32 == 0;
+    return (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K) && n % 256 == 0;
+}
 void table_row(int type, const uint8_t* row, int n, float* y) {
     if (type == T_IQ4_NL) iq4nl_row(row, n, y);
+    else if (type == (int) G_Q4_0) q4_0_row(row, n, y);
     else if (type == (int) G_Q5_0) q5_0_row(row, n, y);
     else if (type == (int) G_Q5_1) q5_1_row(row, n, y);
     else if (type == T_Q8_0) q8_0_row(row, n, y);
@@ -2146,6 +2163,10 @@ struct Engine {
     explicit Engine(const std::string& path) : g(path) {
         tok_embd = &g.t("token_embd.weight");
         ple_tab = &g.t("per_layer_token_embd.weight");
+        for (const GTensor* t : {tok_embd, ple_tab})
+            if (!table_ok((int) t->type, (int) t->ne[0]))
+                throw std::runtime_error("q4e: " + t->name + " is of a type this engine does not read (ggml type " + std::to_string((int) t->type) + ", " + std::to_string(t->ne[0]) +
+                                         " values a row): it reads Q4_0, Q5_0, Q5_1, Q8_0 and IQ4_NL, and Q4_K, Q5_K and Q6_K in rows of whole 256s");
         tok_data = tok_embd->data;
         ple_data = ple_tab->data;
         if (const char* tr = std::getenv("Q4E_TABLES_RAM"); !tr || std::string(tr) != "0") {   // Q4E_TABLES_RAM=0: read the mapping
