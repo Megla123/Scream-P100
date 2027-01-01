@@ -11,7 +11,7 @@ is the one that conversation gets alone, bit for bit. Since 30 Dec 2026 it write
 [404 Engine](https://github.com/junkgpulab/404-engine)**, themselves made from this engine ([more, and our thanks](#the-writing-kernels-of-404-engine-30-dec-2026)),
 and since 1 Jan 2027 with a few of ours beside them: 244 tok/s for a fresh answer, 324 for new code and 420 / 426 for a file edited, at 125 W a
 card; it reads a 39k prompt at 2,173 ([what is new](#faster-again-reading-and-writing-1-jan-2027)). As a test
-build it also runs on two Quadro P5000 16 GB ([below](#two-quadro-p5000-16-gb)).
+build it also runs on two Quadro P5000 16 GB ([below](#two-quadro-p5000-16-gb)) and two Tesla V100 32 GB ([below](#two-tesla-v100-32-gb)).
 
 q4e is our own engine, and it runs on **[Strata](https://github.com/Niko1221/Strata)'s server** (v0.2.9, taught Qwen4 by
 `engine-q35/serve_qwen4.py`) over Strata's engine line protocol. Thanks to that, the OpenAI and Anthropic APIs, tool calls, streaming, reasoning efforts and pictures are the same as with
@@ -699,6 +699,64 @@ the unchanged window kernels the f32 read is at least as close as the release's 
 6 of 9 greedy sequences the same, against 0.010 / 0.10 and 5 of 9 for the f16 chunk path. The windows and decode graphs are
 the P100's kernels and bits.
 
+## Two Tesla V100 32 GB
+
+> ⚠️ **Test build, a contributor's run**: measured on two Tesla V100 PCIe 32 GB (Volta GV100, `sm_70`, 80 SMs, one
+> V100-PCIE-32GB on PCIe Gen3 x4 and one PG500-216 on Gen3 x16, **no P2P** — exchanges through host memory), 150 W a
+> card, Driver 580.196.07, CUDA 12.9, 46 GiB RAM, `UD-Q4_K_M`. The P100 build (`sm_60`) is unchanged.
+
+The same sources build for two **Tesla V100 32 GB** (`sm_70`, 80 SMs, 900 GB/s HBM2, Volta Tensor Cores) with `--v100`
+into `build-v100/`. Everything V100-specific sits behind `#if defined(Q4E_V100) && Q4E_V100`, leaving the P100 `sm_60`
+build byte for byte identical:
+
+- **Volta Tensor Core prompt path (`engine-q4e/src/q4e_v100.cuh`, `Q4E_V100_TC=1`).** Uses native `sm_70` `HMMA.884`
+  Tensor Core GEMMs (FP16 inputs with FP32 accumulation) for the chunked prompt reader's dense projections, hyper-connection
+  up/mix, and MoE experts, plus a WMMA (`nvcuda::wmma`) indexer for QSA block scoring. `Q4E_V100_TC=0` falls back to the
+  P100's FP16 prompt kernels on `sm_70`.
+- **Volta L1-bypass coherence (`engine-q4e/src/q4e_meet.cuh`).** Volta's write-back L1 cache hides plain inter-block and
+  P2P stores from polling SMs that Pascal's write-through L1 exposed. On V100, `Q4E_MEET` defaults to `1` (`__threadfence()`
+  in `grid_meet`) and the 404 Engine's inter-block/P2P handoffs and `XNONE`/`XNIL` resets use `st.global.cg` / `st.global.wt`
+  and `__ldcg` via helpers that compile to plain stores/loads on Pascal.
+- **No-P2P fused decode (`solo` + `mix5` + `leapin` + `leaprt` + `leapmoe` + `leapflow`).** On V100 without P2P, `k_w_mix5`
+  and `k_moe_x` run cleanly over the host-memory exchange path, keeping all 404 Engine writing wins available even on
+  PCIe-only boards without peer access.
+- **32 GB K/V headroom.** With 32 GB per card, `profile/qwen4-35b-q4e-v100-32g.template.json` fits 512k context on slot 0
+  plus three 160k extra slots (`163840,163840,163840`) card-resident alongside 4096-token read chunks.
+
+```bash
+bash engine-q4e/build.sh --v100                                                      # build-v100/q4e (sm_70)
+bash setup.sh DATA --model qwen4_35b --quant q4_k_m --engine q4e --v100              # 2x V100 32 GB profile
+bash run.sh DATA
+```
+
+**Numbers** (2× Tesla V100 32 GB, 150 W, no P2P, PCIe Gen3 x4/x16, Driver 580.196.07, CUDA 12.9, `UD-Q4_K_M`):
+
+- **Chunked prompt read** (`pf_bench read --chunk 4096 --mtp`, real prose + code from `docs/Q4E.md` and `q4e.cu`,
+  `Q4E_PF_HCSPLIT=1 Q4E_PF_XHALF=2 Q4E_PF_GDNSIDE=2 Q4E_PF_TSKIP=1 Q4E_PF_QSA2=1`):
+  - **8,192 tokens:** **3,505.0 tok/s** (`2.337 s`) with `Q4E_V100_TC=1` vs **2,725.1 tok/s** (`3.006 s`) with
+    `Q4E_V100_TC=0` (**+28.6 %**).
+  - **16,384 tokens:** **3,505.3 tok/s** (`4.674 s`) with `Q4E_V100_TC=1` vs **2,721.0 tok/s** (`6.021 s`) with
+    `Q4E_V100_TC=0` (**+28.8 %**). On 16k tokens, `TC=1` cuts GDN (`727 → 335 ms`, 2.17×), experts (`1,253 → 754 ms`,
+    1.66×), HC (`607 → 427 ms`, 1.42×), and attention (`92 → 47 ms`, 1.94×); ~31 % of total wall time on this box is
+    host-memory exchange over PCIe Gen3 x4.
+- **Decode sweep** (`q4e`, `Q4E_CTX=40960 Q4E_MTP=7 Q4E_DRAFT_RATE=1`, 64-token prompt, 200 greedy tokens):
+  - Stock `Q4E_ON=""`: `T=1` 7.28 ms, `T=4` 13.80 ms, `T=8` 19.85 ms; **197.1 tok/s**.
+  - Tuned V100 `Q4E_ON` (`att1,gdns,leapin,leaprt,leapmoe,leapflow,mix5,solo,ehw,khead,dhead,kdense,kple,i2f@2-8,routerw,ehtwo,moetd5,hcm2`):
+    `T=1` **5.83 ms**, `T=2` **8.04 ms**, `T=3` **9.74 ms**, `T=4` **10.78 ms**, `T=5` **12.07 ms**, `T=6` **14.02 ms**,
+    `T=7` **17.02 ms**, `T=8` **17.11 ms**; **232.6 tok/s** (**+18.0 %** at 2.58 tokens/window).
+  - `leapout`, `leapatt`, and `rec` are left off on V100 (`GO_BLOCKS=56` leaves 24 of 80 SMs idle, adding 0.25–0.45 ms/window),
+    and `moez` is slower than `leapmoe` (`k_moe_x`) on V100.
+
+**Correctness.**
+- **Decode:** every tuned `Q4E_ON` switch above produces **bit-for-bit identical** logits and token hashes (`same`) to
+  stock `Q4E_ON=""` across all `T=1..8` and all 200 greedy tokens.
+- **Prompt read (`pf_bench kl --ref`, 4 real prose/code prompts of 256, 512, 768, 1024 tokens, chunks vs exact f32 windows):**
+  - `Q4E_V100_TC=1` (`HMMA.884` FP32-accum): KL median **2.56e-2**, max **2.62e-2**, argmax **4 of 4** identical, 16-token
+    greedy continuation identical in 1 of 4 (6/16, 5/16, 16/16, 7/16).
+  - `Q4E_V100_TC=0` (FP16 fallback): KL median **2.35e-2**, max **4.66e-2**, argmax **3 of 4** identical, 16-token greedy
+    identical in 1 of 4 (6/16, 11/16, 0/16, 16/16).
+  - On the 16,384-token read, `TC=1` and `TC=0` agree on argmax (`198`) and the first 10 greedy tokens.
+
 ## Settings
 
 | Variable | Default (profile) | What |
@@ -759,6 +817,7 @@ the P100's kernels and bits.
 | `Q4E_ASK_POINT` | 1 | (1 Jan 2027) 0: no point where the prompt's last question begins ([below](#a-prompt-that-goes-back-31-dec-2026)) |
 | `Q4E_CKP_EVERY` | 4096 (65536 without the pool; before 31 Dec always) | positions between the places of a chunked read that a later prompt can go back to; with the pool of parked conversations they lie farther apart the farther they are from the prompt's end ([below](#a-prompt-that-goes-back-31-dec-2026)). 0: none |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
+| `Q4E_V100_TC` | 1 (V100 build only) | 1: the `sm_70` build's chunked prompt reader uses Volta `HMMA.884` Tensor Core GEMMs (FP32 accumulation) and a WMMA QSA indexer (`engine-q4e/src/q4e_v100.cuh`); 0: falls back to the P100 FP16 prompt kernels. Only the `--v100` build has it |
 | `Q4E_PF_DP4A` | 0 (off) | 1: the sm_61 build's 32-token prompt products (Dense8, HcUp, MoeGU, MoeDown) on int8 activations (q8 per 32) and native DP4A, **lossy** against the f32 path; 2: only MoeGU/MoeDown, Dense8/HcUp stay f32. Read 8192 in 4096-chunks: 865 → 1185 tok/s (`=1`) or 951 (`=2`); `=1` gives KL median 2.7e-2 against the windows on four short prompts, `=2` 2.2e-2; 16 greedy tokens identical to f32 chunks on all 9 long/short test prompts (`=1`). Only the sm_61 build has it |
 | `Q4E_PF_XHALF` | 0 (off) | for cards on a narrow link (x4, x8, Gen2), with `Q4E_PF_HCSPLIT`: the read's exchanges in f16. 1: the partial sums (3/4 of the bytes over the link); 2: the mixed rows too (half of them), the faster one. **Not the same bits** ([below](#cards-on-a-narrow-link-the-reads-exchange-in-f16-30-dec-2026)) |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |

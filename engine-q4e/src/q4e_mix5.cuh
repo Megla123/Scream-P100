@@ -187,7 +187,7 @@ __global__ void __launch_bounds__(M5_W * 32) k_w_mix5(float* res, const float* n
     const int ss = (w - TS) >> 1, sq = ((w - TS) & 1) * 32 + lane;   // the 8 warps that stage x: a stream and 4 columns a lane
     int4 snv;
     if (cb) {
-        if (!SENT && xout && g == t0) *(int4*) (xout + t0 * N + 512 * (qi >> 4) + 64 * m + 4 * (qi & 15)) = spm;
+        if (!SENT && xout && g == t0) q4e_stwt_i4((int4*) (xout + t0 * N + 512 * (qi >> 4) + 64 * m + 4 * (qi & 15)), spm);
         if (tid == 0) hf = m0;
         Q4E_ST(19);   // (the first word is there, and with it all of the warp's)
         const float4 ig = f4i(sig), pm = f4i(spm);
@@ -227,13 +227,13 @@ __global__ void __launch_bounds__(M5_W * 32) k_w_mix5(float* res, const float* n
         for (int e = 0; e < 2; ++e) d[e] = __fadd_rn(h1 ? c[2 * e + 1] : c[2 * e], __shfl_xor_sync(0xffffffffu, h1 ? c[2 * e] : c[2 * e + 1], 1));
         const float v = __fadd_rn(d[0], d[1]), v2 = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
         unsigned* const Wc = bf.w + (size_t) ((m0 >> 4) & 1u) * M2_T * M5_TW;
-        if (!h1) Wc[t0 * M5_TW + M5_OS + g * HC * 64 + (2 * h4 + h2) * 64 + 16 * (qi >> 4) + 2 * m + ((qi >> 3) & 1)] = __float_as_uint(v2);
+        if (!h1) q4e_stcg_u32(Wc + t0 * M5_TW + M5_OS + g * HC * 64 + (2 * h4 + h2) * 64 + 16 * (qi >> 4) + 2 * m + ((qi >> 3) & 1), __float_as_uint(v2));
 #pragma unroll
         for (int s = 0; s < HC; ++s) *(float4*) (xs + t0 * XS + (4 * s + (qi >> 4)) * XP + 4 * (qi & 15) + 4 * ((qi & 15) >> 3)) = q[s];
         if (g == t0) {   // the new residual waits here until every block has read the old one
             float4* const p = (float4*) (bf.rt + t0 * D + 512 * (qi >> 4) + 64 * m + 4 * (qi & 15));
 #pragma unroll
-            for (int s = 0; s < HC; ++s) p[s * (N / 4)] = q[s];
+            for (int s = 0; s < HC; ++s) q4e_stcg_f4(p + s * (N / 4), q[s]);
         }
         Q4E_ST(3);
     } else {
@@ -330,7 +330,7 @@ __global__ void __launch_bounds__(M5_W * 32) k_w_mix5(float* res, const float* n
             for (int t = 0; t < TT; ++t) {
                 const float h = __shfl_xor_sync(0xffffffffu, fmaf(s1, acc[i][1][t], fmaf(s0, acc[i][0][t], 0.f)), 4);
                 const float v = fmaf(s1, acc[i][1][t], fmaf(s0, acc[i][0][t], h));
-                if (out) po[t * M5_PW + i * M5_G * 128] = v;
+                if (out) q4e_stcg_f32(po + t * M5_PW + i * M5_G * 128, v);
             }
         }
     }
@@ -356,9 +356,9 @@ __global__ void __launch_bounds__(M5_W * 32) k_w_mix5(float* res, const float* n
             const float l = ((c + __shfl_sync(0xffffffffu, c, 8)) + __shfl_sync(0xffffffffu, c, 16)) + __shfl_sync(0xffffffffu, c, 24);
             if (r < LR) {
                 const float y = silu(l);   // (lanes 0 .. 7 hold the same l)
-                if (lane < M5_G) W[t * M5_TW + M5_OL + lane * LR + r] = __float_as_uint(y);
-            } else if (lane == 0) bf.lt[t * HC + r - LR] = l;
-            *pl = none;
+                if (lane < M5_G) q4e_stcg_u32(W + t * M5_TW + M5_OL + lane * LR + r, __float_as_uint(y));
+            } else if (lane == 0) q4e_stcg_f32(bf.lt + t * HC + r - LR, l);
+            q4e_stcg_u4(pl, none);
         };
         const int n = w * NB + b;
         if (n < TT * M5_MD) one(n);
@@ -481,14 +481,14 @@ __global__ void __launch_bounds__(M5_W * 32) k_w_mix5(float* res, const float* n
             for (int k = 0; k < K4; ++k) {
                 const float q = y[k] * (1.f / HC);
                 const int t = tok(k);
-                W[t * M5_TW + ucol] = __float_as_uint(q);
+                q4e_stcg_u32(W + t * M5_TW + ucol, __float_as_uint(q));
                 mixed[t * N + ucol] = q;   // (for the experts, the draft model's taps, the attention's index)
             }
     } else place(c_1, 0u), place(c_2, 0u);
     Q4E_ST(13);
     __syncthreads();   // this block's words of mixed are on their way, everybody is through with x and li
     if (w == 0) {      // one warp looks for the blocks that are through
-        if (lane < M5_G) W[M5_OD + lane * 64 + b] = 0u;
+        if (lane < M5_G) q4e_stcg_u32(W + M5_OD + lane * 64 + b, 0u);
         const uint4* const pd = (const uint4*) (W + M5_OD + g * 64) + min(lane, NB / 4 - 1);
         uint4 u[1];
         m5_poll(u, [&](uint4 (&v)[1]) { v[0] = m2_cv(pd); });
@@ -560,7 +560,7 @@ __global__ void __launch_bounds__(M5_W * 32) k_w_mix5(float* res, const float* n
         if (lane == 0)
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
-                if (it < NR - 1) na.lg[t * (NR - 1) + it] = x_bits(v[t]);
+                if (it < NR - 1) q4e_stcg_u32(na.lg + t * (NR - 1) + it, x_bits(v[t]));
                 else na.gate[t * na.gstride] = v[t];
             }
     } else if (hn) {
@@ -634,13 +634,13 @@ __global__ void __launch_bounds__(M5_W * 32) k_w_mix5(float* res, const float* n
     // ---- J. what had to wait until every block had read it: the residual, the inject, the other card's words; the other half's words are cleared
     {
         const int n = w * NB + b;
-        if (n < TT * 64) ((float4*) res)[n * 32 + lane] = ((const float4*) bf.rt)[n * 32 + lane];   // (512 bytes a warp: token n / 64)
-        if (n < TT * 16 && (const void*) xin != (const void*) part) ((uint4*) xin)[n * 32 + lane] = none;
-        if (w == 1 && b == 0 && lane < TT * HC) li[(lane >> 2) * LH + LR + (lane & 3)] = bf.lt[lane];
+        if (n < TT * 64) ((float4*) res)[n * 32 + lane] = q4e_ldcg_f4(((const float4*) bf.rt) + n * 32 + lane);   // (512 bytes a warp: token n / 64)
+        if (n < TT * 16 && (const void*) xin != (const void*) part) q4e_stcg_u4(((uint4*) xin) + n * 32 + lane, none);
+        if (w == 1 && b == 0 && lane < TT * HC) li[(lane >> 2) * LH + LR + (lane & 3)] = q4e_ldcg_f32(bf.lt + lane);
         uint4* const old = (uint4*) (bf.w + (size_t) (~(mh >> 4) & 1u) * M2_T * M5_TW);
         const int no = (int) (mh & 15u) * (M5_TW / 128);
 #pragma unroll 1
-        for (int k = n; k < no; k += NW) old[k * 32 + lane] = none;
+        for (int k = n; k < no; k += NW) q4e_stcg_u4(old + k * 32 + lane, none);
         if (tid == M5_W * 32 - 1) bf.mf[b] = ((mh >> 4) + 1u) * 16u + TT;
     }
     Q4E_ST(18);

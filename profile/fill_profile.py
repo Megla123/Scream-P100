@@ -96,6 +96,7 @@ MODELS = {
 # UD-Q4_K_XL's files; another quant swaps them (12 Dec 2026)
 QWEN4_QUANTS = {
     "q4_k_xl": ("Qwen4-35B-A3B-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl"),
+    "q4_k_m": ("Qwen4-35B-A3B-UD-Q4_K_M-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_m"),
     "q5_k_xl": ("Qwen4-35B-A3B-UD-Q5_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q5_k_xl"),
     "abliterated": ("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl-abliterated"),
     "q3_k_xl": ("Qwen4-35B-A3B-UD-Q3_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q3_k_xl"),
@@ -201,6 +202,9 @@ def main():
     ap.add_argument("--p5000", action="store_true",
                     help="two Quadro P5000 (sm_61): FNX_PF_F16ACC=0 (GP104's FP16 runs at 1/64 of its FP32 rate), --lookup 3 and "
                          "FNX_READ_WINDOWS=32 (windows over four rows cost more than they pay)")
+    ap.add_argument("--v100", action="store_true",
+                    help="two Tesla V100 (sm_70): uses engine-q4e/build-v100/q4e (HMMA.884 Tensor Core prefill + 80-SM decode) "
+                         "and keeps the 404-Engine writing kernels enabled")
     ap.add_argument("--q4e-pf-dp4a", type=int, choices=[0, 1, 2], default=0,
                     help="with --engine q4e --p5000: Q4E_PF_DP4A (default 0, off, lossy against the f32 prompt path). 2: the "
                          "experts' 32-token prompt products on int8 activations and native DP4A, Dense8/HcUp stay f32 "
@@ -242,14 +246,22 @@ def main():
         sys.exit("--tables-pin: with --engine q4e only")
     if a.q4e_pf_dp4a and not (a.engine == "q4e" and a.p5000):
         sys.exit("--q4e-pf-dp4a: with --engine q4e and --p5000 only (the sm_61 P5000 build's Q4E_PF_DP4A)")
+    if a.p5000 and a.v100:
+        sys.exit("--p5000 and --v100 are mutually exclusive")
+    if a.v100 and a.engine != "q4e":
+        sys.exit("--v100: currently supported with --model qwen4_35b --engine q4e")
     if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
         if a.model != "qwen4_35b":
             sys.exit("--engine q4e: only with --model qwen4_35b")
-        template = "qwen4-35b-q4e-768k-one.template.json" if a.one_chat else "qwen4-35b-q4e-768k.template.json"
+        if a.v100 and not a.one_chat and a.quant != "q5_k_xl":
+            template = "qwen4-35b-q4e-v100-32g.template.json"
+        else:
+            template = "qwen4-35b-q4e-768k-one.template.json" if a.one_chat else "qwen4-35b-q4e-768k.template.json"
         if a.quant == "q5_k_xl":   # one conversation anyway: the four-chat template without its extra slots (below)
             template = "qwen4-35b-q4e-768k.template.json"
         if not a.exe:
-            a.exe = str(RELEASE / "engine-q4e" / ("build-p5000" if a.p5000 else "build") / "q4e")
+            bdir = "build-p5000" if a.p5000 else "build-v100" if a.v100 else "build"
+            a.exe = str(RELEASE / "engine-q4e" / bdir / "q4e")
     if a.quant != "q4_k_xl" and a.engine != "q4e":
         sys.exit("--quant: with --model qwen4_35b on --engine q4e only")
     if a.model == "qwen4_35b":
@@ -279,13 +291,16 @@ def main():
     cfg = fill(json.loads(Path(a.template or HERE / template).read_text(encoding="utf-8")))
     if a.engine == "q4e" and not a.template:
         others = other_cards(cards)
-        if a.p5000 or others or a.quant in ("q3_k_xl", "q5_k_xl"):
+        if a.p5000 or (others and not a.v100) or a.quant in ("q3_k_xl", "q5_k_xl"):
             writing_before_30_dec(cfg, "-one." in template)
-            if others and not a.p5000:
+            if others and not a.p5000 and not a.v100:
                 print(f"fill_profile: {', '.join(sorted(set(others)))}: written with the settings from before 30 Dec 2026 "
                       "(the new writing kernels are checked on two Tesla P100 only)", file=sys.stderr)
         if a.p5000 or others or a.quant == "q5_k_xl":
             pictures_on_the_cpu(cfg)
+    if a.v100 and a.engine == "q4e":
+        cfg["env"]["Q4E_V100_TC"] = "1"
+        cfg["env"].setdefault("Q4E_PF_CHUNK", "4096")
     if a.engine == "q4e" and a.quant != "q4_k_xl":
         name, cfg["model_name"] = QWEN4_QUANTS[a.quant]
         files = [name.format(i) for i in (1, 2)]

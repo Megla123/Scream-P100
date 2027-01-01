@@ -25,11 +25,14 @@
 #ifndef Q4E_P5000
 #define Q4E_P5000 0
 #endif
+#ifndef Q4E_V100
+#define Q4E_V100 0
+#endif
 #ifndef Q4E_F32
 #if defined(Q4E_TITAN)
 #define Q4E_F32 0   // Titan Xp has its own f32 prompt path (k_gemm32 under Q4E_TITAN)
 #else
-#define Q4E_F32 (Q4E_ARCH >= 61 && !Q4E_F16)
+#define Q4E_F32 (Q4E_ARCH == 61 && !Q4E_F16)
 #endif
 #endif
 

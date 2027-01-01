@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# engine-q4e/build.sh [--p5000]: q4e, our own engine for Qwen4-35B-A3B on two Tesla P100s. CUDA files (src/q4e.cu with its headers, and
+# engine-q4e/build.sh [--p5000 | --v100]: q4e, our own engine for Qwen4-35B-A3B on two Tesla P100s (or P5000 / V100). CUDA files (src/q4e.cu with its headers, and
 # smaller ones) and plain C++ files; no CMake, no third-party code in the engine. Beside it build/q4e_vis, the small program that decodes
 # pictures for the engine's encoder (with third_party/stb/stb_image.h, public domain).
 #
 #   bash engine-q4e/build.sh                          # nvcc from PATH, host compiler according to the toolkit
 #   CUDA=/usr/local/cuda-12.4 bash engine-q4e/build.sh
 #   BENCH=1 bash engine-q4e/build.sh                  # also the chunked-read bench (build/pf_bench)
+#   bash engine-q4e/build.sh --v100                   # two Tesla V100 (sm_70, HMMA.884 Tensor Cores, 80 SMs), build-v100/q4e
 #   bash engine-q4e/build.sh --p5000                  # two Quadro P5000 (sm_61), build-p5000/q4e
 #   F16=1 bash engine-q4e/build.sh --p5000            # comparison build: the P100's f16 prompt path on sm_61, build-f16/
 #   ARCH=sm_52 CUBLAS=1 bash engine-q4e/build.sh      # f32 builds only: the read's dense products through cuBLAS when
@@ -30,18 +31,27 @@ ROOT=$(cd "$HERE/.." && pwd)
 say() { echo "q4e build: $*"; }
 die() { echo "q4e build: $*" >&2; exit 1; }
 P5000=0
+V100=0
 case "${1:-}" in
   --p5000) P5000=1 ;;
+  --v100) V100=1 ;;
   "") ;;
-  *) die "unknown option '$1' (the only one is --p5000)" ;;
+  *) die "unknown option '$1' (--p5000 or --v100)" ;;
 esac
 ARCH=${ARCH:-sm_60}
 if [ "$P5000" = 1 ]; then
   [ "$ARCH" = sm_60 ] || [ "$ARCH" = sm_61 ] || die "ARCH=$ARCH: sm_60 or sm_61"
   ARCH=sm_61
 fi
+if [ "$V100" = 1 ]; then
+  [ "$ARCH" = sm_60 ] || [ "$ARCH" = sm_70 ] || die "ARCH=$ARCH: sm_70 for --v100"
+  ARCH=sm_70
+elif [ "$ARCH" = sm_70 ]; then
+  V100=1
+fi
 QARCH=60
 [ "$ARCH" = sm_61 ] && QARCH=61
+[ "$ARCH" = sm_70 ] && QARCH=70
 F16=${F16:-0}
 if [ "$F16" = 1 ] && [ "$P5000" != 1 ]; then die "F16=1 is the P5000 comparison build: add --p5000"; fi
 . "$ROOT/scripts/toolchain.sh"
@@ -50,10 +60,13 @@ say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/
 
 if [ "$P5000" = 1 ]; then
   if [ "$F16" = 1 ]; then B=${B:-$HERE/build-f16}; else B=${B:-$HERE/build-p5000}; fi
+elif [ "$V100" = 1 ]; then
+  B=${B:-$HERE/build-v100}
 else B=${B:-$HERE/build}; fi
 mkdir -p "$B"
 # ARCH=sm_61: Titan Xp and other GP102 cards (Q4E_TITAN: docs/Q4E.md, "Titan Xp"); Q4E_NVFLAGS: more nvcc flags.
 # --p5000 is the P5000 path instead (Q4E_F32): sm_61 without Q4E_TITAN.
+# --v100 / ARCH=sm_70: Tesla V100 (Volta, HMMA.884 Tensor Cores, 80 SMs, native fast FP16 + DFlash 2).
 # ARCH=sm_52: Tesla M40 (Maxwell, no f16 arithmetic): the same f32 prompt path as the Titan build, src/q4e_sm52.cuh's __hfma2
 TITAN=()
 if [ "$ARCH" = sm_61 ] && [ "$P5000" = 0 ]; then TITAN=(-DQ4E_TITAN); fi
@@ -62,8 +75,9 @@ if [ "$ARCH" = sm_52 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 # CUDA 11.8 emulates no f16 arithmetic on sm_35, so src/q4e_sm52.cuh supplies all four ops.
 if [ "$ARCH" = sm_35 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}")
-# explicit P5000 guard for code added for the Quadro P5000 only (sm_61 without Q4E_TITAN is not enough: ARCH=sm_61 alone is Titan Xp)
+# explicit P5000 / V100 guards for card-specific code paths
 [ "$P5000" = 1 ] && NV+=(-DQ4E_P5000=1)
+[ "$V100" = 1 ] && NV+=(-DQ4E_V100=1)
 # CUBLAS=1 (off unless set): src/q4e_pf_read.cuh's Q4E_PF_CUBLAS path, linked with cuBLAS; the Q4E_TITAN f32 builds only
 LIBS=()
 if [ "${CUBLAS:-0}" = 1 ]; then
@@ -105,8 +119,8 @@ fi
 P1=$!
 "${NV[@]}" -c -o "$B/q4e_serve.o" "$HERE/src/q4e_serve.cpp" &
 P2=$!
-NOD2=()   # the DFlash 2 drafter (Q4E_DFLASH2) multiplies in f16: the P100 build only
-[ "$ARCH" = sm_60 ] || NOD2=(-DQ4E_NO_D2)
+NOD2=()   # the DFlash 2 drafter (Q4E_DFLASH2) multiplies in f16: P100 (sm_60) and V100 (sm_70) builds
+[ "$ARCH" = sm_60 ] || [ "$ARCH" = sm_70 ] || NOD2=(-DQ4E_NO_D2)
 "${NVC[@]}" "${NOD2[@]}" -c -o "$B/q4e_d2.o" "$HERE/src/q4e_d2.cu" &
 P3=$!
 "${NVC[@]}" ${LEAP_FLAGS:-} -c -o "$B/q4e_leap.o" "$HERE/src/q4e_leap.cu" &

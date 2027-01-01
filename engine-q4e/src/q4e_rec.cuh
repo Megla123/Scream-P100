@@ -49,7 +49,11 @@ __device__ __forceinline__ float2 rc_take(unsigned a) {
 #pragma unroll 1
     do {
         asm volatile("ld.volatile.shared.v2.u32 {%0, %1}, [%2];" : "=r"(x), "=r"(y) : "r"(a));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("{\n\t.reg .pred p, q;\n\t.reg .u32 m;\n\tmax.u32 m, %1, %2;\n\tsetp.eq.u32 p, m, 0xFFFFFFFF;\n\tvote.sync.any.pred q, p, 0xffffffff;\n\tselp.u32 %0, 1, 0, q;\n\t}" : "=r"(go) : "r"(x), "r"(y));
+#else
         asm volatile("{\n\t.reg .pred p, q;\n\t.reg .u32 m;\n\tmax.u32 m, %1, %2;\n\tsetp.eq.u32 p, m, 0xFFFFFFFF;\n\tvote.any.pred q, p;\n\tselp.u32 %0, 1, 0, q;\n\t}" : "=r"(go) : "r"(x), "r"(y));
+#endif
     } while (go);
     asm volatile("st.volatile.shared.v2.u32 [%0], {%1, %1};" :: "r"(a), "r"(XNONE) : "memory");
     return make_float2(__uint_as_float(x), __uint_as_float(y));
@@ -61,7 +65,11 @@ __device__ __forceinline__ void rc_till(unsigned a) {
 #pragma unroll 1
     for (unsigned n = 0;; ++n) {
         asm volatile("ld.volatile.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(a));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("{\n\t.reg .pred p, q;\n\t.reg .b32 m;\n\tand.b32 m, %1, %2;\n\tand.b32 m, m, %3;\n\tand.b32 m, m, %4;\n\tsetp.eq.u32 p, m, 0;\n\tvote.sync.any.pred q, p, 0xffffffff;\n\tselp.u32 %0, 1, 0, q;\n\t}" : "=r"(go) : "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
+#else
         asm volatile("{\n\t.reg .pred p, q;\n\t.reg .b32 m;\n\tand.b32 m, %1, %2;\n\tand.b32 m, m, %3;\n\tand.b32 m, m, %4;\n\tsetp.eq.u32 p, m, 0;\n\tvote.any.pred q, p;\n\tselp.u32 %0, 1, 0, q;\n\t}" : "=r"(go) : "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
+#endif
         if (!go) break;
         if (n == FLOW_TRIES) __trap();
     }
@@ -360,7 +368,7 @@ __global__ void __launch_bounds__(RC_W * 32, 1) k_w_rec(const float* qkvz, const
                 float* const op = o + (g0 & 1u ? 0 : RC_OW) + t * N + h * 128 + hf * 64 + lane;
                 const float o0 = ov[0] * f * __uint_as_float(n0) * sa[0], o1 = ov[1] * f * __uint_as_float(n2) * sa[1];
 #pragma unroll
-                for (int c = 0; c < RC_CP; ++c) op[c * RC_T * N] = o0, op[c * RC_T * N + 32] = o1;
+                for (int c = 0; c < RC_CP; ++c) q4e_stcg_f32(op + c * RC_T * N, o0), q4e_stcg_f32(op + c * RC_T * N + 32, o1);
 #pragma unroll
                 for (int i = 0; i < 2 * TT - 2; ++i) sa[i] = sa[i + 2];   // (the next token's in front: no index into registers)
             }
@@ -371,7 +379,7 @@ __global__ void __launch_bounds__(RC_W * 32, 1) k_w_rec(const float* qkvz, const
         if (TT > 1) {   // the token before the last has come: a word of each piece of 64 columns; from here on the last one is looked for
             const unsigned* const f = (const unsigned*) (ob + (TT - 2) * N) + 64 * lane + 31;
 #pragma unroll 1
-            for (unsigned n = 0; !__all_sync(0xffffffffu, come(__ldcv(f))); ++n) {
+            for (unsigned n = 0; !__all_sync(0xffffffffu, come(q4e_ldcv_u32(f))); ++n) {
                 if (n == FLOW_TRIES) __trap();
                 m2_pause(100u);
             }
@@ -487,7 +495,7 @@ __global__ void __launch_bounds__(RC_W * 32, 1) k_w_rec(const float* qkvz, const
     }
     Q4E_ST(10);
     __syncthreads();
-    if (xout && tid < TT * RC_RB && tid % RC_RB < nb) xout[(tid / RC_RB) * N + rb + tid % RC_RB] = ys[tid / RC_RB][tid % RC_RB];
+    if (xout && tid < TT * RC_RB && tid % RC_RB < nb) q4e_stwt_f32(xout + (tid / RC_RB) * N + rb + tid % RC_RB, ys[tid / RC_RB][tid % RC_RB]);
     if (head && own && w >= 4) {   // the convolutions' state behind the window
         rc_till(rc_at(fre));
         RecConv<TT> c1;
@@ -496,7 +504,7 @@ __global__ void __launch_bounds__(RC_W * 32, 1) k_w_rec(const float* qkvz, const
     }
     // the other buffer of o is for the next launch, whatever window it serves
     static_assert(RC_OW / 4 <= GO_BLOCKS * RC_W * 32, "k_w_rec: a thread clears four words");
-    if (const int e = bk * RC_W * 32 + tid; e < RC_OW / 4) ((uint4*) (o + (g0 & 1u ? RC_OW : 0)))[e] = make_uint4(XNONE, XNONE, XNONE, XNONE);
+    if (const int e = bk * RC_W * 32 + tid; e < RC_OW / 4) q4e_stcg_u4(((uint4*) (o + (g0 & 1u ? RC_OW : 0))) + e, make_uint4(XNONE, XNONE, XNONE, XNONE));
     if (tid == 4 * 32) {
         gb[bk] = g0 + 1u;
         if (head) xn[bk] = xn[bk] + 1u;

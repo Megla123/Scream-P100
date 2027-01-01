@@ -104,6 +104,7 @@ QWEN4=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8df
 QWEN4_Q5=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL
 QWEN4_ABL=https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/4506910f25535c114bb2139213518677e6c1335e/UD-Q4_K_XL
 QWEN4_Q3=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL
+QWEN4_Q4M=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M
 IQ3_S=(Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf)
 Q4_K_XL=(Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf
          Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf)
@@ -114,6 +115,7 @@ QWEN4_FILES=(Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q4_K_
 QWEN4_Q5_FILES=(Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf)
 QWEN4_ABL_FILES=(Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf)
 QWEN4_Q3_FILES=(Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf)
+QWEN4_Q4M_FILES=(Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf)
 MMPROJ=mmproj-Qwen3.8-Flash-Next-BF16.gguf   # ISTA-DASLab's projector, also for UD-Q4_K_XL and Edge0 (ours runs it with all three)
 QWEN4_MMPROJ=mmproj-F16.gguf   # Unsloth's projector, from Qwen4-35B-A3B's repository (the revision of QWEN4)
 declare -A SIZE=([${IQ3_S[0]}]=54817524224 [${IQ3_S[1]}]=28800138432
@@ -123,6 +125,7 @@ declare -A SIZE=([${IQ3_S[0]}]=54817524224 [${IQ3_S[1]}]=28800138432
                  [${QWEN4_Q5_FILES[0]}]=27838636640 [${QWEN4_Q5_FILES[1]}]=15360344256
                  [${QWEN4_ABL_FILES[0]}]=24719106144 [${QWEN4_ABL_FILES[1]}]=11520258240
                  [${QWEN4_Q3_FILES[0]}]=19360743520 [${QWEN4_Q3_FILES[1]}]=11520258240
+                 [${QWEN4_Q4M_FILES[0]}]=23664328800 [${QWEN4_Q4M_FILES[1]}]=11520258240
                  [$MMPROJ]=907543008 [$QWEN4_MMPROJ]=899283200)
 declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3
                 [${IQ3_S[1]}]=316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113
@@ -142,20 +145,22 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
                 [${QWEN4_ABL_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
                 [${QWEN4_Q3_FILES[0]}]=8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810
                 [${QWEN4_Q3_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+                [${QWEN4_Q4M_FILES[0]}]=d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433
+                [${QWEN4_Q4M_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
                 [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
                 [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
 
-[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--q4e-pf-dp4a 0|1|2] [--check]"
+[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q4_k_m|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--v100] [--q4e-pf-dp4a 0|1|2] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' P5000=0 Q4E_PF_DP4A=0
+MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' P5000=0 V100=0 Q4E_PF_DP4A=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
              case "$MODEL" in iq3_s|q4_k_xl|edge0|qwen4_35b) ;; *) die "--model: iq3_s, q4_k_xl, edge0 or qwen4_35b" ;; esac; shift 2 ;;
     --engine) ENGINE=${2:?--engine split or q4e}; case "$ENGINE" in split|q4e) ;; *) die "--engine: split or q4e" ;; esac; shift 2 ;;
-    --quant) QUANT=${2:?--quant q4_k_xl, q5_k_xl, q3_k_xl or abliterated}
-             case "$QUANT" in q4_k_xl|q5_k_xl|q3_k_xl|abliterated) ;; *) die "--quant: q4_k_xl, q5_k_xl, q3_k_xl or abliterated" ;; esac; shift 2 ;;
+    --quant) QUANT=${2:?--quant q4_k_xl, q4_k_m, q5_k_xl, q3_k_xl or abliterated}
+             case "$QUANT" in q4_k_xl|q4_k_m|q5_k_xl|q3_k_xl|abliterated) ;; *) die "--quant: q4_k_xl, q4_k_m, q5_k_xl, q3_k_xl or abliterated" ;; esac; shift 2 ;;
     --models) MODELS=${2:?--models DIR}; shift 2 ;;
     --strata) STRATA=${2:?--strata DIR}; shift 2 ;;
     --no-pictures) PICTURES=0; shift ;;
@@ -168,6 +173,7 @@ while [ $# -gt 0 ]; do
     --gpu) GPU=${2:?--gpu A,B}; echo "$GPU" | grep -Eq '^[0-9]+,[0-9]+$' && [ "${GPU%,*}" != "${GPU#*,}" ] ||
              die "--gpu: two different card numbers as nvidia-smi shows them, e.g. 1,2"; shift 2 ;;
     --p5000) P5000=1; shift ;;
+    --v100) V100=1; shift ;;
     --q4e-pf-dp4a) Q4E_PF_DP4A=${2:?--q4e-pf-dp4a 0, 1 or 2}
              case "$Q4E_PF_DP4A" in 0|1|2) ;; *) die "--q4e-pf-dp4a: 0 (off), 1 or 2 (experts only, recommended first)" ;; esac; shift 2 ;;
     --check) CHECK=1; shift ;;
@@ -190,6 +196,9 @@ if [ -z "$ENGINE" ]; then   # Qwen4-35B-A3B runs on q4e unless --engine split; t
 fi
 [ "$ENGINE" = split ] || [ "$MODEL" = qwen4_35b ] || die "--engine q4e: only with --model qwen4_35b"
 [ "$QUANT" = q4_k_xl ] || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; } || die "--quant: with --model qwen4_35b on q4e only"
+[ "$P5000" = 0 ] || [ "$V100" = 0 ] || die "--p5000 and --v100 cannot be used together"
+[ "$V100" = 0 ] || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; } ||
+  die "--v100: currently supported with --model qwen4_35b --engine q4e"
 [ "$P5000" = 0 ] || { [ "$RAM" = 96 ] && [ "$PICTURES_GPU" = 0 ] && [ "$CODER$FAST$CPU_EXPERTS" = 000 ] &&
   { { [ "$MODEL" = iq3_s ] && [ "$ENGINE" = split ]; } || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; }; }; } ||
   die "--p5000: two Quadro P5000 run the IQ3_S model with strata-split-2 or Qwen4-35B-A3B with q4e, in the default 96 GB mode (no --ram, --coder, --fast, --cpu-experts or --pictures-gpu; docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)"
@@ -208,6 +217,8 @@ EXE=$HERE/build/split/strata-split-2
 BUILD_CMD="bash build.sh"
 if [ "$P5000" = 1 ] && [ "$ENGINE" = q4e ]; then   # q4e on two Quadro P5000 (sm_61)
   EXE=$HERE/engine-q4e/build-p5000/q4e; BUILD_CMD="bash engine-q4e/build.sh --p5000"
+elif [ "$V100" = 1 ] && [ "$ENGINE" = q4e ]; then   # q4e on two Tesla V100 (sm_70)
+  EXE=$HERE/engine-q4e/build-v100/q4e; BUILD_CMD="bash engine-q4e/build.sh --v100"
 elif [ "$P5000" = 1 ]; then   # two Quadro P5000 (sm_61)
   EXE=$HERE/build-p5000/split/strata-split-2; BUILD_CMD="bash build.sh --p5000"
 elif [ "$RAM" = 32 ] || { [ "$RAM" = 64 ] && [ "$MODEL" = q4_k_xl ]; }; then   # the low-RAM engine
@@ -226,6 +237,7 @@ for f in "${QWEN4_FILES[@]}"; do URL[$f]=$QWEN4/$f; done
 for f in "${QWEN4_Q5_FILES[@]}"; do URL[$f]=$QWEN4_Q5/$f; done
 for f in "${QWEN4_ABL_FILES[@]}"; do URL[$f]=$QWEN4_ABL/$f; done
 for f in "${QWEN4_Q3_FILES[@]}"; do URL[$f]=$QWEN4_Q3/$f; done
+for f in "${QWEN4_Q4M_FILES[@]}"; do URL[$f]=$QWEN4_Q4M/$f; done
 case $MODEL in
   iq3_s) NEEDED=("${IQ3_S[@]}") ;;
   q4_k_xl) NEEDED=("${Q4_K_XL[@]}") ;;
@@ -235,6 +247,7 @@ case $MODEL in
                q5_k_xl) NEEDED=("${QWEN4_Q5_FILES[@]}") ;;
                abliterated) NEEDED=("${QWEN4_ABL_FILES[@]}") ;;
                q3_k_xl) NEEDED=("${QWEN4_Q3_FILES[@]}") ;;
+               q4_k_m) NEEDED=("${QWEN4_Q4M_FILES[@]}") ;;
              esac ;;
 esac
 NEXTN=0   # the draft layer inside the model's GGUF (Qwen4-35B-A3B's blk.40), not prepared from Qwen's checkpoint
@@ -289,6 +302,7 @@ GPU_LIST=0,1
 CARDNAME="Tesla P100"
 CARDRE="P100"
 [ "$P5000" = 0 ] || { CARDNAME="Quadro P5000"; CARDRE="P5000"; }
+[ "$V100" = 0 ] || { CARDNAME="Tesla V100"; CARDRE="V100|PG500"; }
 if [ -n "$GPU" ]; then
   GPU_LIST=$GPU
   ok "two $CARDNAME: cards $GPU_LIST (--gpu)"
@@ -585,6 +599,7 @@ else
   [ "$PICTURES" = 1 ] && vis=(--vision-exe "$VISION")
   p5=()
   [ "$P5000" = 1 ] && p5=(--p5000)
+  [ "$V100" = 1 ] && p5=(--v100)
   [ "$Q4E_PF_DP4A" != 0 ] && p5+=(--q4e-pf-dp4a "$Q4E_PF_DP4A")
   # q4e: PLE's table page-locked where RAM is short, or the kernel swaps part of it out while the weights are read (#131)
   pin=()

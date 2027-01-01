@@ -430,7 +430,11 @@ __global__ void __launch_bounds__(WPB * 32) k_d2_mm(const int8_t* __restrict__ q
 }
 void mm(const D2Mat& m, const float* X, int ldx, float* Y, int ldy, int R, cudaStream_t st) {
     const unsigned gy = grid(R, 8);
+#if defined(Q4E_V100) && Q4E_V100
+    if (m.cols == 2048) k_d2_mm<4, 8><<<dim3(gy > 1 ? grid(m.rows, 32) : std::min(grid(m.rows, 32), 160u), gy), 256, 0, st>>>(m.q, m.d, m.rows, X, ldx, Y, ldy, R);
+#else
     if (m.cols == 2048) k_d2_mm<4, 8><<<dim3(gy > 1 ? grid(m.rows, 32) : std::min(grid(m.rows, 32), 112u), gy), 256, 0, st>>>(m.q, m.d, m.rows, X, ldx, Y, ldy, R);
+#endif
     else if (m.cols == 3072) k_d2_mm<6, 10><<<dim3(grid(m.rows, 40), gy), 320, 0, st>>>(m.q, m.d, m.rows, X, ldx, Y, ldy, R);
     else throw std::runtime_error("dflash2: no product for " + std::to_string(m.cols) + " columns");
     CK(cudaPeekAtLastError());   // (a launch the card refuses)

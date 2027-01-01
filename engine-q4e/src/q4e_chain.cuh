@@ -135,7 +135,7 @@ __device__ __forceinline__ void joint_run(float* res, const float* nw, float* sq
     };
     if (LA == 0) lda();
     if (LB == 0) ldb();
-    if (!SENT && pq < TT * (N / 32)) xout[32 * pq + lane] = ps;   // (behind the loads: this store waits for its value)
+    if (!SENT && pq < TT * (N / 32)) q4e_stwt_f32(xout + 32 * pq + lane, ps);   // (behind the loads: this store waits for its value)
 
     // ---- 2. the exchange and the combine: k_w_xchg8's and k_w_combine's sums
     if (cmb) {
@@ -455,7 +455,7 @@ __global__ void __launch_bounds__(WPB * 32) k_w_dense(const int8_t* q, const __h
         __syncthreads();
         if (tid < TT * RB) {
             const int r = blockIdx.x * RB + tid % RB;
-            if (r < M) xout[(tid / RB) * N + r] = ys[tid];
+            if (r < M) q4e_stwt_f32(xout + (tid / RB) * N + r, ys[tid]);
         }
     }
 }

@@ -34,7 +34,7 @@ struct LeapX {
 #pragma unroll
         for (int j = 0; j < NI; ++j) {
             if (FL) v[j] = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (tid + j * NT < n) v[j] = FL ? __ldcv(p + j * NT) : __ldcg(p + j * NT);
+            if (tid + j * NT < n) v[j] = FL ? q4e_ldcv_f4(p + j * NT) : __ldcg(p + j * NT);
         }
     }
     __device__ __forceinline__ void wait(const float* x, int tid, int p0) {
@@ -267,7 +267,7 @@ __device__ __forceinline__ void leap_picks(unsigned* lt, int lane, int* sel, flo
             mid();
             unsigned u[8];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) u[j] = __ldcv(lt + 32 * j);
+            for (int j = 0; j < 8; ++j) u[j] = q4e_ldcv_u32(lt + 32 * j);
 #pragma unroll
             for (int j = 0; j < 8; ++j) v[j] = x_take(lt + 32 * j, u[j]);
         } else {
@@ -397,7 +397,7 @@ struct NextRoute {
                 for (int t = 0; t < TP; ++t) {
                     const float s = warp_sum(a[t]);
                     if (lane == 0 && (NP == 1 || p0 + t < TT)) {
-                        if (it < NR - 1) g.lg[(p0 + t) * (NR - 1) + it] = x_bits(s);
+                        if (it < NR - 1) q4e_stcg_u32(g.lg + (p0 + t) * (NR - 1) + it, x_bits(s));
                         else g.gate[(p0 + t) * g.gstride] = s;
                     }
                 }
@@ -500,7 +500,7 @@ __device__ __forceinline__ void leap_out(LeapRows<GoT<TT, PUT>::TP, 4, DC>& R, L
     }
     if constexpr (PUT) {
         __syncthreads();
-        if (tid < TT * RB && tid % RB < nb) xout[(tid / RB) * N + rb + tid % RB] = ys[tid];
+        if (tid < TT * RB && tid % RB < nb) q4e_stwt_f32(xout + (tid / RB) * N + rb + tid % RB, ys[tid]);
     }
 }
 // FL: no meeting: o's words hold XNONE until their value lands on them (o is two buffers of TMAX N words then, a launch uses one and clears the other for the next; gb: launches made, a counter a block). The
@@ -542,7 +542,7 @@ __global__ void GS_BOUND k_w_gdn_out(const float* qkvz, const float* cw, float* 
             __syncwarp();
             if (w == 0)   // one warp looks out: a word of each head's block
 #pragma unroll 1
-                for (unsigned n = 0; !__all_sync(0xffffffffu, __ldcv((const unsigned*) now((TT - 1) * N + lane * 64 + 63)) != XNONE); ++n)
+                for (unsigned n = 0; !__all_sync(0xffffffffu, q4e_ldcv_u32((const unsigned*) now((TT - 1) * N + lane * 64 + 63)) != XNONE); ++n)
                     if (n == FLOW_TRIES) __trap();
             __syncthreads();
         }
@@ -564,7 +564,7 @@ __global__ void GS_BOUND k_w_gdn_out(const float* qkvz, const float* cw, float* 
     if constexpr (FL) {   // the other buffer, whatever window it served
         static_assert(LEAP_T * N <= GO_BLOCKS * GS_THREADS, "k_w_gdn_out: a word a thread");
         const int e = bk * GS_THREADS + tid;
-        if (e < LEAP_T * N) ((unsigned*) o + (ng & 1u ? (size_t) TMAX * N : 0))[e] = XNONE;
+        if (e < LEAP_T * N) q4e_stcg_u32(((unsigned*) o + (ng & 1u ? (size_t) TMAX * N : 0)) + e, XNONE);
         if (tid == 0) gb[bk] = ng + 1u;
     }
     Q4E_ST(14);
@@ -623,7 +623,7 @@ __global__ void GS_BOUND k_w_att_out(const float* part, const int* ppos, const i
             const float f = __shfl_sync(0xffffffffu, b < 32 ? f0 : f1, b & 31), l = __shfl_sync(0xffffffffu, b < 32 ? l0 : l1, b & 31);
             if (b < S) L = fmaf(l, f, L), o = fmaf(v[b], f, o);
         }
-        *now(t * 2048 + h * 256 + c) = __fmul_rn(o / L, sigm(z));
+        q4e_stcg_f32(now(t * 2048 + h * 256 + c), __fmul_rn(o / L, sigm(z)));
     }
     LeapX<TT, TP, GS_THREADS> X;
     Q4E_ST(11);
@@ -633,7 +633,7 @@ __global__ void GS_BOUND k_w_att_out(const float* part, const int* ppos, const i
     __syncthreads();
     leap_out<TT, PUT, true, true, DC>(R, X, xd, now, rb, nb, Y, ldy, xout, [&] { if (n > 2) R.template scales<2>(d, r0, lane), R.template scales<3>(d, r0, lane), R.template both<2>(q, r0, lane); });
     const int e = bk * GS_THREADS + tid;
-    if (e < LEAP_T * N) ((unsigned*) a + (ng & 1u ? (size_t) TMAX * N : 0))[e] = XNONE;
+    if (e < LEAP_T * N) q4e_stcg_u32(((unsigned*) a + (ng & 1u ? (size_t) TMAX * N : 0)) + e, XNONE);
     if (tid == 0) gf[bk] = ng + 1u;
 }
 
@@ -652,13 +652,13 @@ __global__ void __launch_bounds__(512) k_moe_x(const uint8_t* G, const uint8_t* 
     moe_gu_run<TYG, true, false, ROLL>(ps, G, U, sel, x, hn, T, inv, cnt);
     moe_down_run<TYD, SH, true, false, FL ? 2 : 1, ROLL>(Dw, [&](int i) { return ps[i & 7]; }, wsel, hn, y, shq, shd, shh, gs, gstride, T, inv, cnt, [&](const float4* p) {
         if (FL) {
-            uint4 u = __ldcv((const uint4*) p);
+            uint4 u = q4e_ldcv_u4((const uint4*) p);
 #pragma unroll 1
             for (unsigned n = 0; !come(u); ++n) {
                 if (n == FLOW_TRIES) __trap();
                 const unsigned t0 = (unsigned) clock();
                 while ((unsigned) clock() - t0 < 100u) {}   // (the last rows of the others come the same way)
-                u = __ldcv((const uint4*) p);
+                u = q4e_ldcv_u4((const uint4*) p);
             }
             return as_f4(u);
         }
@@ -668,7 +668,7 @@ __global__ void __launch_bounds__(512) k_moe_x(const uint8_t* G, const uint8_t* 
     });
     if constexpr (FL) {
         const int e = bk * 512 + tid;   // (at least LEAP_T N / 512 = 32 blocks)
-        if (e < LEAP_T * N) ((unsigned*) h)[(m0 & 1u ? (size_t) LEAP_T * N : 0) + e] = XNONE;
+        if (e < LEAP_T * N) q4e_stcg_u32(((unsigned*) h) + (m0 & 1u ? (size_t) LEAP_T * N : 0) + e, XNONE);
         if (tid == 0) mb[bk] = m0 + 1u;
     }
     Q4E_ST_SYNC();
@@ -690,18 +690,18 @@ __global__ void __launch_bounds__(512) k_moe_m(const uint8_t* G, const uint8_t* 
     int nr;
     moe_gum_run<TYG>(xs, pk, G, U, sel, x, hn, T, n0, nb0, mf + 56, c0, nr);
     moe_down_run<TYD, SH, true, false, 3>(Dw, [&](int i) { return (int) pk[i]; }, wsel, hn, y, shq, shd, shh, gs, gstride, T, inv, cnt, [&](const float4* p) {
-        uint4 u = __ldcv((const uint4*) p);
+        uint4 u = q4e_ldcv_u4((const uint4*) p);
 #pragma unroll 1
         for (unsigned n = 0; !come(u); ++n) {
             if (n == FLOW_TRIES) __trap();
             const unsigned t0 = (unsigned) clock();
             while ((unsigned) clock() - t0 < 100u) {}
-            u = __ldcv((const uint4*) p);
+            u = q4e_ldcv_u4((const uint4*) p);
         }
         return as_f4(u);
     }, xs);
     const int e = bk * 512 + tid;
-    if (e < LEAP_T * N) ((unsigned*) h)[(m0 & 1u ? (size_t) LEAP_T * N : 0) + e] = XNONE;
+    if (e < LEAP_T * N) q4e_stcg_u32(((unsigned*) h) + (m0 & 1u ? (size_t) LEAP_T * N : 0) + e, XNONE);
     if (tid == 0) {
         mf[bk] = m0 + 1u;
         // the tickets' number for the next launch, by a block whose down needed the group's first rows: all blocks of the group had made those, so they had read the old number

@@ -249,7 +249,7 @@ __device__ __forceinline__ void gdn_s_run(GdnSh<TT>& sh, const float* qkvz, cons
         }
         const float ss = __fadd_rn(__fadd_rn(P[0], P[2]), __fadd_rn(P[1], P[3]));
         ow[i] = ov * rsqrtf(ss / 128.f + eps) * nj * sg;
-        *at(t * 2048 + h * 128 + jq) = ow[i];
+        q4e_stcg_f32(at(t * 2048 + h * 128 + jq), ow[i]);
     }
     Q4E_ST(9);
     if constexpr (SEEN)
