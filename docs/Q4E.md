@@ -505,6 +505,7 @@ P100 cards.
 |---|---|---|---|
 | `q4_k_xl` (default) | Unsloth's UD-Q4_K_XL | 36 GB | both configs, 786,432 positions |
 | `q3_k_xl` | Unsloth's [UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL) | 19 GB (its second shard is UD-Q4_K_XL's) | both configs, 786,432 positions, **more of them on the cards**; the four-chat config reads in chunks of 4096 |
+| `q4_k_m` | Unsloth's [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M) | 24 GB (its second shard is UD-Q4_K_XL's) | both configs, as `q4_k_xl`. Measured on [two V100](#two-tesla-v100-32-gb), not yet on P100 |
 | `q5_k_xl` | Unsloth's [UD-Q5_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL) | 43 GB | one chat, **262,144 positions** on 16 GB cards |
 | `abliterated` | SC117's [abliterated UD-Q4_K_XL](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/4506910f25535c114bb2139213518677e6c1335e/UD-Q4_K_XL) | 25 GB (its second shard is Unsloth's) | both configs, as `q4_k_xl` |
 
@@ -706,8 +707,8 @@ the P100's kernels and bits.
 > card, Driver 580.196.07, CUDA 12.9, 46 GiB RAM, `UD-Q4_K_M`. The P100 build (`sm_60`) is unchanged.
 
 The same sources build for two **Tesla V100 32 GB** (`sm_70`, 80 SMs, 900 GB/s HBM2, Volta Tensor Cores) with `--v100`
-into `build-v100/`. Everything V100-specific sits behind `#if defined(Q4E_V100) && Q4E_V100`, leaving the P100 `sm_60`
-build byte for byte identical:
+into `build-v100/`. Everything V100-specific sits behind `#if defined(Q4E_V100) && Q4E_V100`, and the P100's
+`sm_60` kernels stay as they were ([compared](HISTORY.md)):
 
 - **Volta Tensor Core prompt path (`engine-q4e/src/q4e_v100.cuh`, `Q4E_V100_TC=1`).** Uses native `sm_70` `HMMA.884`
   Tensor Core GEMMs (FP16 inputs with FP32 accumulation) for the chunked prompt reader's dense projections, hyper-connection
@@ -716,7 +717,8 @@ build byte for byte identical:
 - **Volta L1-bypass coherence (`engine-q4e/src/q4e_meet.cuh`).** Volta's write-back L1 cache hides plain inter-block and
   P2P stores from polling SMs that Pascal's write-through L1 exposed. On V100, `Q4E_MEET` defaults to `1` (`__threadfence()`
   in `grid_meet`) and the 404 Engine's inter-block/P2P handoffs and `XNONE`/`XNIL` resets use `st.global.cg` / `st.global.wt`
-  and `__ldcg` via helpers that compile to plain stores/loads on Pascal.
+  and `__ldcg` via helpers. On the other cards the helpers are macros, the plain store or load itself: as functions they gave
+  the P100 other machine code.
 - **No-P2P fused decode (`solo` + `mix5` + `leapin` + `leaprt` + `leapmoe` + `leapflow`).** On V100 without P2P, `k_w_mix5`
   and `k_moe_x` run cleanly over the host-memory exchange path, keeping all 404 Engine writing wins available even on
   PCIe-only boards without peer access.
@@ -1609,7 +1611,8 @@ after a load), 155 MB more a card, writing unchanged. Not the same bits: one 15k
   questions read in 160 ms each and answered alongside it). Two conversations longer than the large extra slot take turns:
   the second one's prompt, or its reply once its slot is full, waits for the first one's reply to end (Strata's server, taught
   by `setup.sh`, retries for up to ~40 minutes, a try a second). A fifth conversation waits for a free slot.
-- 404 Engine's writing kernels and ours of 1 Jan 2027 run on two P100; several conversations at once use most of them, other cards none.
+- 404 Engine's writing kernels and ours of 1 Jan 2027 are on in the configs for two P100, where several conversations at once use most of them. The V100's
+  four-chat config has a part of them. For other cards `setup.sh` leaves them out.
 - Two cards only.
 
 ## Credits

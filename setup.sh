@@ -48,7 +48,8 @@
 #                    SC117's abliterated UD-Q4_K_XL (refusals removed from 78 dense tensors; its second shard is Unsloth's
 #                    UD-Q4_K_XL's, so with that file in --models it is hard-linked, not downloaded; the q4_k_xl profiles);
 #                    q3_k_xl, Unsloth's UD-Q3_K_XL (19.4 GB; gate/up experts in IQ3_S and IQ4_XS: 5.4 GB smaller than
-#                    UD-Q4_K_XL, lossy against it; its second shard is UD-Q4_K_XL's too, hard-linked the same way)
+#                    UD-Q4_K_XL, lossy against it; its second shard is UD-Q4_K_XL's too, hard-linked the same way);
+#                    q4_k_m, Unsloth's UD-Q4_K_M (23.7 GB; the second shard the same way; measured on two V100 only)
 #   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
 #   --strata DIR     an existing Strata checkout at v0.2.9 instead of DATA/strata-v0.2.9
 #   --no-pictures    no projector download, no encoder build, a profile without pictures
@@ -443,9 +444,9 @@ qwen4_mtp_update() {
   if [ -f "$MODELS/.verified" ]; then sed -i "/^$f /d" "$MODELS/.verified"; fi   # checked whole again below
 }
 [ "$MODEL" = qwen4_35b ] && [ "$QUANT" = q4_k_xl ] && qwen4_mtp_update
-# SC117's second shard and UD-Q3_K_XL's are Unsloth's UD-Q4_K_XL's, byte for byte (the same SHA-256): a hard link (or a copy)
+# SC117's second shard, UD-Q3_K_XL's and UD-Q4_K_M's are Unsloth's UD-Q4_K_XL's, byte for byte (the same SHA-256): a hard link (or a copy)
 # instead of 11.5 GB
-if [ "$MODEL" = qwen4_35b ] && [ "$CHECK" = 0 ] && { [ "$QUANT" = abliterated ] || [ "$QUANT" = q3_k_xl ]; }; then
+if [ "$MODEL" = qwen4_35b ] && [ "$CHECK" = 0 ] && { [ "$QUANT" = abliterated ] || [ "$QUANT" = q3_k_xl ] || [ "$QUANT" = q4_k_m ]; }; then
   a=$MODELS/${QWEN4_FILES[1]} b=$MODELS/${NEEDED[1]}
   if [ ! -e "$b" ] && [ -f "$a" ] && [ "$(stat -L -c %s "$a")" = "${SIZE[${QWEN4_FILES[1]}]}" ]; then
     ln "$a" "$b" 2>/dev/null || cp "$a" "$b"

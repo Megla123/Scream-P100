@@ -106,6 +106,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **1 Jan 2027 (late):** 🤝 **Qwen4-35B-A3B on two Tesla V100 32 GB.**
+  - **`engine-q4e/build.sh --v100`** (duskglow, [#142](https://github.com/Megla123/Scream-P100/pull/142), which began as a fork in [#135](https://github.com/Megla123/Scream-P100/issues/135)): the same sources for Volta (sm_70, 80 SMs). The prompt is read with the tensor cores, which multiply in f16 and add in f32.
+    What blocks and cards leave for each other while they run goes past Volta's L1 cache, because a waiting block would not see it there. Two V100 PCIe 32 GB at 150 W, without P2P, UD-Q4_K_M: 16,384 tokens read at 3,505 tok/s (2,721 with the P100's f16 kernels),
+    writing at 232.6 instead of 197.1 without 404 Engine's kernels, with the same tokens. 512k of context and three more chats of 160k fit on the cards. The numbers are duskglow's: we have no V100.
+  - **Two P100** keep what they had: the V100's helpers first gave 131 of the 1,564 kernels other machine code. As macros they leave 1,560 byte for byte as they were, and the source of the other four is the same (two builds of one source differ in a few kernels anyway). The configs that `setup.sh` writes for the other cards and weights are the same, byte for byte.
+  - **UD-Q4_K_M** (`--quant q4_k_m`), 1.1 GB smaller than UD-Q4_K_XL, came with it. On two P100 it gets UD-Q4_K_XL's settings; nobody has run it there yet.
+  - **Mistral's test program** (SocketSmith, [#162](https://github.com/Megla123/Scream-P100/pull/162)): a sweep with `mk=` or `wt=` has its buffers now also when it starts without drafts.
 - **1 Jan 2027 (night):** 🤝 **Agnes 3.1 Flash on q4e, and copied text on two Titan Xp.**
   - **Agnes 3.1 Flash** (dexmac221, [#160](https://github.com/Megla123/Scream-P100/pull/160), asked for in [#148](https://github.com/Megla123/Scream-P100/issues/148)): Qwen4-35B-A3B's sizes with 48 layers; 16-19 come again as 20-23 and as 24-27, with states and K/V of their own but on one copy of the weights. q4e takes the number of layers from the file.
     Two Titan Xp, Q4_K_M, 128k of context: a story at 122 tok/s, a program at 208. Agnes has not run on a P100. A stand-in has: our Qwen4 file read as 48 layers writes the same replies with one copy of the repeated layers as with a copy for each (13 of 13), and the same without drafts (12 of 12). Qwen4 is as before: in our five files of it (Q2 to Q5 and an abliterated one) the engine finds 40 layers and no repeated one, and no kernel has changed.

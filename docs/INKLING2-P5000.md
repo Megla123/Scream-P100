@@ -83,7 +83,7 @@ P5000s these GEMVs are memory-bandwidth bound (`k_gemv8_t1w` microbenchmark: 220
 CLI generation 46.0 -> 46.8 tok/s), so the speed-up is small. On four real prompts the last-row KL against the f32 build is
 4.1e-4 to 3.5e-3 (median 7.4e-4), argmax the same in 4 of 4, greedy 32 tokens the same in 3 of 4 (the fourth changes a word
 after the first token); on a random-token prompt KL reaches 3.5e-2, inside the q8_1 range llama.cpp shows against f32 (0 to
-0.04, 0.014 average, [INKLING2.md](INKLING2.md#quality)). Leave off unless a lossy Q8S path is wanted.
+0.04, 0.014 average, [INKLING2.md](INKLING2.md#speed)). Leave off unless a lossy Q8S path is wanted.
 
 ### Opt-in DP4A prompt products (`INK2_PF_DP4A=1`, off)
 
