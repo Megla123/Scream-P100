@@ -4645,6 +4645,18 @@ struct Engine {
         if (!std::equal(pin_prefix.begin(), pin_prefix.begin() + pos0, hist.begin()) || !std::equal(pin_prefix.begin() + pos0, pin_prefix.end(), ids)) return -1;
         return np;
     }
+    // where a prompt's last message begins when that is a question, in a read of ids[0..n) at pos0 (up to the opening of the reply): a point there too.
+    // A chat app that puts notes or the time into the last question only takes them out of it a turn later, so its next prompt parts from this one
+    // inside this message, and the point of ckpt_due before it lies up to 4,096 tokens back (5 s on two Titan Xp). Not before a tool's result (an
+    // agent's prompts go on from their end), nor within PARK_NEAR tokens of the read's start: save_point would not take it, and a shorter chunk costs
+    // (0.13 s there). Q4E_ASK_POINT=0: none. -1: this read has no such place
+    int ask_boundary(const int* ids, int n, int pos0) {
+        static const bool on = [] { const char* e = std::getenv("Q4E_ASK_POINT"); return !(e && std::string(e) == "0"); }();
+        if (!on || !park_ready()) return -1;
+        int i = n;
+        while (i > 0 && ids[i - 1] != 248045) --i;   // behind the last <|im_start|>: the role (as park_kind)
+        return i > PARK_NEAR && i < n && ids[i] != 13766 ? pos0 + i - 1 : -1;
+    }
     static size_t park_cap() {
         static const size_t v = [] {
             const char* env = std::getenv("Q4E_PARK_MIB");

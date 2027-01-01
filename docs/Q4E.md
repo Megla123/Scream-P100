@@ -644,6 +644,7 @@ the P100's kernels and bits.
 | `Q4E_CKP_LOAD=0` | at load | the recurrent states' checkpoint (~33 MB a card) taken at the first prompt read's end, as before 13 Dec (issue #56: on a card the K/V and the slots had filled, that allocation failed) |
 | `Q4E_MEMLOG=1` | off | the cards' free memory after a prompt read and after its checkpoint, on stderr |
 | `CUDA_MODULE_LOADING` | `EAGER` | q4e sets `EAGER` unless the environment says otherwise: every kernel's code (~40 MB a card) is on the cards before the K/V cache takes what is left, not loaded during the first prompt read |
+| `Q4E_ASK_POINT` | 1 | (1 Jan 2027) 0: no point where the prompt's last question begins ([below](#a-prompt-that-goes-back-31-dec-2026)) |
 | `Q4E_CKP_EVERY` | 4096 (65536 without the pool; before 31 Dec always) | positions between the places of a chunked read that a later prompt can go back to; with the pool of parked conversations they lie farther apart the farther they are from the prompt's end ([below](#a-prompt-that-goes-back-31-dec-2026)). 0: none |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_PF_DP4A` | 0 (off) | 1: the sm_61 build's 32-token prompt products (Dense8, HcUp, MoeGU, MoeDown) on int8 activations (q8 per 32) and native DP4A, **lossy** against the f32 path; 2: only MoeGU/MoeDown, Dense8/HcUp stay f32. Read 8192 in 4096-chunks: 865 → 1185 tok/s (`=1`) or 951 (`=2`); `=1` gives KL median 2.7e-2 against the windows on four short prompts, `=2` 2.2e-2; 16 greedy tokens identical to f32 chunks on all 9 long/short test prompts (`=1`). Only the sm_61 build has it |
@@ -1014,6 +1015,11 @@ Now a prompt finds more places to go on from:
   distance to the end doubles, so does the gap. A prompt that parts from this one close to its end reads up to ~5,000 tokens again, one that
   parts *d* tokens before it up to about 3 *d*. A point shares its conversation's pieces in the pool and costs its states only, ~38 MB a card.
   `Q4E_CKP_EVERY` sets the 4,096.
+- **At the last question** (1 Jan 2027). A chunked read also saves the states where the prompt's last message begins, when that is a question: the chunk
+  that would cross the place ends there. A chat app that puts the time or its notes into the last question only takes them out of it a turn later, so
+  its next prompt goes on from this place and reads that question, its reply and the new question. There is none before a tool's result, nor within 64
+  tokens of where the read starts (a turn that only adds to the conversation). The chunk more costs 0.1 s on two Titan Xp.
+  `Q4E_ASK_POINT=0`: none.
 - **A program's instructions.** With `"auto_pin": true` the server marks the system prompt and its tools as a
   [shared prefix](#a-shared-prefix-kept-parked-pin-stein3s-54), so a new conversation reads only what follows them. The instructions of several
   programs are kept side by side.
@@ -1034,6 +1040,21 @@ The wait before the reply begins, through Strata's server on our two P100 at 125
 | A new conversation behind 7,800 tokens of instructions | 3.9 s | **0.19 s** |
 | A chat app's next question, with the time in the last message only | ~4 s | **0.4-0.6 s** |
 | The next question about a document of 27,000 tokens | ~14 s | **1.4-1.8 s** |
+
+On two Titan Xp, which read 860 tokens/s, a made-up conversation of 12,600 tokens with notes in the last question only (1 Jan 2027, one run each, the
+Titan's config with `"auto_pin": true`):
+
+| Request | 13 Dec | 31 Dec | **with the point at the last question** |
+|---|---:|---:|---:|
+| First read | 14.7 s | 14.9 s | 14.9 s |
+| The same question with other notes | 14.9 s | 5.0 s | **0.37 s** |
+| The next question | 15.0 s | 5.0 s | **0.39-0.55 s** |
+| A new conversation behind 2,841 tokens of instructions | 3.5 s | 0.08 s | 0.08 s |
+| Back to the first conversation, a new question | 15.1 s | 5.2 s | **0.41 s** |
+| A message about 1,300 tokens before the end rewritten | 15.2 s | 5.2 s | 5.1 s |
+| A message about 7,700 tokens before the end rewritten | 15.3 s | 11.8 s | 11.7 s |
+
+With `Q4E_CKP_EVERY=1024` the message rewritten near the end took 2.75 s: worth having on slow readers.
 
 **Checked** with made-up conversations that have facts in them. Nine requests change the end, come back after another conversation, have an old
 message rewritten or their middle left out: nine right answers, and none knows a fact that its text no longer has; the same with both configs that
