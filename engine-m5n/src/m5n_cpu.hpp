@@ -35,6 +35,7 @@ public:
     void finish();   // the caller helps with what is left, back when every row is out; nothing to do: at once
     void run(const CpuJob* jobs, int n, const float* lat, int T, float* out) { start(jobs, n, lat, T, out), finish(); }
     static bool supported();
+    static int auto_cores();   // the cores a card M5N_CPU=auto asks for
     static const char* wants();   // what a processor lacks that is not
     static void none(float* p, size_t n, uint32_t word);         // p[0 .. n) = word (n a multiple of 8)
     static bool wait(const float* p, size_t n, uint32_t word);   // until none of p[0 .. n) is word any more; false: not within ~2 s

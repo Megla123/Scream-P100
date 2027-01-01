@@ -1282,13 +1282,15 @@ struct Engine {
     std::vector<std::vector<float>> lay;   // dumps: [block] -> rows of the token's streams in ggml's layout
 
     // k_gdp_go's and k_sd_go's 56 blocks wait for each other, so all of them have to be on the card at once: an SM each. A GP102 has 30 SMs and a GP104 20: there the launches before. Of k_gwr's blocks
-    // only the first ones, a token each, wait for the others' rows of the router, and the others wait for nobody: it runs anywhere. Without the other two it is a little slower than the launches before
-    // it, so there it is on only where the processors compute experts (M5N_CPU), who need the picks and the latents as early as it has them
+    // only the first ones, a token each, wait for the others' rows of the router, and the others wait for nobody: it runs anywhere. Without the other two it is a little faster than the launches before it
+    // on a GP102 and a little slower on an AD104 and a GA106, so there it is on in a build for sm_61, where the processors compute experts (M5N_CPU), who need the picks and the latents as early as it
+    // has them, or where M5N_GWR asks for it (gwr_few)
     bool whole = true;
+    bool gwr_few = M5N_ARCH == 61;
     explicit Engine(Model& m) : M(m) {
         for (int c = 0, n = 0; c < NC; ++c)
             if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, c) != cudaSuccess || n < 56) whole = false;
-        if (!whole) std::fprintf(stderr, "m5n: fewer than 56 SMs a card: a window's joined launches (M5N_GDPS=2, M5N_SJ; M5N_GWR without M5N_CPU) stay off\n"), mvp_b = 512;
+        if (!whole) std::fprintf(stderr, "m5n: fewer than 56 SMs a card: a window's joined launches (M5N_GDPS=2, M5N_SJ%s) stay off\n", gwr_few ? "" : "; M5N_GWR without M5N_CPU"), mvp_b = 512;
         CK(cudaHostAlloc((void**) &hemb, N * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc((void**) &hlog, (size_t) VOCAB * 4, cudaHostAllocPortable));
     }
@@ -2222,12 +2224,12 @@ struct Engine {
     };
     std::shared_ptr<NodeTab> cpu_tab[NC];
     void cpu_init() {
-        const bool own = env("M5N_CPU") && !std::strcmp(env("M5N_CPU"), "auto");   // (run_server.sh) five threads a card where every card has eight cores of its own
+        const bool own = env("M5N_CPU") && !std::strcmp(env("M5N_CPU"), "auto");   // (run_server.sh) five threads a card where every card has eight cores of its own, six in an AVX2 build
         cpu = own ? 5 : env("M5N_CPU") ? atoi(env("M5N_CPU")) : 0;
         if (cpu <= 0) return;
         std::string why[NC];
         for (int c = 0; own && c < NC; ++c)
-            if (const size_t n = node_cpus(c).size(); n < 8) why[0] = "M5N_CPU=auto: card " + std::to_string(c) + " has " + std::to_string(n) + " cores beside it, 8 wanted";
+            if (const size_t n = node_cpus(c).size(); n < (size_t) CpuExperts::auto_cores()) why[0] = "M5N_CPU=auto: card " + std::to_string(c) + " has " + std::to_string(n) + " cores beside it, " + std::to_string(CpuExperts::auto_cores()) + " wanted";
         std::vector<float> act;
         if (!CpuExperts::supported()) why[0] = CpuExperts::wants();
         else if (!why[0].empty()) {}
@@ -2536,7 +2538,7 @@ struct Engine {
     bool gwr_on(const Card& K, const Block& b) {
         const bool gdp = b.kind == K_GDP;
         const Mat16& m = gdp ? b.gw : b.aw;
-        return (whole || cpu_on(K)) && gwr >= (gdp ? 1 : 2) && (gdp || xsep) && K.gcap && wmir_on() && wovl && rt4 && nk && b.moe && b.router16.d && b.ldown.q && m.q && m.cols == N && m.rows % 2 == 0 && b.ldown.rows == LAT;
+        return (whole || gwr_few || cpu_on(K)) && gwr >= (gdp ? 1 : 2) && (gdp || xsep) && K.gcap && wmir_on() && wovl && rt4 && nk && b.moe && b.router16.d && b.ldown.q && m.q && m.cols == N && m.rows % 2 == 0 && b.ldown.rows == LAT;
     }
     bool gwr_go(Card& K, const Block& b, int il, int T) {   // true: the only one of a window (a few blocks of a model): nobody sets its count back
         Win& W = K.win;
@@ -6144,7 +6146,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_MVP")) E.mvp = atoi(v);
     if (const char* v = env("M5N_GDPS")) E.gdps = atoi(v);
     if (const char* v = env("M5N_SJ")) E.sj = atoi(v);
-    if (const char* v = env("M5N_GWR")) E.gwr = atoi(v);
+    if (const char* v = env("M5N_GWR")) E.gwr = atoi(v), E.gwr_few = true;
     if (const char* v = env("M5N_CPU_ON")) E.cpu_sw = atoi(v);
     if (const char* v = env("M5N_W1")) E.w1 = atoi(v);
     if (const char* v = env("M5N_CPU_BUS")) E.cpu_bus = atoi(v);
@@ -7413,7 +7415,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_MVP")) E.mvp = atoi(v);
     if (const char* v = env("M5N_GDPS")) E.gdps = atoi(v);
     if (const char* v = env("M5N_SJ")) E.sj = atoi(v);
-    if (const char* v = env("M5N_GWR")) E.gwr = atoi(v);
+    if (const char* v = env("M5N_GWR")) E.gwr = atoi(v), E.gwr_few = true;
     if (const char* v = env("M5N_CPU_ON")) E.cpu_sw = atoi(v);
     if (const char* v = env("M5N_W1")) E.w1 = atoi(v);
     if (const char* v = env("M5N_CPU_BUS")) E.cpu_bus = atoi(v);
