@@ -2204,12 +2204,12 @@ struct Engine {
     };
     std::shared_ptr<NodeTab> cpu_tab[NC];
     void cpu_init() {
-        const bool own = env("M5N_CPU") && !std::strcmp(env("M5N_CPU"), "auto");   // (run_server.sh) five threads a card where every card has eight cores of its own
+        const bool own = env("M5N_CPU") && !std::strcmp(env("M5N_CPU"), "auto");   // (run_server.sh) five threads a card where every card has eight cores of its own, six in an AVX2 build
         cpu = own ? 5 : env("M5N_CPU") ? atoi(env("M5N_CPU")) : 0;
         if (cpu <= 0) return;
         std::string why[NC];
         for (int c = 0; own && c < NC; ++c)
-            if (const size_t n = node_cpus(c).size(); n < 8) why[0] = "M5N_CPU=auto: card " + std::to_string(c) + " has " + std::to_string(n) + " cores beside it, 8 wanted";
+            if (const size_t n = node_cpus(c).size(); n < (size_t) CpuExperts::auto_cores()) why[0] = "M5N_CPU=auto: card " + std::to_string(c) + " has " + std::to_string(n) + " cores beside it, " + std::to_string(CpuExperts::auto_cores()) + " wanted";
         std::vector<float> act;
         if (!CpuExperts::supported()) why[0] = CpuExperts::wants();
         else if (!why[0].empty()) {}

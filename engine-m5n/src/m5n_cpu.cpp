@@ -386,6 +386,13 @@ struct CpuExperts::Work {
     alignas(64) float h[CX_MAXJ][FEC];
     alignas(64) uint32_t nz[CX_MAXJ][DNB];
 };
+int CpuExperts::auto_cores() {
+#ifdef M5N_AVX2
+    return 6;   // (1 Jan 2027: a Xeon E5-2673 v3 with six cores a card, no P2P: writing 27 % faster with five threads)
+#else
+    return 8;
+#endif
+}
 const char* CpuExperts::wants() {
 #ifdef M5N_AVX2
     return "no AVX2 with FMA and BMI2";
