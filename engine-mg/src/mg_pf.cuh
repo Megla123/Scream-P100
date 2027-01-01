@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 
 #include "mg_kern.cuh"
 
@@ -211,6 +212,71 @@ struct DenseKT {   // IL (21 Dec): the rows interleaved in groups of 32 (mg_lr.c
     }
 };
 using DenseK = DenseKT<false>;
+// Compact IL32 uniform Q4_K problem for k_gemm (MG_Q4C=1): 136 B/block (32 x float2(d*sc, dm*m) + 8 x 32 x uint4 nibbles)
+struct RawC {
+    uint4 a;
+    float2 c;
+};
+struct DenseKC {
+    using Weight = RawC;
+    const uint8_t* W;
+    int M, K, nb;
+    const __half* X;
+    int ldx, T;
+    float* Y;
+    int ldy;
+    struct Tile {
+        int r0, t0, nt;
+    };
+    template <int BM, int BT>
+    __device__ bool setup(Tile& c) const {
+        c.r0 = blockIdx.x * BM;
+        c.t0 = blockIdx.y * BT;
+        c.nt = min(BT, T - c.t0);
+        return c.nt > 0;
+    }
+    __device__ void wload(const Tile& c, int lr, int h, int k0, RawC& r) const {
+        constexpr size_t GB = 4352, HO = 256;
+        const int row = min(c.r0 + lr, M - 1), l = row & 31;
+        const uint8_t* gp = W + ((size_t) (row >> 5) * nb + (k0 >> 8)) * GB;
+        r.c = __ldg(((const float2*) gp) + l);
+        r.a = __ldg((const uint4*) (gp + HO) + (2 * ((k0 >> 6) & 3) + h) * 32 + l);
+    }
+    __device__ void wdec(const Tile&, const RawC& r, int, int, uint4* out) const {
+        const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+        const half2 a0 = dupf(r.c.x), b0 = dupf(-r.c.y), o = u2h(0x64006400u);
+        uint32_t lo[4], hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            lo[k] = wa[k] & 0x0F0F0F0Fu;
+            hi[k] = (wa[k] >> 4) & 0x0F0F0F0Fu;
+        }
+        auto cv = [&](uint32_t v, uint32_t sel) { return h2u(__hfma2(__hsub2(b2h(v, sel), o), a0, b0)); };
+        out[0] = make_uint4(cv(lo[0], 0x4140u), cv(lo[0], 0x4342u), cv(lo[1], 0x4140u), cv(lo[1], 0x4342u));
+        out[1] = make_uint4(cv(lo[2], 0x4140u), cv(lo[2], 0x4342u), cv(lo[3], 0x4140u), cv(lo[3], 0x4342u));
+        out[2] = make_uint4(cv(hi[0], 0x4140u), cv(hi[0], 0x4342u), cv(hi[1], 0x4140u), cv(hi[1], 0x4342u));
+        out[3] = make_uint4(cv(hi[2], 0x4140u), cv(hi[2], 0x4342u), cv(hi[3], 0x4140u), cv(hi[3], 0x4342u));
+    }
+    __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (X + (size_t) (c.t0 + tl) * ldx) : nullptr; }
+    template <int TL, int RL>
+    __device__ void epi(const Tile& c, int tl0, int lr0, const float (&s)[TL][RL]) const {
+#pragma unroll
+        for (int i = 0; i < TL; ++i) {
+            if (tl0 + i >= c.nt) break;
+            float* y = Y + (size_t) (c.t0 + tl0 + i) * ldy + c.r0 + lr0;
+            if (RL == 8 && c.r0 + lr0 + 7 < M && (ldy & 3) == 0) {
+                *(float4*) y = make_float4(s[i][0], s[i][1], s[i][2], s[i][3]);
+                *(float4*) (y + 4) = make_float4(s[i][4], s[i][5], s[i][6], s[i][7]);
+            } else {
+#pragma unroll
+                for (int r = 0; r < RL; ++r)
+                    if (c.r0 + lr0 + r < M) y[r] = s[i][r];
+            }
+        }
+    }
+};
+template <class P, class = void> struct WeightOf { using type = Raw; };
+template <class P> struct WeightOf<P, std::void_t<typename P::Weight>> { using type = typename P::Weight; };
 inline bool g_il = !(std::getenv("MG_LR") && std::atoi(std::getenv("MG_LR")) == 0);   // MG_LR=0: ggml's row order, k_mv16 for one token
 
 // The tiled product (q4e's k_gemm with Q4E_PF_ROT = Q4E_PF_EARLY = 1). NT threads: RG row groups of RL rows (BM = RG RL weight rows)
@@ -225,7 +291,7 @@ __global__ void __launch_bounds__(NT) k_gemm(const P p) {
     typename P::Tile c;
     if (!p.template setup<BM, BT>(c)) return;
     const int tid = threadIdx.x, ni = tid % RG, ti = tid / RG;
-    Raw raw[UPT];
+    typename WeightOf<P>::type raw[UPT];
     uint4 xv[XPT];
     auto fetch = [&](int k0) {
 #pragma unroll
@@ -634,7 +700,7 @@ inline int g_pf_dp4a = std::getenv("MG_PF_DP4A") ? std::atoi(std::getenv("MG_PF_
 inline int g_gemm = std::getenv("MG_GEMM") ? std::atoi(std::getenv("MG_GEMM")) : 4;   // 20 Dec: 4 (128 x 128) +4 %, the same bits
 #endif
 inline int g_fold = std::getenv("MG_FOLD") ? std::atoi(std::getenv("MG_FOLD")) : 1;   // tile 2: k-steps a fold; tile 4: 1 plain, 2 / 4 plain every 2 / 4 k-steps, 3 pairs, 5 pairs every 2
-inline void gemm_q4k(const uint8_t* W, int M, int nb, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
+inline void gemm_q4k(const uint8_t* W, int M, int nb, const __half* X, int T, float* Y, int ldy, cudaStream_t st, int compact = 0) {
     if (!g_il && g_pf_half >= 2 && (g_pf_half == 3 || (size_t) M * nb * QK >= (size_t) 50000000)) {   // 2: gate|up (133 M), down (66 M)
         gemm_half(W, M, nb, X, T, Y, ldy, st);
         return;
@@ -679,18 +745,23 @@ inline void gemm_q4k(const uint8_t* W, int M, int nb, const __half* X, int T, fl
         return;
     }
 #endif
-    if (g_il && gemm3(W, M, nb, X, T, Y, ldy, st)) return;
+    if (g_il && gemm3(W, M, nb, X, T, Y, ldy, st, compact)) return;
     if (g_il) {
         // tiles of 128 tokens; a rest of up to 64 in tiles of its size (22 Dec: a tile costs the same however many of its tokens are real,
         // so 175 tokens cost 256). The same bits in every tile
         static const bool rests = !(std::getenv("MG_REST") && std::atoi(std::getenv("MG_REST")) == 0);
         const int K = nb * QK, rest = T % 128, big = rests && rest > 0 && rest <= 64 ? T - rest : T;
-        if (big > 0) k_gemm<DenseKT<true>, 256, 16, 8, 8><<<dim3(cdiv(M, 128), cdiv(big, 128)), 256, 0, st>>>(DenseKT<true>{W, M, K, nb, X, K, big, Y, ldy});
-        if (big < T) {
-            const DenseKT<true> p{W, M, K, nb, X + (size_t) big * K, K, T - big, Y + (size_t) big * ldy, ldy};
-            if (T - big > 32) k_gemm<DenseKT<true>, 256, 16, 8, 4><<<dim3(cdiv(M, 128), 1), 256, 0, st>>>(p);
-            else k_gemm<DenseKT<true>, 128, 16, 8, 4><<<dim3(cdiv(M, 128), 1), 128, 0, st>>>(p);
-        }
+        auto launch = [&](auto prob) {
+            using Prob = decltype(prob);
+            if (big > 0) k_gemm<Prob, 256, 16, 8, 8><<<dim3(cdiv(M, 128), cdiv(big, 128)), 256, 0, st>>>(Prob{W, M, K, nb, X, K, big, Y, ldy});
+            if (big < T) {
+                const Prob p{W, M, K, nb, X + (size_t) big * K, K, T - big, Y + (size_t) big * ldy, ldy};
+                if (T - big > 32) k_gemm<Prob, 256, 16, 8, 4><<<dim3(cdiv(M, 128), 1), 256, 0, st>>>(p);
+                else k_gemm<Prob, 128, 16, 8, 4><<<dim3(cdiv(M, 128), 1), 128, 0, st>>>(p);
+            }
+        };
+        if (compact) launch(DenseKC{});
+        else launch(DenseKT<true>{});
         return;
     }
     const DenseK p{W, M, nb * QK, nb, X, nb * QK, T, Y, ldy};

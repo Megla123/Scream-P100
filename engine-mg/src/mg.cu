@@ -99,7 +99,8 @@ static void deq_q4k_row(const uint8_t* row, int nb, float* y) {
 
 struct Mat {   // Q4_K rows on a card
     uint8_t* d = nullptr;
-    int rows = 0, nb = 0;
+    int rows = 0, nb = 0, compact = 0;   // compact: 0 stock IL32 (144 B), 1 exact uniform float2 (136 B, MG_Q4C=1)
+    int blk_bytes() const { return compact ? QBC : QB; }
 };
 struct Layer {
     Mat qkvg, o, gu, fd;   // the card's rows of Wq | Wk | Wv | Wgate (4352), Wo's columns, its rows of ffn gate | up (19968), Wdown's columns
@@ -187,24 +188,45 @@ static float* up_f32(Card& K, const q4e::GTensor& t) {
 }
 // a matrix's rows (ggml's order, gathered on the host) to the card; MG_LR=1 (default, 21 Dec): interleaved by 32 rows (IL32, mg_lr.cuh)
 static void up_mat(Card& K, Mat& m, const uint8_t* h) {
-    const size_t bytes = (size_t) m.nb * QB * m.rows;
-    m.d = (uint8_t*) dalloc(K, bytes);
     if (!g_il) {
+        m.compact = 0;
+        const size_t bytes = (size_t) m.nb * QB * m.rows;
+        m.d = (uint8_t*) dalloc(K, bytes);
         CK(cudaMemcpy(m.d, h, bytes, cudaMemcpyHostToDevice));
         return;
     }
     if (m.rows % 32) throw std::runtime_error("mg: a matrix's rows are not whole groups of 32");
-    std::vector<uint8_t> t(bytes);
     constexpr int nt = 4;
     const int ng = m.rows / 32;
-    const size_t gb = (size_t) 32 * m.nb * QB;
+    const size_t src_gb = (size_t) 32 * m.nb * QB;
+    bool use_c = false;
+#if !MG_F32
+    if (g_q4c) {
+        bool u[nt];
+        std::vector<std::thread> chk;
+        for (int i = 0; i < nt; ++i)
+            chk.emplace_back([&, i]() {
+                const int a = (int) ((int64_t) ng * i / nt), b = (int) ((int64_t) ng * (i + 1) / nt);
+                u[i] = is_uniform_q4k(h + src_gb * a, 32 * (b - a), m.nb);
+            });
+        for (auto& x : chk) x.join();
+        use_c = u[0] && u[1] && u[2] && u[3];
+    }
+#endif
+    m.compact = use_c ? 1 : 0;
+    const int bb = m.blk_bytes();
+    const size_t dst_gb = (size_t) 32 * m.nb * bb;
+    const size_t bytes = (size_t) m.nb * bb * m.rows;
+    m.d = (uint8_t*) dalloc(K, bytes);
+    std::vector<uint8_t> t(bytes);
     std::vector<std::thread> th;
     float sm[nt];
     for (int i = 0; i < nt; ++i)
         th.emplace_back([&, i]() {
             const int a = (int) ((int64_t) ng * i / nt), b = (int) ((int64_t) ng * (i + 1) / nt);
-            to_il32(h + gb * a, 32 * (b - a), m.nb, t.data() + gb * a);
-            sm[i] = q4k_scmax(h + gb * a, (size_t) 32 * (b - a) * m.nb);
+            if (use_c) to_il32_c(h + src_gb * a, 32 * (b - a), m.nb, t.data() + dst_gb * a);
+            else to_il32(h + src_gb * a, 32 * (b - a), m.nb, t.data() + dst_gb * a);
+            sm[i] = q4k_scmax(h + src_gb * a, (size_t) 32 * (b - a) * m.nb);
         });
     for (auto& x : th) x.join();
     wide_add(m.d, bytes, *std::max_element(sm, sm + nt));
@@ -580,10 +602,12 @@ struct Engine {
         const size_t segs = (size_t) TT * ldy;
         const int key = f.rl * 1000 + f.wpb * 100 + f.ts;
         switch (key) {
-#define MG_LR_CASE(R, B, S)                                                                                                                  \
-    case R * 1000 + B * 100 + S:                                                                                                             \
-        if constexpr (lr_used(TT, R * 1000 + B * 100 + S)) k_lr<TT, R, B, S><<<g, nt, 0, K.st>>>(W, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, segs); \
-        else throw std::runtime_error("mg: this k_lr is not built (MG_LR_ALL)");                                                              \
+#define MG_LR_CASE(R, B, S)                                                                                                                       \
+    case R * 1000 + B * 100 + S:                                                                                                                  \
+        if constexpr (lr_used(TT, R * 1000 + B * 100 + S)) {                                                                                      \
+            if (m.compact) k_lr_c<TT, R, B, S><<<g, nt, 0, K.st>>>(m.d, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, segs);                        \
+            else k_lr<TT, R, B, S><<<g, nt, 0, K.st>>>(W, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, segs);                                      \
+        } else throw std::runtime_error("mg: this k_lr is not built (MG_LR_ALL)");                                                                \
         break;
             MG_LR_CASE(1, 2, 4) MG_LR_CASE(1, 4, 4) MG_LR_CASE(2, 4, 4) MG_LR_CASE(1, 4, 8) MG_LR_CASE(1, 8, 8) MG_LR_CASE(2, 8, 8)
 #undef MG_LR_CASE
@@ -661,7 +685,8 @@ struct Engine {
     }
     template <int TT, int RL, int WPB>
     void lw_go(Card& K, const Mat& m, const LrX& lx, float* y, int ldy) {
-        k_lw<TT, RL, WPB><<<nsm[K.c], WPB * 32, lw_smem(m.nb, TT), K.st>>>((const uint4*) m.d, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, (size_t) TT * ldy);
+        if (m.compact) k_lw_c<TT, RL, WPB><<<nsm[K.c], WPB * 32, lw_smem(m.nb, TT), K.st>>>(m.d, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, (size_t) TT * ldy);
+        else k_lw<TT, RL, WPB><<<nsm[K.c], WPB * 32, lw_smem(m.nb, TT), K.st>>>((const uint4*) m.d, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, (size_t) TT * ldy);
     }
     // rows a lane and warps by the window's size: free (the bits stay)
     template <int TT>
@@ -861,7 +886,7 @@ struct Engine {
             int h = 0;
             for (int a = 0; a < T; a += part, ++h) {
                 const int b = std::min(T, a + part);
-                gemm_q4k(W->d, W->rows, W->nb, X + (size_t) a * ldx, b - a, K.part + (size_t) a * N, N, K.st);
+                gemm_q4k(W->d, W->rows, W->nb, X + (size_t) a * ldx, b - a, K.part + (size_t) a * N, N, K.st, W->compact);
                 CK(cudaEventRecord(K.evg[h], K.st));
                 CK(cudaStreamWaitEvent(K.st2, K.evg[h], 0));
                 CK(cudaMemcpyPeerAsync(O.dinbox + off + (size_t) a * N, 1 - c, K.part + (size_t) a * N, c, (size_t) (b - a) * N * 4, K.st2));
@@ -869,7 +894,7 @@ struct Engine {
             CK(cudaEventRecord(K.evx[k % XSLOTS], K.st2));
             CK(cudaStreamWaitEvent(K.st, K.evx[k % XSLOTS], 0));   // this card's copies done before part is written again
         } else {
-            if (W) gemm_q4k(W->d, W->rows, W->nb, X, T, K.part, N, K.st);
+            if (W) gemm_q4k(W->d, W->rows, W->nb, X, T, K.part, N, K.st, W->compact);
             CK(cudaMemcpyPeerAsync(O.dinbox + off, 1 - c, K.part, c, (size_t) T * N * 4, K.st));
             CK(cudaEventRecord(K.evx[k % XSLOTS], K.st));
         }
@@ -886,17 +911,17 @@ struct Engine {
     bool lastkv = !(env("MG_LASTKV") && std::atoi(env("MG_LASTKV")) == 0);
     void last_layer(Card& K, int c, Layer& L, int pos0, int T, int need) {
         const int win = L.swa ? M.swa_window : 0, il = NL - 1;
-        gemm_q4k(L.qkvg.d + (size_t) QC * L.qkvg.nb * QB, 2 * HD, L.qkvg.nb, K.xa16, T, K.qkvg + QC, QKVG, K.st);   // (IL32: whole groups of 32 rows)
+        gemm_q4k(L.qkvg.d + (size_t) QC * L.qkvg.nb * L.qkvg.blk_bytes(), 2 * HD, L.qkvg.nb, K.xa16, T, K.qkvg + QC, QKVG, K.st, L.qkvg.compact);   // (IL32: whole groups of 32 rows)
         k_qk<<<dim3(1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, nullptr, QHC);
         const int n = T - need;
         if (n <= 0) return;
         const __half* X = K.xa16 + (size_t) need * N;
         float* x = K.x + (size_t) need * N;
-        gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, X, n, K.qkvg, QKVG, K.st);
+        gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, X, n, K.qkvg, QKVG, K.st, L.qkvg.compact);
         k_qk<<<dim3(QHC + 1, n), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0 + need, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, nullptr);
         fa_launch(fa, K.qkvg, QKVG, n, L.K, L.V, L.cap, pos0 + need, win, 1.f / sqrtf((float) HD), K.o16, K.st);
         xjoin_dma(K, c, n, L.pa, L.fn, nullptr, K.xa16, &L.o, K.o16, x);
-        gemm_q4k(L.gu.d, L.gu.rows, L.gu.nb, K.xa16, n, K.gu, 2 * FFC, K.st);
+        gemm_q4k(L.gu.d, L.gu.rows, L.gu.nb, K.xa16, n, K.gu, 2 * FFC, K.st, L.gu.compact);
         k_swiglu16<<<cdiv(n * FFC, 256), 256, 0, K.st>>>(K.gu, K.h16, n);
         xjoin_dma(K, c, n, L.pf, K.onorm, K.xa + (size_t) need * N, nullptr, &L.fd, K.h16, x);
         (void) il;
@@ -912,7 +937,7 @@ struct Engine {
         const unsigned k = K.hj[s]++;
         const size_t row = (size_t) t0 * N, off = (size_t) (k % XSLOTS) * M.tmax * N + row;
         cudaStream_t st = K.hs[s], cp = K.hc[s];
-        gemm_q4k(W.d, W.rows, W.nb, X, n, K.part + row, N, st);
+        gemm_q4k(W.d, W.rows, W.nb, X, n, K.part + row, N, st, W.compact);
         CK(cudaEventRecord(K.hp[s], st));
         CK(cudaStreamWaitEvent(cp, K.hp[s], 0));
         CK(cudaMemcpyPeerAsync(O.dinbox + off, 1 - c, K.part + row, c, (size_t) n * N * 4, cp));
@@ -943,7 +968,7 @@ struct Engine {
                 if (K.rfeat)
                     for (int k = 0; k < 5; ++k)
                         if (FEAT_L[k] == il) k_d2_feat<<<cdiv(n * N, 256), 256, 0, st>>>(x, n, k, nullptr, K.rfeat + (size_t) t0 * 5 * N);
-                gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, xh, n, qk, QKVG, st);
+                gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, xh, n, qk, QKVG, st, L.qkvg.compact);
                 k_qk<<<dim3(QHC + 1, n), HD, 0, st>>>(qk, QKVG, L.qn, L.kn, pos0 + t0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, nullptr);
                 if (s == 0) CK(cudaEventRecord(K.hk[0], st));
                 else CK(cudaStreamWaitEvent(st, K.hk[0], 0));
@@ -954,7 +979,7 @@ struct Engine {
                 const int t0 = at[s], n = cnt[s];
                 float* gu = K.gu + (size_t) t0 * 2 * FFC;
                 __half* h16 = K.h16 + (size_t) t0 * FFC;
-                gemm_q4k(L.gu.d, L.gu.rows, L.gu.nb, K.xa16 + (size_t) t0 * N, n, gu, 2 * FFC, K.hs[s]);
+                gemm_q4k(L.gu.d, L.gu.rows, L.gu.nb, K.xa16 + (size_t) t0 * N, n, gu, 2 * FFC, K.hs[s], L.gu.compact);
                 k_swiglu16<<<cdiv(n * FFC, 256), 256, 0, K.hs[s]>>>(gu, h16, n);
                 half_join(K, c, s, t0, n, L.fd, h16, L.pf, K.L[(size_t) il + 1].an);
             }
@@ -988,14 +1013,14 @@ struct Engine {
                 break;
             }
             if (one) mv2<0>(K, L.qkvg, K.xa, K.qkvg, cq);
-            else gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, K.xa16, T, K.qkvg, QKVG, K.st);
+            else gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, K.xa16, T, K.qkvg, QKVG, K.st, L.qkvg.compact);
             k_qk<<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, dtok);
             attention(K, L, pos0, T, dtok);
             if (!one && xdma) {
                 xjoin_dma(K, c, T, L.pa, L.fn, nullptr, K.xa16, &L.o, K.o16);
             } else {
                 if (one) mv2<0>(K, L.o, K.o, K.part, co, true);
-                else gemm_q4k(L.o.d, L.o.rows, L.o.nb, K.o16, T, K.part, N, K.st);
+                else gemm_q4k(L.o.d, L.o.rows, L.o.nb, K.o16, T, K.part, N, K.st, L.o.compact);
                 k_join<<<T, 1024, 0, K.st>>>(K.part, K.X, dtok ? 0u : K.jk++, c, K.x, L.pa, L.fn, one ? K.xa : nullptr, one ? nullptr : K.xa16,
                                              one && send, dtok, 2u * il);
             }
@@ -1003,9 +1028,9 @@ struct Engine {
                 mv2<0>(K, L.gu, K.xa, K.gu, cg);
                 mv2<1>(K, L.fd, K.gu, K.part, cd, true);
             } else {
-                gemm_q4k(L.gu.d, L.gu.rows, L.gu.nb, K.xa16, T, K.gu, 2 * FFC, K.st);
+                gemm_q4k(L.gu.d, L.gu.rows, L.gu.nb, K.xa16, T, K.gu, 2 * FFC, K.st, L.gu.compact);
                 k_swiglu16<<<cdiv(T * FFC, 256), 256, 0, K.st>>>(K.gu, K.h16, T);
-                if (!xdma) gemm_q4k(L.fd.d, L.fd.rows, L.fd.nb, K.h16, T, K.part, N, K.st);
+                if (!xdma) gemm_q4k(L.fd.d, L.fd.rows, L.fd.nb, K.h16, T, K.part, N, K.st, L.fd.compact);
             }
             const float* wn = lastl ? K.onorm : K.L[(size_t) il + 1].an;
             if (!one && xdma) xjoin_dma(K, c, T, L.pf, wn, lastl ? K.xa : nullptr, lastl ? nullptr : K.xa16, &L.fd, K.h16);

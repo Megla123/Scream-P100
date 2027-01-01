@@ -36,6 +36,36 @@ __device__ __forceinline__ void q4k_dec_sub(const Raw& r, int k0, uint4* out) {
         o1[0] = cv(hi, a1, b1, 0x4140u), o1[1] = cv(hi, a1, b1, 0x4342u);
     }
 }
+// Compact uniform Q4_K unit decoder for k_gemm3 (MG_Q4C=1, 136 B/block): SD=0 plain (1024 + v), SD=1 subnormal (d*sc < 0.0624)
+template <int SD>
+__device__ __forceinline__ void q4k_dec_c(const RawC& r, uint4* out) {
+    const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+    if constexpr (SD) {
+        const half2 a0 = dupf(r.c.x * 1048576.f), b0 = dupf(-r.c.y);
+        auto cv = [&](uint32_t v, uint32_t sel) { return h2u(__hfma2(u2h(__byte_perm(v, 0u, sel)), a0, b0)); };
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t lo = (wa[k] << 4) & 0xF0F0F0F0u, hi = wa[k] & 0xF0F0F0F0u;
+            uint32_t* o0 = (uint32_t*) &out[k >> 1] + 2 * (k & 1);
+            uint32_t* o1 = (uint32_t*) &out[2 + (k >> 1)] + 2 * (k & 1);
+            o0[0] = cv(lo, 0x4140u), o0[1] = cv(lo, 0x4342u);
+            o1[0] = cv(hi, 0x4140u), o1[1] = cv(hi, 0x4342u);
+        }
+    } else {
+        const half2 a0 = dupf(r.c.x), b0 = dupf(-r.c.y), o = u2h(0x64006400u);
+        uint32_t lo[4], hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            lo[k] = wa[k] & 0x0F0F0F0Fu;
+            hi[k] = (wa[k] >> 4) & 0x0F0F0F0Fu;
+        }
+        auto cv = [&](uint32_t v, uint32_t sel) { return h2u(__hfma2(__hsub2(b2h(v, sel), o), a0, b0)); };
+        out[0] = make_uint4(cv(lo[0], 0x4140u), cv(lo[0], 0x4342u), cv(lo[1], 0x4140u), cv(lo[1], 0x4342u));
+        out[1] = make_uint4(cv(lo[2], 0x4140u), cv(lo[2], 0x4342u), cv(lo[3], 0x4140u), cv(lo[3], 0x4342u));
+        out[2] = make_uint4(cv(hi[0], 0x4140u), cv(hi[0], 0x4342u), cv(hi[1], 0x4140u), cv(hi[1], 0x4342u));
+        out[3] = make_uint4(cv(hi[2], 0x4140u), cv(hi[2], 0x4342u), cv(hi[3], 0x4140u), cv(hi[3], 0x4342u));
+    }
+}
 // where column group cu of a row lies: XO 0 turned by the row (swz), XO 1 its number xor the row's: a thread that starts at group tid & 7 and
 // goes by xor finds its eight addresses with one xor each (the sums' order differs from k_gemm's, so the last bits do)
 template <int XO> __device__ __forceinline__ int swp(int row, int cu) { return XO ? row * 8 + (cu ^ (row & 7)) : swz(row, cu); }
@@ -44,7 +74,7 @@ template <int XO> __device__ __forceinline__ int swp(int row, int cu) { return X
 // groups, and one address serves all rows of a thread (2 xor a step, 2 registers instead of 16)
 // UR: how many of the 8 steps are unrolled. CL: the clock at the phases of block 0 (bench)
 static __device__ int g_clk[8 * 64 * 4];
-template <int NB, int NT, int RG, int RL, int TL, int FS, int XO = 0, int SD = 0, int UR = 8, int CL = 0, int PD = 0, int LO = 0>
+template <int NB, int NT, int RG, int RL, int TL, int FS, int XO = 0, int SD = 0, int UR = 8, int CL = 0, int PD = 0, int LO = 0, int CM = 0>
 __global__ void __launch_bounds__(NT) k_gemm3(const uint8_t* __restrict__ W, const __half* __restrict__ X, int T, float* __restrict__ Y, int ldy) {
     constexpr int BM = RG * RL, BT = (NT / RG) * TL, UPT = 2 * BM / NT, XPT = BT * 8 / NT, KH = NB * QK;
     constexpr int XSTEP = NT / 8 * KH / 8;   // uint4s between a thread's token rows
@@ -54,16 +84,22 @@ __global__ void __launch_bounds__(NT) k_gemm3(const uint8_t* __restrict__ W, con
     const int tid = threadIdx.x, ni = tid % RG, ti = tid / RG, h = tid & 1;
     const int t0 = blockIdx.y * BT, r0 = blockIdx.x * BM;
     // this thread's units: rows (tid >> 1) + j NT / 2 of the tile, half h; NT / 2 is a multiple of 32: whole groups
-    const uint4* wp = (const uint4*) W + ((size_t) ((r0 + (tid >> 1)) >> 5) * NB * 9) * 32 + ((tid >> 1) & 31);
+    const size_t gidx = (size_t) ((r0 + (tid >> 1)) >> 5) * NB;
+    const int lane32 = (tid >> 1) & 31;
     const uint4* xp = (const uint4*) (X + (size_t) (t0 + (tid >> 3)) * KH) + (tid & 7);
-    constexpr int WSTEP = NT / 64 * NB * 9 * 32;   // uint4s between a thread's units
-    const int ho = 32 * (1 + h);
-    Raw raw[UPT];
+    using WRaw = std::conditional_t<CM == 0, Raw, RawC>;
+    using HPtr = std::conditional_t<CM == 0, const uint4*, const float2*>;
+    constexpr int NSTRIDE = CM ? 272 : 288, HSTRIDE = CM ? 544 : 288, HO_BYTES = CM ? 256 : 0;
+    constexpr int NSTEP = NT / 64 * NB * NSTRIDE, HSTEP = NT / 64 * NB * HSTRIDE;
+    HPtr hp = (HPtr) W + gidx * HSTRIDE + lane32;
+    const uint4* np = (const uint4*) (W + HO_BYTES) + gidx * NSTRIDE + lane32;
+    const int ho = CM ? 32 * h : 32 * (1 + h);
+    WRaw raw[UPT];
     uint4 xv[XPT];
-    auto fetch = [&](int ks) {   // k-step ks: wp at its superblock, xp at its columns
-        const uint4* q = wp + (ho + 64 * (ks & 3));
+    auto fetch = [&](int ks) {   // k-step ks: hp/np at its superblock, xp at its columns
+        const uint4* q = np + (ho + 64 * (ks & 3));
 #pragma unroll
-        for (int j = 0; j < UPT; ++j) raw[j].c = __ldg(wp + j * WSTEP), raw[j].a = __ldg(q + j * WSTEP);
+        for (int j = 0; j < UPT; ++j) raw[j].c = __ldg(hp + j * HSTEP), raw[j].a = __ldg(q + j * NSTEP);
 #pragma unroll
         for (int j = 0; j < XPT; ++j) xv[j] = __ldg(xp + j * XSTEP);
     };
@@ -92,7 +128,8 @@ __global__ void __launch_bounds__(NT) k_gemm3(const uint8_t* __restrict__ W, con
         auto decode = [&]() {
 #pragma unroll
             for (int j = 0; j < UPT; ++j)
-                if constexpr (SD) q4k_dec_sub(raw[j], ks << 6, dec[j]);
+                if constexpr (CM) q4k_dec_c<SD>(raw[j], dec[j]);
+                else if constexpr (SD) q4k_dec_sub(raw[j], ks << 6, dec[j]);
                 else q4k_dec(raw[j], ks << 6, dec[j]);
         };
         if (PD) decode();   // before the barrier: registers only, so a warp that is done with its products decodes while others still multiply
@@ -116,7 +153,7 @@ __global__ void __launch_bounds__(NT) k_gemm3(const uint8_t* __restrict__ W, con
         }
         if (ks + 1 < NB * 4) {
             xp += 8;
-            if (((ks + 1) & 3) == 0) wp += 9 * 32;
+            if (((ks + 1) & 3) == 0) hp += HSTRIDE, np += NSTRIDE;
             fetch(ks + 1);
         }
         __syncthreads();
@@ -198,18 +235,18 @@ __global__ void __launch_bounds__(256) k_nll(const float* __restrict__ l0, int n
 // MG_PF3 (reading's product): 4 (default, 22 Dec 2026) k_gemm3 with the short decoder where the scales allow it, 3 with the plain one everywhere, 0 k_gemm
 inline int g_pf3 = std::getenv("MG_PF3") ? std::atoi(std::getenv("MG_PF3")) : 4;
 #ifdef MG_PF3_BENCH
-inline bool gemm3(const uint8_t*, int, int, const __half*, int, float*, int, cudaStream_t) { return false; }
+inline bool gemm3(const uint8_t*, int, int, const __half*, int, float*, int, cudaStream_t, int = 0) { return false; }
 #else
-template <int NB, int FS, int XO, int SD, int PD>
+template <int NB, int FS, int XO, int SD, int PD, int CM = 0>
 inline void gemm3_nb(const uint8_t* W, int M, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
     // tiles of 128 tokens; a rest of up to 64 in tiles of its size: the same bits in every tile
     static const bool rests = !(std::getenv("MG_REST") && std::atoi(std::getenv("MG_REST")) == 0);
     const int rest = T % 128, big = rests && rest > 0 && rest <= 64 ? T - rest : T, KH = NB * QK, m = M / 128;
-    if (big > 0) k_gemm3<NB, 256, 16, 8, 8, FS, XO, SD, 8, 0, PD><<<dim3(m, (big + 127) / 128), 256, 0, st>>>(W, X, big, Y, ldy);
+    if (big > 0) k_gemm3<NB, 256, 16, 8, 8, FS, XO, SD, 8, 0, PD, 0, CM><<<dim3(m, (big + 127) / 128), 256, 0, st>>>(W, X, big, Y, ldy);
     if (big == T) return;
     X += (size_t) big * KH, Y += (size_t) big * ldy;
-    if (T - big > 32) k_gemm3<NB, 256, 16, 8, 4, FS, XO, SD, 8, 0, PD><<<dim3(m, 1), 256, 0, st>>>(W, X, T - big, Y, ldy);
-    else k_gemm3<NB, 128, 16, 8, 4, FS, XO, SD, 8, 0, PD><<<dim3(m, 1), 128, 0, st>>>(W, X, T - big, Y, ldy);
+    if (T - big > 32) k_gemm3<NB, 256, 16, 8, 4, FS, XO, SD, 8, 0, PD, 0, CM><<<dim3(m, 1), 256, 0, st>>>(W, X, T - big, Y, ldy);
+    else k_gemm3<NB, 128, 16, 8, 4, FS, XO, SD, 8, 0, PD, 0, CM><<<dim3(m, 1), 128, 0, st>>>(W, X, T - big, Y, ldy);
 }
 // The short decoder writes d sc 2^20 in f16: d sc >= 0.0624 would be infinite (Glimmer: 2 of ffn_down's blocks in layer 2). g_wide remembers the
 // matrices with such a block when they are uploaded; they keep the plain decoder
@@ -241,17 +278,20 @@ inline bool is_wide(const uint8_t* W) {
         if (W >= x.first && W < x.second) return true;
     return false;
 }
-template <int NB> inline bool gemm3_mode(const uint8_t* W, int M, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
-    if (g_pf3 == 3 || is_wide(W)) gemm3_nb<NB, 1, 1, 0, 1>(W, M, X, T, Y, ldy, st);
-    else gemm3_nb<NB, 1, 1, 1, 1>(W, M, X, T, Y, ldy, st);
+template <int NB, int CM> inline bool gemm3_mode(const uint8_t* W, int M, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
+    if (g_pf3 == 3 || is_wide(W)) gemm3_nb<NB, 1, 1, 0, 1, CM>(W, M, X, T, Y, ldy, st);
+    else gemm3_nb<NB, 1, 1, 1, 1, CM>(W, M, X, T, Y, ldy, st);
     return true;
 }
+template <int NB> inline bool gemm3_cm(const uint8_t* W, int M, const __half* X, int T, float* Y, int ldy, cudaStream_t st, int compact) {
+    return compact ? gemm3_mode<NB, 1>(W, M, X, T, Y, ldy, st) : gemm3_mode<NB, 0>(W, M, X, T, Y, ldy, st);
+}
 // true: launched. Only the layers' three row lengths and whole tiles of rows
-inline bool gemm3(const uint8_t* W, int M, int nb, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
+inline bool gemm3(const uint8_t* W, int M, int nb, const __half* X, int T, float* Y, int ldy, cudaStream_t st, int compact = 0) {
     if (g_pf3 <= 0 || M % 128) return false;
-    if (nb == NBN) return gemm3_mode<NBN>(W, M, X, T, Y, ldy, st);
-    if (nb == NBO) return gemm3_mode<NBO>(W, M, X, T, Y, ldy, st);
-    if (nb == NBD) return gemm3_mode<NBD>(W, M, X, T, Y, ldy, st);
+    if (nb == NBN) return gemm3_cm<NBN>(W, M, X, T, Y, ldy, st, compact);
+    if (nb == NBO) return gemm3_cm<NBO>(W, M, X, T, Y, ldy, st, compact);
+    if (nb == NBD) return gemm3_cm<NBD>(W, M, X, T, Y, ldy, st, compact);
     return false;
 }
 #endif
