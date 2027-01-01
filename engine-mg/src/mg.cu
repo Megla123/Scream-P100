@@ -14,6 +14,11 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+// Kepler port (CUDA 11.8): the 3-argument cudaGraphInstantiate(exec, graph, flags) arrived in CUDA 12;
+// 11.8 exposes the same flags argument through cudaGraphInstantiateWithFlags (11.4+).
+#if CUDART_VERSION < 12000
+#define cudaGraphInstantiate(e, g, f) cudaGraphInstantiateWithFlags(e, g, f)
+#endif
 #include <pthread.h>
 #include <sched.h>
 
@@ -585,6 +590,10 @@ struct Engine {
     template <int STG>
     void mv2(Card& K, const Mat& m, const float* x, float* y, MvCfg c, bool xchg = false) {
         unsigned long long* snd = xchg && send ? K.X.send + (size_t) (K.jk % XSLOTS) * K.X.slot : nullptr;
+        if (!snd && k80_mv_enabled()) {
+            mv_q4k_k80<STG>(m.d, m.rows, m.nb, x, y, K.st);
+            return;
+        }
         if (c.dt == 2) mv16<STG>(K, m, x, y, c);   // f16 products (round 3)
         else if (c.dt) mv2d<STG, 1>(K, m, x, y, c, snd, K.jk);
         else mv2d<STG, 0>(K, m, x, y, c, snd, K.jk);
@@ -650,7 +659,7 @@ struct Engine {
     // a window: T tokens at pos0 .. (embeddings in hemb), every row's logits and argmax. Each token's operations are its own whatever T
     // MG_WATTN=1 (default, 21 Dec): the window's attention by k_wattn. Splits of G tiles of 128 positions: G doubles with the depth of the
     // token itself (at most 112 splits), so tokens on both sides of such a depth go in two launches and keep their own bits
-    int wattn = env("MG_WATTN") ? std::atoi(env("MG_WATTN")) : 1;
+    int wattn = env("MG_WATTN") ? std::atoi(env("MG_WATTN")) : (MG_ARCH <= 37 ? 0 : 1);
     static int tiles_of(int pos, int win) {
         const int lo = win > 0 ? std::max(0, pos - win + 1) : 0;
         int G = 1;
@@ -1182,7 +1191,7 @@ struct Engine {
     int graphs = env("MG_GRAPH") ? std::atoi(env("MG_GRAPH")) : 0;
     int ahg = env("MG_AHG") ? std::atoi(env("MG_AHG")) : 4;   // writing's attention: the 16 heads in 1, 2 or 4 groups of blocks (20 Dec evening, the same bits)
     // reading's attention: 3 k_fa2 (fa_launch, 22 Dec), 2 k_fa2 without the one-head blocks, 1 k_fa (f16, 20 Dec),
-    // 0 k_attn_part<2> + k_attn_comb (f32). On sm_61 the f16 kernels run at 1/64 rate, so the default there is 0;
+    // 0 k_attn_part<2> + k_attn_comb (f32). On sm_61/sm_37 the f16 kernels run at 1/64 rate or emulated, so default is 0;
     // MG_FA=1 still selects k_fa for comparison.
 #if MG_F32
     int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 0;

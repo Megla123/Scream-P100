@@ -2,6 +2,7 @@
 // tools/mvbench.cu can time the mat-vec kernels alone.
 #pragma once
 #include <cuda_fp16.h>
+#include "../../scripts/kepler_fp16_compat.cuh"   // shared Kepler (sm_35, sm_37) f16 shims (inert on sm_53+)
 #include <cuda_runtime.h>
 
 // The build's SM (build.sh --p5000: -DMG_ARCH=61, 60 otherwise). GP104's (Quadro P5000) FP16 arithmetic runs at 1/64 of its
@@ -11,7 +12,7 @@
 #define MG_ARCH 60
 #endif
 #ifndef MG_F32
-#define MG_F32 (MG_ARCH >= 61)
+#define MG_F32 (MG_ARCH >= 61 || MG_ARCH < 53)
 #endif
 // 1 in the Quadro P5000 build only (build.sh --p5000): new P5000-specific code is guarded by this, not by MG_ARCH
 #ifndef MG_P5000

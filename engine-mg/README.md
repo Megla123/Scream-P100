@@ -564,6 +564,23 @@ Other switches:
   `plan_sim.py` walks a rule for the number of drafts, the block and the pauses through logged replies without the cards: it
   predicted +4 % and +8 % for the rules above on two sets of prompts, and the cards gave +3 % and +6 % (+4 % on 16 new ones).
 
+## Tesla K80 (2× 12 GB, `sm_37`)
+
+Build with CUDA 11.8 (`CXX` defaults to `g++-11` for `sm_35`/`sm_37`, and `sassfix.py` is skipped automatically on Kepler):
+
+```bash
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-mg/build.sh
+```
+
+Measured on 2× Tesla K80 12 GB (`sm_37`, 130 W/GPU, Muse Glimmer 1.5 30B `INT4-Q4_K`, 384k–512k context, `MG_LR=0 MG_FA=0 MG_K80_PF=1`):
+- **Reading (prefill):** **52.2 tok/s** (up from ~8–11 tok/s on emulated FP16).
+- **Writing (decode):** **10.4–10.7 tok/s**.
+
+K80 switches (`src/mg_k80.cuh`, all A/B toggleable on the same binary):
+- `MG_K80_PF=1|0` (default `1` on `MG_ARCH <= 37`, `0` on `sm_60+`): vectorized Q4_K / IL32 → F32 dequant + chunked `cublasSgemm` prefill (per-stream context).
+- `MG_K80_MV=1|0` (default `0`): FP32 Q4_K 4-row-per-warp decode mat-vec (only reached when `MG_LR=0`; no-op under default `MG_LR=1`).
+- `MG_K80_TRACE=1` (default `0`): logs each active K80 kernel dispatch path once on stderr.
+
 ## Credits
 
 - The model's graph comes from llama.cpp.
