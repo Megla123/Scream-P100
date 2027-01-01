@@ -6,7 +6,7 @@
 #include <immintrin.h>
 
 namespace ds4 {
-#ifdef __AVX512VNNI__
+#if defined(__AVX512VNNI__) || defined(__AVX2__)
 struct Tables41 {
     alignas(64) uint64_t g1[2048], g2[256], g3[512], g4[1024];
     Tables41() {
@@ -19,6 +19,7 @@ struct Tables41 {
 };
 extern const Tables41 T41;
 template <uint32_t TY> constexpr bool iq1() { return TY == q4e::G_IQ1_S || TY == q4e::G_IQ1_M; }
+#ifdef __AVX512VNNI__
 // MUL: IQ1's magnitudes times this (4 for the batches: their int8 have room for it)
 template <uint32_t TY, int MUL> inline __attribute__((always_inline)) void pair41(const uint8_t* code, const uint8_t* aux, const uint8_t* a2, __m512i& mag, __mmask64& sg, __m128i& sc) {
     const __m128i one = _mm_set1_epi32(1);
@@ -79,6 +80,82 @@ template <uint32_t TY, int MUL> inline __attribute__((always_inline)) void pair4
         sc = _mm_add_epi32(_mm_add_epi32(n, n), one);
     }
 }
+#elif defined(__AVX2__)
+template <uint32_t TY, int MUL> inline __attribute__((always_inline)) void pair41_avx2(const uint8_t* code, const uint8_t* aux, const uint8_t* a2, __m256i& mag0, __m256i& mag1, uint64_t& sg, __m128i& sc) {
+    const __m128i one = _mm_set1_epi32(1);
+    if constexpr (iq1<TY>()) {
+        constexpr bool S = TY == q4e::G_IQ1_S;
+        uint32_t a;
+        std::memcpy(&a, aux, 4);
+        const __m128i u = _mm_cvtepu16_epi32(_mm_cvtsi32_si128((int) a));
+        const __m256i A = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(u), _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
+        const __m256i hi = _mm256_srlv_epi32(A, S ? _mm256_setr_epi32(0, 3, 6, 9, 0, 3, 6, 9) : _mm256_setr_epi32(0, 4, 8, 12, 0, 4, 8, 12));
+        const __m256i ix = _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(hi, _mm256_set1_epi32(7)), 8), _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) code)));
+        const __m256i neg_w = S ? _mm256_cmpeq_epi32(_mm256_and_si256(A, _mm256_set1_epi32(0x8000)), _mm256_set1_epi32(0x8000))
+                                : _mm256_cmpeq_epi32(_mm256_and_si256(hi, _mm256_set1_epi32(8)), _mm256_set1_epi32(8));
+        const __m256i add0 = _mm256_and_si256(_mm256_cvtepi32_epi64(_mm256_castsi256_si128(neg_w)), _mm256_set1_epi8(4));
+        const __m256i add1 = _mm256_and_si256(_mm256_cvtepi32_epi64(_mm256_extracti128_si256(neg_w, 1)), _mm256_set1_epi8(4));
+        const __m256i v0 = _mm256_add_epi8(_mm256_i32gather_epi64((const long long*) T41.g1, _mm256_castsi256_si128(ix), 8), add0);
+        const __m256i v1 = _mm256_add_epi8(_mm256_i32gather_epi64((const long long*) T41.g1, _mm256_extracti128_si256(ix, 1), 8), add1);
+        const __m256i mlut = _mm256_broadcastsi128_si256(_mm_setr_epi8(7 * MUL, 1 * MUL, 9 * MUL, 0, 9 * MUL, 1 * MUL, 7 * MUL, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        const __m256i slut = _mm256_broadcastsi128_si256(_mm_setr_epi8(-1, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        mag0 = _mm256_shuffle_epi8(mlut, v0);
+        mag1 = _mm256_shuffle_epi8(mlut, v1);
+        const uint32_t s0 = (uint32_t) _mm256_movemask_epi8(_mm256_shuffle_epi8(slut, v0));
+        const uint32_t s1 = (uint32_t) _mm256_movemask_epi8(_mm256_shuffle_epi8(slut, v1));
+        sg = (uint64_t) s0 | ((uint64_t) s1 << 32);
+        __m128i s;
+        if (S) s = _mm_and_si128(_mm_srli_epi32(_mm_shuffle_epi32(u, 0x50), 12), _mm_set1_epi32(7));
+        else {
+            uint16_t b;
+            std::memcpy(&b, a2, 2);
+            s = _mm_and_si128(_mm_srlv_epi32(_mm_shuffle_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(b)), 0x50), _mm_setr_epi32(0, 3, 0, 3)), _mm_set1_epi32(7));
+        }
+        sc = _mm_add_epi32(_mm_add_epi32(s, s), one);
+    } else if constexpr (TY == q4e::G_IQ2_XXS) {
+        uint64_t w;
+        std::memcpy(&w, aux, 8);
+        uint64_t s = _pdep_u64(w & 0x0fffffffu, 0x7f7f7f7fu) | _pdep_u64((w >> 32) & 0x0fffffffu, 0x7f7f7f7fu) << 32;
+        uint64_t p = s ^ (s >> 4 & 0x0f0f0f0f0f0f0f0full);
+        p ^= p >> 2 & 0x3f3f3f3f3f3f3f3full, p ^= p >> 1 & 0x7f7f7f7f7f7f7f7full;
+        sg = s | ((p & 0x0101010101010101ull) << 7);
+        const __m256i ix = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) code));
+        mag0 = _mm256_i32gather_epi64((const long long*) T41.g2, _mm256_castsi256_si128(ix), 8);
+        mag1 = _mm256_i32gather_epi64((const long long*) T41.g2, _mm256_extracti128_si256(ix, 1), 8);
+        const __m128i n = _mm_srli_epi32(_mm_shuffle_epi32(_mm_cvtsi64_si128((long long) w), 0x50), 28);
+        sc = _mm_add_epi32(_mm_add_epi32(n, n), one);
+    } else {
+        __m128i n;
+        if constexpr (TY == q4e::G_IQ2_XS) {
+            const __m128i par = _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0), n15 = _mm_set1_epi8(15);
+            const __m128i v = _mm_loadu_si128((const __m128i*) code), s7 = _mm_srli_epi16(v, 9);
+            const __m128i p = _mm_xor_si128(_mm_shuffle_epi8(par, _mm_and_si128(s7, n15)), _mm_shuffle_epi8(par, _mm_and_si128(_mm_srli_epi16(s7, 4), n15)));
+            const __m128i sb = _mm_or_si128(s7, _mm_and_si128(p, _mm_set1_epi16(0x80)));
+            const __m128i pack_shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+            sg = (uint64_t) _mm_cvtsi128_si64(_mm_shuffle_epi8(sb, pack_shuf));
+            const __m256i ix = _mm256_cvtepu16_epi32(_mm_and_si128(v, _mm_set1_epi16(511)));
+            mag0 = _mm256_i32gather_epi64((const long long*) T41.g3, _mm256_castsi256_si128(ix), 8);
+            mag1 = _mm256_i32gather_epi64((const long long*) T41.g3, _mm256_extracti128_si256(ix, 1), 8);
+            uint16_t b;
+            std::memcpy(&b, a2, 2);
+            n = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(b));
+        } else {
+            uint64_t s;
+            uint32_t b;
+            std::memcpy(&s, aux, 8), std::memcpy(&b, a2, 4);
+            sg = s;
+            const __m128i q = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) b));
+            const __m256i h = _mm256_and_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(_mm256_castsi128_si256(q), _mm256_setr_epi32(0, 0, 0, 0, 2, 2, 2, 2)), _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)), _mm256_set1_epi32(3));
+            const __m256i ix = _mm256_or_si256(_mm256_slli_epi32(h, 8), _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) code)));
+            mag0 = _mm256_i32gather_epi64((const long long*) T41.g4, _mm256_castsi256_si128(ix), 8);
+            mag1 = _mm256_i32gather_epi64((const long long*) T41.g4, _mm256_extracti128_si256(ix, 1), 8);
+            n = _mm_shuffle_epi32(q, 0x0d);
+        }
+        n = _mm_and_si128(_mm_srlv_epi32(_mm_shuffle_epi32(n, 0x50), _mm_setr_epi32(0, 4, 0, 4)), _mm_set1_epi32(15));
+        sc = _mm_add_epi32(_mm_add_epi32(n, n), one);
+    }
+}
+#endif
 // a row's streams from unit u on
 struct Row41 {
     const uint8_t *code, *aux, *a2;

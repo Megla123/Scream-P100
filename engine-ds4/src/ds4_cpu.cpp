@@ -12,7 +12,7 @@
 #include <cstdlib>
 
 namespace ds4 {
-#if defined(DS41) && defined(__AVX512VNNI__)
+#if defined(DS41) && (defined(__AVX512VNNI__) || defined(__AVX2__))
 const Tables41 T41;
 #endif
 namespace {
@@ -163,7 +163,198 @@ float split16(const float* x, int n, int8_t* hi, uint8_t* lo) {
     }
     return st;
 }
-#else   // a build without AVX-512 VNNI: the same steps in plain code, only to test the engine around them (DS4_CPU_PLAIN=1)
+#elif defined(__AVX2__)
+#ifndef DS41
+struct Tables {
+    alignas(64) uint64_t g2[512];     // IQ2_XS: 8 magnitudes (bytes)
+    alignas(64) uint32_t g3[256];     // IQ3_XXS: 4
+    Tables() {
+        for (int i = 0; i < 512; ++i) g2[i] = iq2xs_grid[i];
+        for (int i = 0; i < 256; ++i) g3[i] = iq3xxs_grid[i];
+    }
+};
+const Tables T;
+#endif
+inline float hsum256_ps(__m256 v) {
+    const __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    const __m128 t = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    return _mm_cvtss_f32(_mm_add_ss(t, _mm_shuffle_ps(t, t, 1)));
+}
+inline float hmax256_ps(__m256 v) {
+    const __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    const __m128 t = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    return _mm_cvtss_f32(_mm_max_ss(t, _mm_shuffle_ps(t, t, 1)));
+}
+inline __m256i mask32_to_epi8(uint32_t m) {
+    const __m256i shuf = _mm256_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const __m256i bits = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i v = _mm256_shuffle_epi8(_mm256_set1_epi32((int) m), shuf);
+    return _mm256_cmpeq_epi8(_mm256_and_si256(v, bits), bits);
+}
+inline __m256i neg_where(__m256i x, __m256i sg) { return _mm256_sub_epi8(_mm256_xor_si256(x, sg), sg); }
+inline __m256i dpbusd_avx2(__m256i u8, __m256i s8) {
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), _mm256_set1_epi16(1));
+}
+// 32 weights (u8 magnitudes <= 62, 32 sign bits) times x: 8 int32 sums of 4 products (exact: 2 * 62 * 255 = 31620 < 32767)
+template <bool B8> inline __m256i mul32(__m256i mag, uint32_t sg, const int8_t* hi, const uint8_t* lo) {
+    const __m256i sm = mask32_to_epi8(sg);
+    const __m256i h = _mm256_loadu_si256((const __m256i*) hi);
+    const __m256i a = dpbusd_avx2(mag, neg_where(h, sm));
+    if (B8) return a;
+    const __m256i b = dpbusd_avx2(_mm256_loadu_si256((const __m256i*) lo), neg_where(mag, sm));
+    return _mm256_add_epi32(_mm256_slli_epi32(a, 8), b);
+}
+#ifdef DS41
+template <uint32_t TY> inline float dot41(const MatFmt& f, const uint8_t* half, int r, const int8_t* hi, const uint8_t* lo) {
+    Row41 R(f, half, r, 0);
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < f.un / 2; ++i, R.code += 2 * R.cb, R.aux += 2 * R.ab, R.a2 += 2 * R.a2b, hi += 64, lo += 64) {
+        if (!(i & 7)) _mm_prefetch((const char*) R.code + 1024, _MM_HINT_T0), _mm_prefetch((const char*) R.aux + 1024, _MM_HINT_T0);
+        __m256i mag0, mag1;
+        uint64_t sg;
+        __m128i sc;
+        pair41_avx2<TY, 1>(R.code, R.aux, R.a2, mag0, mag1, sg, sc);
+        const __m128 k4 = _mm_mul_ps(_mm_cvtepi32_ps(sc), _mm_set1_ps(R.step(i)));
+        const __m256 k0 = _mm256_set_m128(_mm_shuffle_ps(k4, k4, 0x55), _mm_shuffle_ps(k4, k4, 0x00));
+        const __m256 k1 = _mm256_set_m128(_mm_shuffle_ps(k4, k4, 0xff), _mm_shuffle_ps(k4, k4, 0xaa));
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<false>(mag0, (uint32_t) sg, hi, lo)), k0, acc);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<false>(mag1, (uint32_t) (sg >> 32), hi + 32, lo + 32)), k1, acc);
+    }
+    return hsum256_ps(acc);
+}
+template <bool B8> inline float dot(const MatFmt& f, const uint8_t* half, int r, const int8_t* hi, const uint8_t* lo, const float*) {
+    static_assert(!B8 || true);
+    switch (f.type) {
+        case q4e::G_IQ1_S: return dot41<q4e::G_IQ1_S>(f, half, r, hi, lo);
+        case q4e::G_IQ1_M: return dot41<q4e::G_IQ1_M>(f, half, r, hi, lo);
+        case q4e::G_IQ2_XXS: return dot41<q4e::G_IQ2_XXS>(f, half, r, hi, lo);
+        case q4e::G_IQ2_XS: return dot41<q4e::G_IQ2_XS>(f, half, r, hi, lo);
+        default: return dot41<q4e::G_IQ2_S>(f, half, r, hi, lo);
+    }
+}
+#else
+inline float half1(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
+template <bool B8> inline float dot_iq2(const uint8_t* code, const uint8_t* aux, const uint16_t* dp, int sb, const int8_t* hi, const uint8_t* lo, const float* bs) {
+    const __m128i par = _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0);
+    const __m128i n15 = _mm_set1_epi8(15);
+    const __m128i pack_shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < sb; ++b, code += 64, aux += 8, hi += 256, lo += 256) {
+        _mm_prefetch((const char*) code + 1024, _MM_HINT_T0), _mm_prefetch((const char*) aux + 512, _MM_HINT_T0);
+        const __m128i n = _mm_loadl_epi64((const __m128i*) aux);
+        const __m128i nib = _mm_unpacklo_epi8(_mm_and_si128(n, n15), _mm_and_si128(_mm_srli_epi16(n, 4), n15));
+        alignas(32) float sc[16];
+        const __m256 d = _mm256_set1_ps(half1(dp[b]) * (B8 ? 0.125f * bs[b] : 0.125f));
+        const __m256 s0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(nib));
+        const __m256 s1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(nib, 8)));
+        _mm256_store_ps(sc, _mm256_mul_ps(d, _mm256_add_ps(_mm256_add_ps(s0, s0), _mm256_set1_ps(1.f))));
+        _mm256_store_ps(sc + 8, _mm256_mul_ps(d, _mm256_add_ps(_mm256_add_ps(s1, s1), _mm256_set1_ps(1.f))));
+        for (int k = 0; k < 4; ++k) {
+            const __m128i v = _mm_loadu_si128((const __m128i*) (code + 16 * k)), s7 = _mm_srli_epi16(v, 9);
+            const __m128i p = _mm_xor_si128(_mm_shuffle_epi8(par, _mm_and_si128(s7, n15)), _mm_shuffle_epi8(par, _mm_and_si128(_mm_srli_epi16(s7, 4), n15)));
+            const uint64_t sg = (uint64_t) _mm_cvtsi128_si64(_mm_shuffle_epi8(_mm_or_si128(s7, _mm_and_si128(p, _mm_set1_epi16(0x80))), pack_shuf));
+            const __m256i ix = _mm256_cvtepu16_epi32(_mm_and_si128(v, _mm_set1_epi16(511)));
+            const __m256i m0 = _mm256_i32gather_epi64((const long long*) T.g2, _mm256_castsi256_si128(ix), 8);
+            const __m256i m1 = _mm256_i32gather_epi64((const long long*) T.g2, _mm256_extracti128_si256(ix, 1), 8);
+            const __m256 k0 = _mm256_set_m128(_mm_set1_ps(sc[4 * k + 1]), _mm_set1_ps(sc[4 * k + 0]));
+            const __m256 k1 = _mm256_set_m128(_mm_set1_ps(sc[4 * k + 3]), _mm_set1_ps(sc[4 * k + 2]));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<B8>(m0, (uint32_t) sg, hi + 64 * k, lo + 64 * k)), k0, acc);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<B8>(m1, (uint32_t) (sg >> 32), hi + 64 * k + 32, lo + 64 * k + 32)), k1, acc);
+        }
+    }
+    return hsum256_ps(acc);
+}
+template <bool B8> inline float dot_iq3(const uint8_t* code, const uint8_t* aux, const uint16_t* dp, int sb, const int8_t* hi, const uint8_t* lo, const float* bs) {
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < sb; ++b, code += 64, aux += 32) {
+        _mm_prefetch((const char*) code + 1024, _MM_HINT_T0), _mm_prefetch((const char*) aux + 512, _MM_HINT_T0);
+        const __m256i sh = _mm256_srli_epi32(_mm256_loadu_si256((const __m256i*) aux), 28);
+        alignas(32) float sc[8];
+        _mm256_store_ps(sc, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_add_epi32(sh, sh), _mm256_set1_epi32(1))),
+                                          _mm256_set1_ps(half1(dp[b]) * (B8 ? 0.25f * bs[b] : 0.25f))));
+        for (int k = 0; k < 4; ++k, hi += 64, lo += 64) {
+            uint64_t w2;
+            std::memcpy(&w2, aux + 8 * k, 8);
+            uint64_t s = _pdep_u64(w2 & 0x0fffffffu, 0x7f7f7f7fu) | _pdep_u64((w2 >> 32) & 0x0fffffffu, 0x7f7f7f7fu) << 32;
+            uint64_t p = s ^ (s >> 4 & 0x0f0f0f0f0f0f0f0full);
+            p ^= p >> 2 & 0x3f3f3f3f3f3f3f3full, p ^= p >> 1 & 0x7f7f7f7f7f7f7f7full;
+            s |= (p & 0x0101010101010101ull) << 7;
+            const __m128i c16 = _mm_loadu_si128((const __m128i*) (code + 16 * k));
+            const __m256i g0 = _mm256_i32gather_epi32((const int*) T.g3, _mm256_cvtepu8_epi32(c16), 4);
+            const __m256i g1 = _mm256_i32gather_epi32((const int*) T.g3, _mm256_cvtepu8_epi32(_mm_srli_si128(c16, 8)), 4);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<B8>(g0, (uint32_t) s, hi, lo)), _mm256_set1_ps(sc[2 * k]), acc);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<B8>(g1, (uint32_t) (s >> 32), hi + 32, lo + 32)), _mm256_set1_ps(sc[2 * k + 1]), acc);
+        }
+    }
+    return hsum256_ps(acc);
+}
+template <bool B8> inline float dot_mx(const uint8_t* code, const uint8_t* aux, int sb, const int8_t* hi, const uint8_t* lo, const float* bs) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12));
+    const __m128i n15 = _mm_set1_epi8(15);
+    __m256 acc = _mm256_setzero_ps();
+    for (int k = 0; k < 4 * sb; ++k, code += 32, hi += 64, lo += 64) {
+        const __m128i q0 = _mm_loadu_si128((const __m128i*) code), q1 = _mm_loadu_si128((const __m128i*) (code + 16));
+        const __m256i v0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q0, 4), n15), _mm_and_si128(q0, n15));
+        const __m256i v1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q1, 4), n15), _mm_and_si128(q1, n15));
+        const uint32_t u[2] = {((uint32_t) aux[2 * k] - 1u) << 23, ((uint32_t) aux[2 * k + 1] - 1u) << 23};
+        float s[2];
+        std::memcpy(s, u, 8);
+        if (B8) s[0] *= bs[k >> 2], s[1] *= bs[k >> 2];
+        const uint32_t sg0 = (uint32_t) _mm256_movemask_epi8(_mm256_slli_epi16(v0, 4));
+        const uint32_t sg1 = (uint32_t) _mm256_movemask_epi8(_mm256_slli_epi16(v1, 4));
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<B8>(_mm256_shuffle_epi8(lut, v0), sg0, hi, lo)), _mm256_set1_ps(s[0]), acc);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mul32<B8>(_mm256_shuffle_epi8(lut, v1), sg1, hi + 32, lo + 32)), _mm256_set1_ps(s[1]), acc);
+    }
+    return hsum256_ps(acc);
+}
+template <bool B8> inline float dot(const MatFmt& f, const uint8_t* half, int r, const int8_t* hi, const uint8_t* lo, const float* bs) {
+    const size_t k = (size_t) r * f.sb;
+    const uint8_t *code = half + f.code + k * MatFmt::code_b(f.type), *aux = half + f.aux + k * MatFmt::aux_b(f.type);
+    const uint16_t* d = (const uint16_t*) (half + f.d) + k;
+    if (f.type == q4e::G_IQ2_XS) return dot_iq2<B8>(code, aux, d, f.sb, hi, lo, bs);
+    if (f.type == q4e::G_IQ3_XXS) return dot_iq3<B8>(code, aux, d, f.sb, hi, lo, bs);
+    return dot_mx<B8>(code, aux, f.sb, hi, lo, bs);
+}
+#endif
+void split8(const float* x, int n, int8_t* hi, float* bs) {
+    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    for (int b = 0; b < n / 256; ++b, x += 256, hi += 256) {
+        __m256 m = _mm256_setzero_ps();
+        for (int i = 0; i < 256; i += 8) m = _mm256_max_ps(m, _mm256_and_ps(_mm256_loadu_ps(x + i), absm));
+        const float mx = hmax256_ps(m), st = mx > 0 ? mx / 127.f : 1.f;
+        const __m256 inv = _mm256_set1_ps(1.f / st);
+        for (int i = 0; i < 256; i += 16) {
+            const __m256i v0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
+            const __m256i v1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + i + 8), inv));
+            const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(v0), _mm256_extracti128_si256(v0, 1));
+            const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(v1), _mm256_extracti128_si256(v1, 1));
+            _mm_storeu_si128((__m128i*) (hi + i), _mm_packs_epi16(p0, p1));
+        }
+        bs[b] = st;
+    }
+}
+float split16(const float* x, int n, int8_t* hi, uint8_t* lo) {
+    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    __m256 m = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 8) m = _mm256_max_ps(m, _mm256_and_ps(_mm256_loadu_ps(x + i), absm));
+    const float mx = hmax256_ps(m), st = mx > 0 ? mx / 32000.f : 1.f;
+    const __m256 inv = _mm256_set1_ps(1.f / st);
+    const __m256i mff = _mm256_set1_epi32(255);
+    for (int i = 0; i < n; i += 16) {
+        const __m256i v0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
+        const __m256i v1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + i + 8), inv));
+        const __m256i l0 = _mm256_and_si256(v0, mff), l1 = _mm256_and_si256(v1, mff);
+        const __m128i lp0 = _mm_packus_epi32(_mm256_castsi256_si128(l0), _mm256_extracti128_si256(l0, 1));
+        const __m128i lp1 = _mm_packus_epi32(_mm256_castsi256_si128(l1), _mm256_extracti128_si256(l1, 1));
+        _mm_storeu_si128((__m128i*) (lo + i), _mm_packus_epi16(lp0, lp1));
+        const __m256i h0 = _mm256_srai_epi32(v0, 8), h1 = _mm256_srai_epi32(v1, 8);
+        const __m128i hp0 = _mm_packs_epi32(_mm256_castsi256_si128(h0), _mm256_extracti128_si256(h0, 1));
+        const __m128i hp1 = _mm_packs_epi32(_mm256_castsi256_si128(h1), _mm256_extracti128_si256(h1, 1));
+        _mm_storeu_si128((__m128i*) (hi + i), _mm_packs_epi16(hp0, hp1));
+    }
+    return st;
+}
+#else   // a build without AVX-512 VNNI or AVX2: the same steps in plain code, only to test the engine around them (DS4_CPU_PLAIN=1)
 template <bool B8> inline float dot(const MatFmt& f, const uint8_t* half, int r, const int8_t* hi, const uint8_t* lo, const float* bs) {
     float w[Nn];
     unpack_row(f, half, r, w);
@@ -209,6 +400,20 @@ void take_x(const uint32_t* w, uint32_t tag, float scale, float* out) {
         }
         _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_cvtph_ps(_mm512_cvtepi32_epi16(v)), sc));
     }
+#elif defined(__AVX2__)
+    const __m256i tg = _mm256_set1_epi32((int) tag);
+    const __m256 sc = _mm256_set1_ps(scale);
+    const __m128i pack16 = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
+    for (int i = 0; i < Nn; i += 8) {
+        __m256i v = _mm256_load_si256((const __m256i*) (w + i));
+        while (_mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_srli_epi32(v, 16), tg)) != -1) {
+            _mm_pause();
+            v = _mm256_load_si256((const __m256i*) (*(const uint32_t* const volatile*) &w + i));
+        }
+        const __m128i lo = _mm_shuffle_epi8(_mm256_castsi256_si128(v), pack16);
+        const __m128i hi = _mm_shuffle_epi8(_mm256_extracti128_si256(v, 1), pack16);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_cvtph_ps(_mm_unpacklo_epi64(lo, hi)), sc));
+    }
 #else
     const volatile uint32_t* p = w;
     for (int i = 0; i < Nn; ++i) {
@@ -222,13 +427,22 @@ void take_x(const uint32_t* w, uint32_t tag, float scale, float* out) {
 }
 #ifdef __AVX512VNNI__
 const bool CPU_VNNI = true;
+const bool CPU_AVX2 = false;
+#elif defined(__AVX2__)
+const bool CPU_VNNI = false;
+const bool CPU_AVX2 = true;
 #else
 const bool CPU_VNNI = false;
+const bool CPU_AVX2 = false;
 #endif
 bool CpuExperts::supported() {
 #ifdef __AVX512VNNI__
     for (int ok : {__builtin_cpu_supports("avx512f"), __builtin_cpu_supports("avx512bw"), __builtin_cpu_supports("avx512dq"), __builtin_cpu_supports("avx512vl"),
                    __builtin_cpu_supports("avx512vnni"), __builtin_cpu_supports("bmi2")})
+        if (!ok) return false;
+    return true;
+#elif defined(__AVX2__)
+    for (int ok : {__builtin_cpu_supports("avx2"), __builtin_cpu_supports("fma"), __builtin_cpu_supports("f16c"), __builtin_cpu_supports("bmi2")})
         if (!ok) return false;
     return true;
 #else

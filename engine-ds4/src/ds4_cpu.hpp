@@ -22,6 +22,7 @@ struct CpuExpert {
 // a token's input as the card writes it, tag << 16 | f16 bits, times scale -> f32; waits until every word has the tag
 void take_x(const uint32_t* w, uint32_t tag, float scale, float* out);
 extern const bool CPU_VNNI;   // the CPU's files were compiled for AVX-512 VNNI
+extern const bool CPU_AVX2;   // the CPU's files were compiled for AVX2 + FMA + F16C + BMI2
 class CpuExperts {
 public:
     explicit CpuExperts(int threads);

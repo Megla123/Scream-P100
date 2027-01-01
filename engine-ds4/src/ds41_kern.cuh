@@ -207,9 +207,9 @@ __global__ void __launch_bounds__(BN) k_att_prep41(const float* __restrict__ ay,
     if (comp > 1) A.cs[r] = y[2 * HD + tid];
 }
 // the latents of the groups of `ratio` tokens that end in positions p0 .. p0 + T - 1: the softmax of a group's scores a channel, rms norm * w -> lat (for
-// the indexer's keys), turned to the group's first position -> comp. grid (their number)
+// the indexer's keys), turned to the group's first position -> comp (VRAM for b < comp_vram, host-mapped comp_h for b >= comp_vram). grid (their number)
 __global__ void __launch_bounds__(HD) k_latent41(const float* __restrict__ ck, const float* __restrict__ cs, Ring rc, int ratio, int p0, const float* __restrict__ w,
-                                                 const float* __restrict__ freq, __half* __restrict__ comp, float* __restrict__ lat, float eps) {
+                                                 const float* __restrict__ freq, __half* __restrict__ comp, __half* __restrict__ comp_h, int comp_vram, float* __restrict__ lat, float eps) {
     __shared__ float red[HD / 32];
     const int b = p0 / ratio + blockIdx.x, tid = threadIdx.x;
     float v;
@@ -228,7 +228,8 @@ __global__ void __launch_bounds__(HD) k_latent41(const float* __restrict__ ck, c
         rot(c0, c1, (float) (b * ratio), freq[(tid - (HD - RD)) >> 1], false);
         v = tid & 1 ? c1 : c0;
     }
-    comp[(size_t) b * HD + tid] = __float2half_rn(v);
+    __half* dst = b < comp_vram ? comp + (size_t) b * HD : comp_h + (size_t) (b - comp_vram) * HD;
+    dst[tid] = __float2half_rn(v);
 }
 // the indexer's keys from k[i] = attn_k . lat[i]: rms norm * w, turned. grid (their number)
 __global__ void __launch_bounds__(ID) k_ikey41(const float* __restrict__ k, const float* __restrict__ w, int ratio, int b0, const float* __restrict__ freq, __half* __restrict__ out, float eps) {
@@ -245,37 +246,82 @@ __global__ void __launch_bounds__(ID) k_ikey41(const float* __restrict__ k, cons
     }
     out[(size_t) b * ID + tid] = __float2half_rn(v);
 }
-// k_idx_score8 for 32 heads: a block a token's heads x 128 keys, KT times one behind the other; 8 x 8 a lane, 16 dimensions a step. grid (keys / (128 KT), tokens)
-template <int KT>
-__global__ void __launch_bounds__(64, 4) k_idx_score41(const __half* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ Ki, int p0, int ld, int ratio,
-                                                       float* __restrict__ score) {
+// INT8 + F32 per-row scale indexer keys: half VRAM and half GDDR5 bandwidth at 1M
+__global__ void __launch_bounds__(ID) k_ikey41_q8(const float* __restrict__ k, const float* __restrict__ w, int ratio, int b0, const float* __restrict__ freq,
+                                                  int8_t* __restrict__ out_q, float* __restrict__ out_s, float eps) {
+    __shared__ float red[ID / 32];
+    const int b = b0 + blockIdx.x, tid = threadIdx.x;
+    float v = k[(size_t) blockIdx.x * ID + tid];
+    const float sc = rsqrtf(bsum<ID / 32>(v * v, red) / ID + eps);
+    v = v * sc * w[tid];
+    if (tid >= ID - RD) {
+        const float o = __shfl_xor_sync(0xffffffffu, v, 1);
+        float c0 = tid & 1 ? o : v, c1 = tid & 1 ? v : o;
+        rot(c0, c1, (float) (b * ratio), freq[(tid - (ID - RD)) >> 1], false);
+        v = tid & 1 ? c1 : c0;
+    }
+    const float mx = bmax<ID / 32>(fabsf(v), red);
+    const float qs = mx > 0.f ? mx * (1.f / 127.f) : 0.f;
+    const float inv = mx > 0.f ? 127.f / mx : 0.f;
+    out_q[(size_t) b * ID + tid] = (int8_t) __float2int_rn(v * inv);
+    if (tid == 0) out_s[b] = qs;
+}
+// k_idx_score8 for 32 heads (supports FP16 or Q8 keys, and full or candidate-list sparse scan):
+// a block a token's heads x 128 keys, KT times one behind the other; 8 x 8 a lane, 16 dimensions a step. grid ((m_lim + 128*KT - 1) / (128*KT), tokens)
+template <int KT, bool Q8 = false, bool CAND = false>
+__global__ void __launch_bounds__(64, 4) k_idx_score41(const __half* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ Ki,
+                                                       const int8_t* __restrict__ Ki_q, const float* __restrict__ Ki_s, int p0, int t0, int ld, int ratio,
+                                                       const int* __restrict__ clist, int CB, float* __restrict__ score) {
     constexpr int KP = 8, KB = 128;
-    __shared__ __align__(16) uint32_t ks[KP][KB + 4];
+    __shared__ __align__(16) uint32_t ks[Q8 ? 4 : KP][KB + 4];
     __shared__ __align__(16) uint32_t hs[KP][IH + 4];
     __shared__ float part[4][KB];
-    const int t = blockIdx.y, n = (p0 + t + 1) / ratio, tid = threadIdx.x, hg = (tid >> 4) * 8, kg = (tid & 15) * 8;
+    __shared__ float ksc_s[KB];
+    const int t = blockIdx.y, tok = t0 + t, n_tok = (p0 + tok + 1) / ratio, tid = threadIdx.x, hg = (tid >> 4) * 8, kg = (tid & 15) * 8;
+    const bool use_cl = CAND && ((n_tok + 7) / 8 > CB);
+    const int m_lim = use_cl ? 8 * CB : n_tok;
     const uint4* qp = (const uint4*) (q + ((size_t) t * IH + (tid & 31)) * ID) + (tid >> 5);
     float wt[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) wt[i] = w[(size_t) t * IH + hg + i];
     for (int kt = 0; kt < KT; ++kt) {
         const int b0 = (blockIdx.x * KT + kt) * KB;
-        if (b0 >= n) return;
+        if (b0 >= m_lim) return;
         const uint4* kp[2];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) kp[j] = b0 + tid + 64 * j < n ? (const uint4*) (Ki + (size_t) (b0 + tid + 64 * j) * ID) : nullptr;
+        for (int j = 0; j < 2; ++j) {
+            const int m = b0 + tid + 64 * j;
+            const int kid = (m < m_lim) ? (use_cl ? __ldg(clist + (size_t) tok * CB + (m >> 3)) * 8 + (m & 7) : m) : n_tok;
+            const bool ok = m < m_lim && kid < n_tok;
+            kp[j] = ok ? (Q8 ? (const uint4*) (Ki_q + (size_t) kid * ID) : (const uint4*) (Ki + (size_t) kid * ID)) : nullptr;
+            ksc_s[tid + 64 * j] = ok ? (Q8 ? __ldg(Ki_s + kid) : 1.f) : -1.f;
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+        float acc[8][8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+#else
         __half2 acc[8][8];
 #pragma unroll
         for (int i = 0; i < 8; ++i)
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[i][j] = as_h2(0u);
-        uint4 a, k[2][2];
+#endif
+        uint4 a, k[2][Q8 ? 1 : 2];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) k[j][0] = k[j][1] = make_uint4(0, 0, 0, 0);
+        for (int j = 0; j < 2; ++j) {
+            k[j][0] = make_uint4(0, 0, 0, 0);
+            if constexpr (!Q8) k[j][1] = make_uint4(0, 0, 0, 0);
+        }
         auto fetch = [&](int s) {
             a = __ldg(qp + 2 * s);
 #pragma unroll
-            for (int j = 0; j < 2; ++j) if (kp[j]) k[j][0] = __ldg(kp[j] + 2 * s), k[j][1] = __ldg(kp[j] + 2 * s + 1);
+            for (int j = 0; j < 2; ++j) if (kp[j]) {
+                if constexpr (Q8) k[j][0] = __ldg(kp[j] + s);
+                else k[j][0] = __ldg(kp[j] + 2 * s), k[j][1] = __ldg(kp[j] + 2 * s + 1);
+            }
         };
         fetch(0);
         for (int s = 0; s < ID / 16; ++s) {
@@ -284,56 +330,121 @@ __global__ void __launch_bounds__(64, 4) k_idx_score41(const __half* __restrict_
                 const int c = 4 * (tid >> 5), h = tid & 31;
                 hs[c][h] = a.x, hs[c + 1][h] = a.y, hs[c + 2][h] = a.z, hs[c + 3][h] = a.w;
             }
+            if constexpr (Q8) {
 #pragma unroll
-            for (int j = 0; j < 2; ++j)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const uint4 v = k[j][c];
-                    ks[4 * c][tid + 64 * j] = v.x, ks[4 * c + 1][tid + 64 * j] = v.y, ks[4 * c + 2][tid + 64 * j] = v.z, ks[4 * c + 3][tid + 64 * j] = v.w;
+                for (int j = 0; j < 2; ++j) {
+                    const uint4 v = k[j][0];
+                    ks[0][tid + 64 * j] = v.x, ks[1][tid + 64 * j] = v.y, ks[2][tid + 64 * j] = v.z, ks[3][tid + 64 * j] = v.w;
                 }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const uint4 v = k[j][c];
+                        ks[4 * c][tid + 64 * j] = v.x, ks[4 * c + 1][tid + 64 * j] = v.y, ks[4 * c + 2][tid + 64 * j] = v.z, ks[4 * c + 3][tid + 64 * j] = v.w;
+                    }
+            }
             __syncthreads();
             if (s + 1 < ID / 16) fetch(s + 1);
+            if constexpr (Q8) {
 #pragma unroll
-            for (int d = 0; d < KP; ++d) {
-                const uint4 a0 = *(const uint4*) &hs[d][hg], a1 = *(const uint4*) &hs[d][hg + 4], c0 = *(const uint4*) &ks[d][kg], c1 = *(const uint4*) &ks[d][kg + 4];
-                const uint32_t x[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, y[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+                for (int d2 = 0; d2 < 4; ++d2) {
+                    const uint4 c0 = *(const uint4*) &ks[d2][kg], c1 = *(const uint4*) &ks[d2][kg + 4];
+                    const uint32_t cw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
+                    for (int p = 0; p < 2; ++p) {
+                        const int d = 2 * d2 + p;
+                        const uint4 a0 = *(const uint4*) &hs[d][hg], a1 = *(const uint4*) &hs[d][hg + 4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                        const float2 xf[8] = {__half22float2(as_h2(a0.x)), __half22float2(as_h2(a0.y)), __half22float2(as_h2(a0.z)), __half22float2(as_h2(a0.w)),
+                                              __half22float2(as_h2(a1.x)), __half22float2(as_h2(a1.y)), __half22float2(as_h2(a1.z)), __half22float2(as_h2(a1.w))};
+                        float2 yf[8];
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) acc[i][j] = p5_hfma2(as_h2(x[i]), as_h2(y[j]), acc[i][j]);
+                        for (int j = 0; j < 8; ++j) {
+                            const int sh0 = 24 - 16 * p, sh1 = 16 - 16 * p;
+                            yf[j] = make_float2((float) ((int) (cw[j] << sh0) >> 24), (float) ((int) (cw[j] << sh1) >> 24));
+                        }
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xf[i].x, yf[j].x, fmaf(xf[i].y, yf[j].y, acc[i][j]));
+#else
+                        const uint32_t x[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                        __half2 yh[8];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int sh0 = 24 - 16 * p, sh1 = 16 - 16 * p;
+                            yh[j] = __floats2half2_rn((float) ((int) (cw[j] << sh0) >> 24), (float) ((int) (cw[j] << sh1) >> 24));
+                        }
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) acc[i][j] = p5_hfma2(as_h2(x[i]), yh[j], acc[i][j]);
+#endif
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int d = 0; d < KP; ++d) {
+                    const uint4 a0 = *(const uint4*) &hs[d][hg], a1 = *(const uint4*) &hs[d][hg + 4], c0 = *(const uint4*) &ks[d][kg], c1 = *(const uint4*) &ks[d][kg + 4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                    const float2 xf[8] = {__half22float2(as_h2(a0.x)), __half22float2(as_h2(a0.y)), __half22float2(as_h2(a0.z)), __half22float2(as_h2(a0.w)),
+                                          __half22float2(as_h2(a1.x)), __half22float2(as_h2(a1.y)), __half22float2(as_h2(a1.z)), __half22float2(as_h2(a1.w))};
+                    const float2 yf[8] = {__half22float2(as_h2(c0.x)), __half22float2(as_h2(c0.y)), __half22float2(as_h2(c0.z)), __half22float2(as_h2(c0.w)),
+                                          __half22float2(as_h2(c1.x)), __half22float2(as_h2(c1.y)), __half22float2(as_h2(c1.z)), __half22float2(as_h2(c1.w))};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xf[i].x, yf[j].x, fmaf(xf[i].y, yf[j].y, acc[i][j]));
+#else
+                    const uint32_t x[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, y[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[i][j] = p5_hfma2(as_h2(x[i]), as_h2(y[j]), acc[i][j]);
+#endif
+                }
             }
         }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             float v = 0.f;
 #pragma unroll
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            for (int i = 0; i < 8; ++i) v = fmaf(fmaxf(acc[i][j], 0.f), wt[i], v);
+#else
             for (int i = 0; i < 8; ++i) v = fmaf(fmaxf(h2sum(acc[i][j]), 0.f), wt[i], v);
+#endif
             part[tid >> 4][kg + j] = v;
         }
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int e = tid + 64 * j;
-            if (b0 + e < n) score[(size_t) t * ld + b0 + e] = part[0][e] + part[1][e] + part[2][e] + part[3][e];
+            if (b0 + e < m_lim) {
+                const float sc = ksc_s[e];
+                score[(size_t) t * ld + b0 + e] = sc >= 0.f ? (part[0][e] + part[1][e] + part[2][e] + part[3][e]) * sc : -INFINITY;
+            }
         }
         __syncthreads();
     }
 }
-// the candidates of a token for the later lists: of its blocks of 8 latents the CB with the highest score of one of them (the newest always), as bits. Tokens
-// with at most CB blocks get none (they are all candidates). key: room for ld / 8 words a token. grid (tokens)
-__global__ void __launch_bounds__(1024) k_cand41(const float* __restrict__ score, int ld, int p0, int t0, int ratio, int CB, unsigned* __restrict__ key, int ldk, unsigned* __restrict__ bits, int ldb) {
+// the candidates of a token for the later lists: of its blocks of 8 latents the CB with the highest score of one of them (the newest always),
+// written in ascending order into clist[tok * CB + 0..CB-1]. Tokens with at most CB blocks get none (all are candidates). grid (tokens)
+__global__ void __launch_bounds__(1024) k_cand41(const float* __restrict__ score, int ld, int p0, int t0, int ratio, int CB, unsigned* __restrict__ key, int ldk, int* __restrict__ clist) {
     __shared__ unsigned hist[256], pre_s, need_s, nxt[2];
-    __shared__ int we[32];
+    __shared__ int wg[32], we[32];
     const int tok = t0 + blockIdx.x, n = (p0 + tok + 1) / ratio, nb = (n + 7) / 8, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     if (nb <= CB) return;
     const float* s = score + (size_t) blockIdx.x * ld;
-    unsigned *k = key + (size_t) blockIdx.x * ldk, *o = bits + (size_t) tok * ldb;
+    unsigned* k = key + (size_t) blockIdx.x * ldk;
+    int* o = clist + (size_t) tok * CB;
     for (int b = tid; b < nb; b += 1024) {
         float m = -INFINITY;
         for (int i = 0; i < 8; ++i) if (8 * b + i < n) m = fmaxf(m, s[8 * b + i]);
         k[b] = b == (n - 1) / 8 ? 0xffffffffu : fkey(m);
     }
-    for (int i = tid; i < ldb; i += 1024) o[i] = 0;
     if (tid == 0) pre_s = 0, need_s = CB;
     __syncthreads();
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -355,30 +466,24 @@ __global__ void __launch_bounds__(1024) k_cand41(const float* __restrict__ score
     }
     const unsigned T = pre_s;
     const int quota = (int) need_s;
-    int seen = 0;
+    int base_gt = 0, base_eq = 0;
     for (int b0 = 0; b0 < nb; b0 += 1024) {
         const int b = b0 + tid;
         const bool gt = b < nb && k[b] > T, eq = b < nb && k[b] == T;
-        const unsigned me = __ballot_sync(0xffffffffu, eq);
-        if (lane == 0) we[w] = __popc(me);
+        const unsigned mg = __ballot_sync(0xffffffffu, gt), me = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) wg[w] = __popc(mg), we[w] = __popc(me);
         __syncthreads();
-        int before = seen, all = 0;
-        for (int i = 0; i < 32; ++i) before += i < w ? we[i] : 0, all += we[i];
-        if (gt || (eq && before + __popc(me & ((1u << lane) - 1u)) < quota)) atomicOr(o + (b >> 5), 1u << (b & 31));
-        seen += all;
+        int bg = 0, be = 0, tg = 0, te = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (i < w) bg += wg[i], be += we[i];
+            tg += wg[i], te += we[i];
+        }
+        const int rg = base_gt + bg + __popc(mg & ((1u << lane) - 1u));
+        const int re = base_eq + be + __popc(me & ((1u << lane) - 1u));
+        if (gt || (eq && re < quota)) o[rg + min(re, quota)] = b;
+        base_gt += tg, base_eq += te;
         __syncthreads();
     }
-
-}
-// scores outside a token's candidates fall behind all others. grid (keys / 2048, tokens)
-__global__ void __launch_bounds__(256) k_mask41(float* __restrict__ score, int ld, int p0, int t0, int ratio, int CB, const unsigned* __restrict__ bits, int ldb) {
-    const int tok = t0 + blockIdx.y, n = (p0 + tok + 1) / ratio, b = blockIdx.x * 256 + threadIdx.x;
-    if ((n + 7) / 8 <= CB || 8 * b >= n) return;
-    if (bits[(size_t) tok * ldb + (b >> 5)] >> (b & 31) & 1) return;
-    float4* s = (float4*) (score + (size_t) blockIdx.y * ld + 8 * b);
-    const float4 v = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
-    s[0] = v;
-    if (8 * b + 4 < n) s[1] = v;   // (ld: a multiple of 8)
 }
 
 // ------------------------------------------------------------------ the experts' formats (MatFmt in ds4_quant.hpp)
@@ -449,6 +554,35 @@ template <int TY> __device__ __forceinline__ uint4 mags41(const uint4* cb, const
 }
 // half h of a unit as 8 f16 pairs, times WSC
 template <int TY> __device__ __forceinline__ void half41(const uint4* cb, const U41<TY>& u, int h, uint32_t (&w)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+    const float sf = u.scale(h) * WSC;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int l = 2 * h + i;
+        if (TY == TY_IQ1S || TY == TY_IQ1M) {
+            const uint32_t p = ((const uint32_t*) cb)[u.code(l)];
+            const float off = u.neg(l) ? -1.125f : -0.875f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v0 = ((float) ((p >> (2 * j + 6)) & 3u) + off) * sf;
+                const float v1 = ((float) ((p >> (2 * j + 22)) & 3u) + off) * sf;
+                w[4 * i + j] = as_u32(__floats2half2_rn(v0, v1));
+            }
+        } else if (TY == TY_IQ2S) {
+            const uint2 e = ((const uint2*) cb)[u.code(l)];
+            const uint32_t sg = (u.a >> (8 * l)) & 255u;
+            auto sv = [&](uint32_t b, int bit) { const float v = (float) (b & 255u) * sf; return (sg & (1u << bit)) ? -v : v; };
+            w[4 * i + 0] = as_u32(__floats2half2_rn(sv(e.x, 0), sv(e.x >> 16, 1)));
+            w[4 * i + 1] = as_u32(__floats2half2_rn(sv(e.x >> 8, 2), sv(e.x >> 24, 3)));
+            w[4 * i + 2] = as_u32(__floats2half2_rn(sv(e.y, 4), sv(e.y >> 16, 5)));
+            w[4 * i + 3] = as_u32(__floats2half2_rn(sv(e.y >> 8, 6), sv(e.y >> 24, 7)));
+        } else {
+            const uint4 m = mags41<TY>(cb, u, l);
+            auto sc2 = [&](uint32_t x) { const float2 t = __half22float2(as_h2(x)); return as_u32(__floats2half2_rn(t.x * sf, t.y * sf)); };
+            w[4 * i + 0] = sc2(m.x), w[4 * i + 1] = sc2(m.y), w[4 * i + 2] = sc2(m.z), w[4 * i + 3] = sc2(m.w);
+        }
+    }
+#else
     const __half2 f = __float2half2_rn(u.scale(h) * WSC);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -463,6 +597,7 @@ template <int TY> __device__ __forceinline__ void half41(const uint4* cb, const 
             w[4 * i] = as_u32(p5_hmul2(as_h2(m.x), f)), w[4 * i + 1] = as_u32(p5_hmul2(as_h2(m.y), f)), w[4 * i + 2] = as_u32(p5_hmul2(as_h2(m.z), f)), w[4 * i + 3] = as_u32(p5_hmul2(as_h2(m.w), f));
         }
     }
+#endif
 }
 // k_moe8 for these formats: a tile of up to BT picks x 64 rows. grid ((DOWN ? 1 : 2) rows / 64, tiles)
 template <int TY, int DOWN, int BT, int CS, int MB>
@@ -557,6 +692,62 @@ struct Job {              // a pick of a small window
 struct Jobs { Job j[4 * TK]; };
 template <int TY> struct Win41 { static constexpr int CB = TY == TY_IQ1S || TY == TY_IQ1M ? 1024 : TY == TY_IQ2XXS ? 256 : 512; };
 template <int TY> __device__ __forceinline__ const uint4* win41(const ExpTab& X) { return TY == TY_IQ1S || TY == TY_IQ1M ? (const uint4*) X.g1b : tab41<TY>(X); }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+using X41 = float2;
+template <int TY> __device__ __forceinline__ float dot41(const uint4* cb, const U41<TY>& u, const float2* x, const float (&sx)[4]) {
+    float r[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float a = 0.f, s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int l = 2 * h + i;
+            const float2* v = x + 4 * l;
+            if (TY == TY_IQ1S || TY == TY_IQ1M) {
+                const uint2 e = ((const uint2*) cb)[u.code(l)];
+                const float2 m0 = __half22float2(as_h2((e.x & 0x00ff00ffu) << 8));
+                const float2 m1 = __half22float2(as_h2(e.x & 0xff00ff00u));
+                const float2 m2 = __half22float2(as_h2((e.y & 0x00ff00ffu) << 8));
+                const float2 m3 = __half22float2(as_h2(e.y & 0xff00ff00u));
+                a = fmaf(m0.x, v[0].x, fmaf(m0.y, v[0].y, a));
+                a = fmaf(m1.x, v[1].x, fmaf(m1.y, v[1].y, a));
+                a = fmaf(m2.x, v[2].x, fmaf(m2.y, v[2].y, a));
+                a = fmaf(m3.x, v[3].x, fmaf(m3.y, v[3].y, a));
+                s += u.neg(l) ? -sx[l] : sx[l];
+            } else if (TY == TY_IQ2S) {
+                const uint2 e = ((const uint2*) cb)[u.code(l)];
+                const uint32_t sg = (u.a >> (8 * l)) & 255u;
+                auto sv = [&](uint32_t b, int bit) { const float q = (float) (b & 255u); return (sg & (1u << bit)) ? -q : q; };
+                a = fmaf(sv(e.x, 0), v[0].x, fmaf(sv(e.x >> 16, 1), v[0].y, a));
+                a = fmaf(sv(e.x >> 8, 2), v[1].x, fmaf(sv(e.x >> 24, 3), v[1].y, a));
+                a = fmaf(sv(e.y, 4), v[2].x, fmaf(sv(e.y >> 16, 5), v[2].y, a));
+                a = fmaf(sv(e.y >> 8, 6), v[3].x, fmaf(sv(e.y >> 24, 7), v[3].y, a));
+            } else {
+                const uint4 m = mags41<TY>(cb, u, l);
+                const float2 m0 = __half22float2(as_h2(m.x)), m1 = __half22float2(as_h2(m.y));
+                const float2 m2 = __half22float2(as_h2(m.z)), m3 = __half22float2(as_h2(m.w));
+                a = fmaf(m0.x, v[0].x, fmaf(m0.y, v[0].y, a));
+                a = fmaf(m1.x, v[1].x, fmaf(m1.y, v[1].y, a));
+                a = fmaf(m2.x, v[2].x, fmaf(m2.y, v[2].y, a));
+                a = fmaf(m3.x, v[3].x, fmaf(m3.y, v[3].y, a));
+            }
+        }
+        r[h] = a + (TY == TY_IQ1S || TY == TY_IQ1M ? 0.125f * s : 0.f);
+    }
+    if (TY == TY_IQ1S || TY == TY_IQ2XXS) return (r[0] + r[1]) * u.scale(0);
+    return r[0] * u.scale(0) + r[1] * u.scale(1);
+}
+__device__ __forceinline__ void x41(const uint4* p, float2 (&x)[16], float (&sx)[4], bool sums) {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint4 v = p[l];
+        x[4 * l] = __half22float2(as_h2(v.x)), x[4 * l + 1] = __half22float2(as_h2(v.y));
+        x[4 * l + 2] = __half22float2(as_h2(v.z)), x[4 * l + 3] = __half22float2(as_h2(v.w));
+        sx[l] = sums ? ((x[4 * l].x + x[4 * l].y) + (x[4 * l + 1].x + x[4 * l + 1].y) + (x[4 * l + 2].x + x[4 * l + 2].y) + (x[4 * l + 3].x + x[4 * l + 3].y)) : 0.f;
+    }
+}
+#else
+using X41 = __half2;
 template <int TY> __device__ __forceinline__ float dot41(const uint4* cb, const U41<TY>& u, const __half2* x, const float (&sx)[4]) {   // x: 16 pairs; sx: their sums a code
     float r[2];
 #pragma unroll
@@ -589,6 +780,7 @@ __device__ __forceinline__ void x41(const uint4* p, __half2 (&x)[16], float (&sx
         sx[l] = sums ? h2sum(p5_hadd2(p5_hadd2(x[4 * l], x[4 * l + 1]), p5_hadd2(x[4 * l + 2], x[4 * l + 3]))) : 0.f;
     }
 }
+#endif
 // gate and up: h[pick][r] = swiglu(gate_r . x, up_r . x) * HSC. Warp w of all takes rows w, w + W, .. of the n x 1152; a lane 5 units of both. The x of T tokens in shared memory
 template <int TY, int T>
 __global__ void __launch_bounds__(512) k_iq41_gu(const Jobs jobs, int n, ExpMat G, ExpMat U, ExpTab X, const __half* __restrict__ xh, const float* __restrict__ xs, __half* __restrict__ h) {
@@ -608,7 +800,7 @@ __global__ void __launch_bounds__(512) k_iq41_gu(const Jobs jobs, int n, ExpMat 
         float g = 0.f, u = 0.f;
 #pragma unroll
         for (int k = 0; k < N / 1024; ++k) {
-            __half2 x[16];
+            X41 x[16];
             float s[4];
             x41(&sx[J.t][4 * (lane + 32 * k)], x, s, one);
             g += dot41<TY>(cb, q[0][k], x, s), u += dot41<TY>(cb, q[1][k], x, s);
@@ -632,7 +824,7 @@ __global__ void __launch_bounds__(256) k_iq41_dn(const Jobs jobs, int n, ExpMat 
     const int lane = threadIdx.x & 31, W = gridDim.x * 8;
     int job = -1;
     Job J{};
-    __half2 x[16], z[16];
+    X41 x[16], z[16];
     float sx[4], sz[4], wt = 0.f;
     for (int w = blockIdx.x * 8 + (threadIdx.x >> 5); w < n * (N / 8); w += W) {
         if (w / (N / 8) != job) {

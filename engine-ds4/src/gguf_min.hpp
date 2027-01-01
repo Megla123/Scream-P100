@@ -24,6 +24,9 @@ struct GTensor {
     int n_dims = 0;
     const uint8_t* data = nullptr;   // in the mapping
     size_t nbytes = 0;
+    int fd = -1;
+    size_t file_off = 0;
+    uint64_t dev_id = 0;
     size_t row_bytes() const;        // bytes of one ne0 row
 };
 

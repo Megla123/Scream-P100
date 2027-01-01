@@ -322,6 +322,25 @@ instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 token
 **Page-lock RAM in blocks.** Locking or freeing tens of GB in one call keeps the driver to itself for seconds; a thermal watchdog that asks
 `nvidia-smi` meanwhile takes that for a fault. The engine works in 256 MB blocks with pauses, on every way out.
 
+## Tesla K80 (2× 12 GB, `sm_37`) and V4.1 at 1M context
+
+Build with CUDA 11.8 (`CXX` defaults to `g++-11` for `sm_35`/`sm_37`; pass `AVX2=1` explicitly to enable AVX2+FMA+F16C+BMI2 CPU experts on machines without AVX-512 VNNI — when `AVX2` is unset, non-VNNI hosts keep the cards-only default):
+
+```bash
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v41 VNNI=0 AVX2=1 bash engine-ds4/build.sh   # DeepSeek V4.1 Flash -> ds41
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v4  VNNI=0 AVX2=1 bash engine-ds4/build.sh   # DeepSeek V4 Flash   -> ds4
+```
+
+Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU) + dual Xeon E5-2680 v3 (AVX2), DeepSeek V4.1 Flash 552B `IQ1_M` + 111 GB SSD Engram + DSpark at **1M context** (`chunk=8192`, `DS4_KV_HOST=-1`, `DS4_KI_Q8=0` exact FP16 indexer, ~128–147 GB host RAM):
+- **4K / 16K read:** **89.7 / 138.0 tok/s**; **code / thinking write:** **12.76 / 12.59 tok/s**.
+- **1M read:** **43.5 tok/s**; **1.04M write:** **6.32 tok/s** (drafts off) / **5.64 tok/s** (DSpark assisted).
+
+K80 / 1M switches (auto defaults are gated to `DS4_ARCH < 53`; P100/P5000 defaults remain unchanged):
+- `DS4_KV_HOST=-1|0|1` (`DS4_ARCH < 53`: `-1` auto at `ctx > 262144`, others: `0`): keeps V4.1 compressed KV rows past `DS4_KV_VRAM` (default `65536`) in mapped host RAM (`DS4_KV_NODE` overrides the NUMA node using `MPOL_PREFERRED`).
+- `DS4_KI_Q8=-1|0|1` (`DS4_ARCH < 53`: `-1` auto at `ctx > 262144`, others: `0`, **lossy**): quantizes V4.1 indexer keys to int8 + f32 scale; set `DS4_KI_Q8=0` to keep exact FP16 indexer keys (used for the 1M K80 numbers above).
+- `DS4_SEQ_LOAD=1|0` (`DS4_ARCH < 53`: `1`, others: `0`): reads expert tensors sequentially per storage device with `POSIX_FADV_DONTNEED` (`DS4_LOAD_THREADS` applies when `DS4_SEQ_LOAD=0`).
+- `DS4_K80_YIELD=1` / `DS4_K80_TRACE=1`: opt-in `cudaDeviceScheduleYield` and dispatch trace.
+
 ## Not there yet
 - One conversation at a time: the others wait in RAM, or are read again.
 - No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run, V4 on two P100 only.
