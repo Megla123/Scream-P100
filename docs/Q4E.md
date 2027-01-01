@@ -1239,8 +1239,9 @@ The 64k server on 2 × 12 GB (Strata 0.2.29's server, one chat at a time):
 ```
 Q4E_EXTRA_GGUF=/path/to/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
 Q4E_PF=1 Q4E_PF_CHUNK=512 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1     # 1,024-token chunks do not fit
-Q4E_KV_CACHE=6144 Q4E_KV_KEEP_MIB=300 Q4E_KV_KEEP_TIER_MIB=300 Q4E_SNAP_T=5 Q4E_GRAPH_T=4
---native Qwen4-35B-A3B-Q4_K_M.gguf --mtp nextn --draft-vocab draft_vocab_latin.bin --max-context 65536 --spec 3
+Q4E_KV_CACHE=6144 Q4E_KV_KEEP_MIB=300 Q4E_KV_KEEP_TIER_MIB=300 Q4E_SNAP_T=8 Q4E_GRAPH_T=4
+Q4E_ON=joint,kdense,khead,leap,leapmoe,moetg,rt1
+--native Qwen4-35B-A3B-Q4_K_M.gguf --mtp nextn --draft-vocab draft_vocab_latin.bin --max-context 65536 --spec 3 --lookup 7
 --conversation-cache-mib 0
 ```
 
@@ -1264,6 +1265,21 @@ Outside the `#ifdef` this adds one condition on the number of SMs, which 56 SMs 
 Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
 fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
+
+**Copied text** (1 Jan 2027): with 404 Engine's kernels above prompt lookup pays here too, and the longest windows pay most. `--lookup 7` with `Q4E_SNAP_T=8` instead of 5, for
+120 MiB a card (74 MiB are then free; the P100's `--lookup 4` is for kernels that these cards do not run). Through the server, temperature 0, one run each, the same replies to the last character:
+
+| | no lookup | `--lookup 4` | **`--lookup 7`, `Q4E_SNAP_T=8`** |
+|---|---|---|---|
+| A name changed all over a file (1,800 tokens) | 185.5 | 266.8 | **328.0** |
+| One function of a file changed (1,100) | 187.2 | 271.7 | **331.1** |
+| A text corrected (281) | 218.7 | 215.4 | 225.0 |
+| A new program (600) | 195.2 | 193.1 | 194.0 |
+| A fresh story (400) | 146.2 | 146.2 | 146.0 |
+| A summary of 6,300 tokens (112) | 187.5 | 176.2 | 176.1 |
+
+`Q4E_GRAPH_T=8`, exact graphs for these windows too, writes the first two at 340.5 and 341.9, but leaves 18 MiB free. With the engine of 13 December, before 404 Engine's kernels, `--lookup 4` brought the
+first one from 154.5 to 170.7 and took the corrected text from 178.4 to 153.5.
 
 ## Tesla P40 (sm_61, 24 GB cards)
 
