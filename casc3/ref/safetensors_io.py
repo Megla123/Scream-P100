@@ -75,8 +75,24 @@ class Checkpoint:
         idx = self.root / "model.safetensors.index.json"
         self.weight_map = {}
         if idx.exists():
-            self.weight_map = json.loads(idx.read_text())["weight_map"]
+            wm = json.loads(idx.read_text())["weight_map"]
+            if not isinstance(wm, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in wm.items()):
+                raise ValueError("model.safetensors.index.json: weight_map must be str->str")
+            self.weight_map = wm
         self._shards = {}
+
+    def _shard_path(self, fname):
+        """Resolve a shard filename inside the checkpoint root, rejecting
+        absolute paths, separators, and '..' escapes (index is untrusted)."""
+        if (not isinstance(fname, str) or not fname or Path(fname).is_absolute()
+                or "/" in fname or "\\" in fname or fname in (".", "..")):
+            raise ValueError(f"invalid shard filename in index: {fname!r}")
+        root = self.root.resolve()
+        p = (root / fname).resolve()
+        if not p.is_relative_to(root):
+            raise ValueError(f"shard path escapes checkpoint root: {fname!r}")
+        return p
 
     def shard_for(self, name):
         if name in self.weight_map:
@@ -94,7 +110,7 @@ class Checkpoint:
 
     def shard(self, fname):
         if fname not in self._shards:
-            self._shards[fname] = Shard(self.root / fname)
+            self._shards[fname] = Shard(self._shard_path(fname))
         return self._shards[fname]
 
     def names(self):

@@ -39,6 +39,45 @@ class Config:
         self.d_inner = self.mamba_heads * self.mamba_head_dim
         self.conv_dim = self.d_inner + 2 * self.n_groups * self.state_size
         self.mtp_block_types = d.get("mtp_layers_block_type", ["attention", "moe"])
+        self._validate()
+
+    def _validate(self):
+        """Fail closed on absurd/zero config values before anything allocates
+        state from them (config.json is file input, not trusted constants)."""
+        caps = {"hidden": 1_000_000, "layers": 4096, "vocab": 10_000_000,
+                "heads": 65536, "kv_heads": 65536, "head_dim": 1_000_000,
+                "mamba_heads": 1_000_000, "mamba_head_dim": 1_000_000,
+                "state_size": 1_000_000, "conv_kernel": 1024,
+                "chunk_size": 1_000_000, "n_groups": 1_000_000,
+                "n_experts": 1_000_000, "topk": 1_000_000,
+                "moe_inter": 100_000_000, "shared_inter": 100_000_000}
+        for k, cap in caps.items():
+            v = getattr(self, k)
+            if not isinstance(v, int) or isinstance(v, bool) or not (0 < v <= cap):
+                raise ValueError(f"config {k}={v!r} out of range (1..{cap})")
+        if not (0 < self.eps):
+            raise ValueError(f"config eps={self.eps!r} must be positive")
+        if self.hidden % self.heads or self.heads % self.kv_heads:
+            raise ValueError("config heads/kv_heads must evenly divide hidden/heads")
+        if self.mamba_heads % self.n_groups:
+            raise ValueError("config n_groups must divide mamba_heads")
+        if self.topk > self.n_experts:
+            raise ValueError("config topk exceeds n_experts")
+
+
+def _u8_bits(w, s, b, name):
+    """Validate a U8-packed quantized triple and return its bit width.
+    Packed width must be exactly ceil(cols*bits/8) with bits in {4,6,8}."""
+    if s.ndim == 0 or b.shape != s.shape or w.shape[:-1] != s.shape[:-1]:
+        raise ValueError(f"{name}: scales/biases/packed row shapes disagree")
+    cols = s.shape[-1] * 64
+    pw = w.shape[-1]
+    if cols <= 0 or pw <= 0 or (pw * 8) % cols:
+        raise ValueError(f"{name}: packed width {pw} is not a whole number of codes for {cols} cols")
+    bits = pw * 8 // cols
+    if bits not in (4, 6, 8) or pw != -(-cols * bits // 8):
+        raise ValueError(f"{name}: invalid U8 bit width {bits} (packed {pw}, cols {cols})")
+    return bits
 
 
 def load_config(root):
@@ -72,7 +111,7 @@ class Weights:
             if w.dtype == np.dtype("<u4"):
                 arr = dequant_oq(w, s, b)
             elif w.dtype == np.uint8:
-                bits = w.shape[-1] * 8 // cols
+                bits = _u8_bits(w, s, b, name)
                 arr = dequant_packed_bytes(w, s, b, bits=bits)
             else:
                 raise ValueError(f"quantized {name} with dtype {w.dtype}")
@@ -113,7 +152,7 @@ class Weights:
         cols = s.shape[-1] * 64
         if w.dtype == np.dtype("<u4"):
             return dequant_oq(w, s, b)
-        bits = w.shape[-1] * 8 // cols
+        bits = _u8_bits(w, s, b, name)
         return dequant_packed_bytes(w, s, b, bits=bits)
 
     def clear(self):

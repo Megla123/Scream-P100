@@ -292,7 +292,11 @@ struct Engine {
         const st::Tensor& w = store.need("backbone.embeddings.weight");
         const st::Tensor& s = store.need("backbone.embeddings.scales");
         const st::Tensor& b = store.need("backbone.embeddings.biases");
-        st::dequant_row(w, s, b, token, emb_row_host);
+        if (!st::dequant_row(w, s, b, token, emb_row_host, H)) {
+            std::fprintf(stderr, "casc3: embedding dequant failed for token %lld\n",
+                         (long long)token);
+            std::exit(1);
+        }
         return emb_row_host;
     }
     // router on CPU (bf16 gate in mmap)
