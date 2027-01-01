@@ -316,7 +316,7 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
         m = qh_logit(W, min(r, M - 1), X + (size_t) w * N, lane);   // (all blocks have a row: the first group of block b)
         if (early) m += key.temp * gumbel(noise_row(key, p0 + w + 1), base + (DRAFT ? __float_as_int(se[min(r, M - 1)].z) : r));
         m -= .01f;
-        if (lane < QH_GR) q4e_stcg_u32(lo + (lane * QH_T + w) * QH_NB + b, __float_as_uint(m));
+        if (lane < QH_GR) q4e_stcg_u32(&lo[(lane * QH_T + w) * QH_NB + b], __float_as_uint(m));
         const uint4* const pl = (const uint4*) (lo + ((b >> 3) * QH_T + w) * QH_NB) + min(lane, QH_NB / 4 - 1);
         uint4 y[1];
         m5_poll(y, [&](uint4 (&q)[1]) { q[0] = m2_cv(pl); });
@@ -343,7 +343,7 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
             for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
         }
         unsigned* const pm = ws.mine + ((mh & 1u) * QH_GR + (b >> 3)) * QH_T + w;
-        if ((b & 7) == 0 && lane == 0) q4e_stwt_u32(ws.peer + ((mh & 1u) * QH_GR + (b >> 3)) * QH_T + w, TOP ? qh_two(m, top1) : __float_as_uint(m));
+        if ((b & 7) == 0 && lane == 0) q4e_stwt_u32(&ws.peer[((mh & 1u) * QH_GR + (b >> 3)) * QH_T + w], TOP ? qh_two(m, top1) : __float_as_uint(m));
         unsigned q = m2_cv(pm);
 #pragma unroll 1
         for (unsigned n = 0; !__all_sync(0xffffffffu, q != XNONE); ++n) {
@@ -356,8 +356,8 @@ __global__ void __launch_bounds__(QH_W * 32, 1) k_q_head(const uint32_t* P, cons
         if (DRAFT && cut) m -= key.cut;   // (.. and down to here the words count)
         if (lane == 0) lt[w] = m, fl[w] = TOP && cut ? top1 - key.cut : -INFINITY;
     }
-    if (w < QH_T && (b & 7) == 0 && lane == 0) q4e_stcg_u32(ws.mine + ((~mh & 1u) * QH_GR + (b >> 3)) * QH_T + w, XNONE);   // (between two of these launches the cards wait for each other's words many times)
-    if (w < QH_T && lane < QH_GR) q4e_stcg_u32(ws.lo + ((size_t) (~mh & 1u) * QH_GR + lane) * QH_T * QH_NB + w * QH_NB + b, XNONE);   // (the launch before has ended; it may have had more tokens)
+    if (w < QH_T && (b & 7) == 0 && lane == 0) q4e_stcg_u32(&ws.mine[((~mh & 1u) * QH_GR + (b >> 3)) * QH_T + w], XNONE);   // (between two of these launches the cards wait for each other's words many times)
+    if (w < QH_T && lane < QH_GR) q4e_stcg_u32(&ws.lo[((size_t) (~mh & 1u) * QH_GR + lane) * QH_T * QH_NB + w * QH_NB + b], XNONE);   // (the launch before has ended; it may have had more tokens)
     __syncthreads();
     Q4E_ST(3);
 

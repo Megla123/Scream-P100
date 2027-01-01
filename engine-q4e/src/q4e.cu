@@ -3233,10 +3233,11 @@ struct Engine {
                         const size_t sm = (size_t) TN * (N + N / 8) * 4;
                         k_w_dense<TN, WPB, RPW, false, dc_of(TN), true><<<g, WPB * 32, sm, kc.st>>>(m.q8, m.q8d, X, ldx, Y, ldy, m.nrows, nullptr);
                     };
-                    // warps a block so that the rows come out in whole turns on nsm() SMs: the output matrices' 2,048 (one turn), the attention's 4,608, the
-                    // recurrence's 6,176
-                    if (m.nrows <= nsm() * 38) go(std::integral_constant<int, 19>{});
-                    else if (m.nrows <= nsm() * 84) go(std::integral_constant<int, 21>{});
+                    // warps a block so that the rows come out in whole turns on 56 SMs, or on the V100's 80: the output matrices' 2,048 (one turn), the attention's 4,608,
+                    // the recurrence's 6,176. Cards with fewer SMs keep the sizes they were measured with
+                    const int sms = Q4E_V100 ? nsm() : 56;
+                    if (m.nrows <= sms * 38) go(std::integral_constant<int, 19>{});
+                    else if (m.nrows <= sms * 84) go(std::integral_constant<int, 21>{});
                     else go(std::integral_constant<int, 28>{});
                 }
             });

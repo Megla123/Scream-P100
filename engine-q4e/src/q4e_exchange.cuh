@@ -24,33 +24,27 @@ __device__ __forceinline__ unsigned x_bits(float v) {
     const unsigned u = __float_as_uint(v);
     return u == XNIL ? 0x7FFFFFFFu : u;
 }
-__device__ __forceinline__ unsigned q4e_ldcv_u32(const unsigned* p) {
 #if defined(Q4E_V100) && Q4E_V100
+__device__ __forceinline__ unsigned q4e_ldcv_u32(const unsigned* p) {
     unsigned v;
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
-#else
-    return __ldcv(p);
-#endif
 }
 __device__ __forceinline__ uint4 q4e_ldcv_u4(const uint4* p) {
-#if defined(Q4E_V100) && Q4E_V100
     uint4 v;
     asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
     return v;
-#else
-    return __ldcv(p);
-#endif
 }
 __device__ __forceinline__ float4 q4e_ldcv_f4(const float4* p) {
-#if defined(Q4E_V100) && Q4E_V100
     float4 v;
     asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
     return v;
-#else
-    return __ldcv(p);
-#endif
 }
+#else
+#define q4e_ldcv_u32(p) __ldcv(p)
+#define q4e_ldcv_u4(p) __ldcv(p)
+#define q4e_ldcv_f4(p) __ldcv(p)
+#endif
 // the value of word p once it is there; u: what the first look gave. Leaves XNIL
 __device__ __forceinline__ float x_take(unsigned* p, unsigned u) {
 #pragma unroll 1
@@ -456,7 +450,7 @@ __global__ void __launch_bounds__(256) k_router_w(const uint16_t* __restrict__ W
             const float s = warp_sum2(a[0][t], a[1][t]);
             if ((lane & 15) == 0) {
                 const int r = r0 + (lane >> 4);
-                if (r < RW_ROWS - 1) q4e_stcg_u32(lg + t * (RW_ROWS - 1) + r, x_bits(s));
+                if (r < RW_ROWS - 1) q4e_stcg_u32(&lg[t * (RW_ROWS - 1) + r], x_bits(s));
                 else if (r == RW_ROWS - 1) gate[t * gstride] = s;
             }
         }

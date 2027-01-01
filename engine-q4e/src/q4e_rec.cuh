@@ -368,7 +368,7 @@ __global__ void __launch_bounds__(RC_W * 32, 1) k_w_rec(const float* qkvz, const
                 float* const op = o + (g0 & 1u ? 0 : RC_OW) + t * N + h * 128 + hf * 64 + lane;
                 const float o0 = ov[0] * f * __uint_as_float(n0) * sa[0], o1 = ov[1] * f * __uint_as_float(n2) * sa[1];
 #pragma unroll
-                for (int c = 0; c < RC_CP; ++c) q4e_stcg_f32(op + c * RC_T * N, o0), q4e_stcg_f32(op + c * RC_T * N + 32, o1);
+                for (int c = 0; c < RC_CP; ++c) q4e_stcg_f32(op + c * RC_T * N, o0), q4e_stcg_f32(&op[c * RC_T * N + 32], o1);
 #pragma unroll
                 for (int i = 0; i < 2 * TT - 2; ++i) sa[i] = sa[i + 2];   // (the next token's in front: no index into registers)
             }
@@ -495,7 +495,7 @@ __global__ void __launch_bounds__(RC_W * 32, 1) k_w_rec(const float* qkvz, const
     }
     Q4E_ST(10);
     __syncthreads();
-    if (xout && tid < TT * RC_RB && tid % RC_RB < nb) q4e_stwt_f32(xout + (tid / RC_RB) * N + rb + tid % RC_RB, ys[tid / RC_RB][tid % RC_RB]);
+    if (xout && tid < TT * RC_RB && tid % RC_RB < nb) q4e_stwt_f32(&xout[(tid / RC_RB) * N + rb + tid % RC_RB], ys[tid / RC_RB][tid % RC_RB]);
     if (head && own && w >= 4) {   // the convolutions' state behind the window
         rc_till(rc_at(fre));
         RecConv<TT> c1;

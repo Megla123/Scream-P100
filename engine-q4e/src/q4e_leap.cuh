@@ -397,7 +397,7 @@ struct NextRoute {
                 for (int t = 0; t < TP; ++t) {
                     const float s = warp_sum(a[t]);
                     if (lane == 0 && (NP == 1 || p0 + t < TT)) {
-                        if (it < NR - 1) q4e_stcg_u32(g.lg + (p0 + t) * (NR - 1) + it, x_bits(s));
+                        if (it < NR - 1) q4e_stcg_u32(&g.lg[(p0 + t) * (NR - 1) + it], x_bits(s));
                         else g.gate[(p0 + t) * g.gstride] = s;
                     }
                 }
@@ -500,7 +500,7 @@ __device__ __forceinline__ void leap_out(LeapRows<GoT<TT, PUT>::TP, 4, DC>& R, L
     }
     if constexpr (PUT) {
         __syncthreads();
-        if (tid < TT * RB && tid % RB < nb) q4e_stwt_f32(xout + (tid / RB) * N + rb + tid % RB, ys[tid]);
+        if (tid < TT * RB && tid % RB < nb) q4e_stwt_f32(&xout[(tid / RB) * N + rb + tid % RB], ys[tid]);
     }
 }
 // FL: no meeting: o's words hold XNONE until their value lands on them (o is two buffers of TMAX N words then, a launch uses one and clears the other for the next; gb: launches made, a counter a block). The
@@ -668,7 +668,7 @@ __global__ void __launch_bounds__(512) k_moe_x(const uint8_t* G, const uint8_t* 
     });
     if constexpr (FL) {
         const int e = bk * 512 + tid;   // (at least LEAP_T N / 512 = 32 blocks)
-        if (e < LEAP_T * N) q4e_stcg_u32(((unsigned*) h) + (m0 & 1u ? (size_t) LEAP_T * N : 0) + e, XNONE);
+        if (e < LEAP_T * N) q4e_stcg_u32(&((unsigned*) h)[(m0 & 1u ? (size_t) LEAP_T * N : 0) + e], XNONE);
         if (tid == 0) mb[bk] = m0 + 1u;
     }
     Q4E_ST_SYNC();
@@ -701,7 +701,7 @@ __global__ void __launch_bounds__(512) k_moe_m(const uint8_t* G, const uint8_t* 
         return as_f4(u);
     }, xs);
     const int e = bk * 512 + tid;
-    if (e < LEAP_T * N) q4e_stcg_u32(((unsigned*) h) + (m0 & 1u ? (size_t) LEAP_T * N : 0) + e, XNONE);
+    if (e < LEAP_T * N) q4e_stcg_u32(&((unsigned*) h)[(m0 & 1u ? (size_t) LEAP_T * N : 0) + e], XNONE);
     if (tid == 0) {
         mf[bk] = m0 + 1u;
         // the tickets' number for the next launch, by a block whose down needed the group's first rows: all blocks of the group had made those, so they had read the old number

@@ -35,70 +35,47 @@ __device__ __forceinline__ unsigned st_timer() { unsigned c; asm volatile("mov.u
 #endif
 #endif
 // L1-bypassing stores/loads for inter-block (L2: .cg) and cross-card P2P (system: .wt) handoffs on Volta sm_70.
-// On Pascal (sm_60, write-through L1) these compile to the exact original plain stores/loads.
-__device__ __forceinline__ void q4e_stcg_u32(unsigned* p, unsigned v) {
+// On the other cards these are macros, the plain store or load itself: as functions they gave the P100 other machine code (the place is then worked out before the value, and
+// `x + a + b` in two 64-bit steps). For the same reason a call gives its place as &x[a + b]
 #if defined(Q4E_V100) && Q4E_V100
+__device__ __forceinline__ void q4e_stcg_u32(unsigned* p, unsigned v) {
     asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#else
-    *p = v;
-#endif
 }
 __device__ __forceinline__ void q4e_stcg_f32(float* p, float v) {
-#if defined(Q4E_V100) && Q4E_V100
     asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
-#else
-    *p = v;
-#endif
 }
 __device__ __forceinline__ void q4e_stcg_u4(uint4* p, uint4 v) {
-#if defined(Q4E_V100) && Q4E_V100
     asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-#else
-    *p = v;
-#endif
 }
 __device__ __forceinline__ void q4e_stcg_f4(float4* p, float4 v) {
-#if defined(Q4E_V100) && Q4E_V100
     asm volatile("st.global.cg.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-#else
-    *p = v;
-#endif
 }
 __device__ __forceinline__ float q4e_ldcg_f32(const float* p) {
-#if defined(Q4E_V100) && Q4E_V100
     return __ldcg(p);
-#else
-    return *p;
-#endif
 }
 __device__ __forceinline__ float4 q4e_ldcg_f4(const float4* p) {
-#if defined(Q4E_V100) && Q4E_V100
     return __ldcg(p);
-#else
-    return *p;
-#endif
 }
 __device__ __forceinline__ void q4e_stwt_u32(unsigned* p, unsigned v) {
-#if defined(Q4E_V100) && Q4E_V100
     asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#else
-    *p = v;
-#endif
 }
 __device__ __forceinline__ void q4e_stwt_f32(float* p, float v) {
-#if defined(Q4E_V100) && Q4E_V100
     asm volatile("st.global.wt.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
-#else
-    *p = v;
-#endif
 }
 __device__ __forceinline__ void q4e_stwt_i4(int4* p, int4 v) {
-#if defined(Q4E_V100) && Q4E_V100
     asm volatile("st.global.wt.v4.s32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-#else
-    *p = v;
-#endif
 }
+#else
+#define q4e_stcg_u32(p, v) (*(p) = (v))
+#define q4e_stcg_f32(p, v) (*(p) = (v))
+#define q4e_stcg_u4(p, v) (*(p) = (v))
+#define q4e_stcg_f4(p, v) (*(p) = (v))
+#define q4e_ldcg_f32(p) (*(p))
+#define q4e_ldcg_f4(p) (*(p))
+#define q4e_stwt_u32(p, v) (*(p) = (v))
+#define q4e_stwt_f32(p, v) (*(p) = (v))
+#define q4e_stwt_i4(p, v) (*(p) = (v))
+#endif
 // the K words v that this thread has stored at at(0) .. at(K - 1) are in the L2 when this returns (mine: whether it stored any)
 template <int K, class P>
 __device__ __forceinline__ void seen(bool mine, const float (&v)[K], P at) {
