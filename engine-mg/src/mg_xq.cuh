@@ -7,7 +7,8 @@
 
 namespace mg {
 
-constexpr int XQN = N / 8;   // words a token
+constexpr int XQN = N / 8;    // 15-bit packed uint4 words a token (832)
+constexpr int XQF4 = N / 4;   // full f32 uint4 words a token (1664): uniform slot stride so slots 0, 1 never overlap DMA
 constexpr float LOG2E = 1.4426950408889634f;
 __device__ __forceinline__ float ex2a(float x) {   // 2^x, a few units in the last place; -inf: 0
     float y;
@@ -34,6 +35,11 @@ __device__ __forceinline__ uint4 ldv128(const uint4* p) {
     asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
     return r;
 }
+__device__ __forceinline__ uint32_t xnil_u32(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return u == XNIL ? 0xFFFFFFFEu : u;
+}
+__device__ __forceinline__ float xnil_canon(float x) { return __uint_as_float(xnil_u32(x)); }
 // Every 32 bits hold two values and two bits of the exponent that are never both set, so no part of a word can look like XNIL. 81 exponents: the largest of the eight values in
 // 2^-57 .. 2^24 (smaller ones: rounded at 2^-70)
 __device__ __forceinline__ uint4 xq_pack(float (&v)[8]) {   // v becomes what the other card will read
@@ -112,7 +118,7 @@ __device__ __forceinline__ void lr_part(LrX P, int t, int nb, int k, int u, bool
 struct F8 { float4 lo, hi; };
 __device__ __forceinline__ F8 f8ld(const float* p, int base) { return F8{__ldg((const float4*) (p + base)), __ldg((const float4*) (p + base + 32))}; }
 __device__ __forceinline__ void f8_to(const F8& a, float (&v)[8]) { v[0] = a.lo.x, v[1] = a.lo.y, v[2] = a.lo.z, v[3] = a.lo.w, v[4] = a.hi.x, v[5] = a.hi.y, v[6] = a.hi.z, v[7] = a.hi.w; }
-// k_joinp's work: s = the two cards' partials (NSEG column parts ss floats apart), x += rms(s, EPS_POST) pw, the next product's vector rms(x) wn into P. inbox: [XSLOTS][WMAXB][XQN].
+// k_joinp's work: s = the two cards' partials (NSEG column parts ss floats apart), x += rms(s, EPS_POST) pw, the next product's vector rms(x) wn into P. inbox: [XSLOTS][WMAXB][XQF4].
 // Grid (tokens, LWP): a block has the columns of one column part of the next product, whose scale is then this block's own largest value. (An SM reads 14 bytes a clock: with one block
 // a token the 186 KB of its rows took longer than PCIe.) The norm of the new residual comes from sums made along with the first one (the squares multiplied out), so a token's
 // blocks meet once: meet: [2][WMAXB][LWP], XNIL = not there yet; exchange n uses [n % 2] and clears the other half for the next one
@@ -125,7 +131,7 @@ __global__ void __launch_bounds__(XQT) k_joinq(const float* __restrict__ part, s
     const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
     const bool on = tid < nu;
     const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7);
-    const size_t row = (size_t) t * N, slot = (size_t) (k % XSLOTS) * WMAXB * XQN + (size_t) t * XQN + u;
+    const size_t row = (size_t) t * N, slot = (size_t) (k % XSLOTS) * WMAXB * XQF4 + (size_t) t * XQF4 + u;
     const uint4 nil = make_uint4(XNIL, XNIL, XNIL, XNIL);
     F8 p[NSEG];
 #pragma unroll
@@ -144,6 +150,150 @@ __global__ void __launch_bounds__(XQT) k_joinq(const float* __restrict__ part, s
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float s = v[i] + o[i];
+            a.x = fmaf(s, s, a.x);
+            v[i] = s * pq[i];
+            a.y = fmaf(xx[i], v[i], a.y);
+            a.z = fmaf(v[i], v[i], a.z);
+            a.w = fmaf(xx[i], xx[i], a.w);
+        }
+    }
+    a = block_sum4(a, red);
+    uint4* const mt = meet + ((n & 1) * WMAXB + t) * LWP;
+    if (tid == 0) st128(mt + kp, make_uint4(__float_as_uint(a.x), __float_as_uint(a.y), __float_as_uint(a.z), __float_as_uint(a.w)));
+    float4 b[LWP];
+#pragma unroll
+    for (int i = 0; i < LWP; ++i) {
+        const uint4 w = xq_wait(mt + i, k);
+        b[i] = make_float4(__uint_as_float(w.x), __uint_as_float(w.y), __uint_as_float(w.z), __uint_as_float(w.w));
+    }
+    a = b[0];
+#pragma unroll
+    for (int i = 1; i < LWP; ++i) a = f4add(a, b[i]);
+    const float sc = rsqrtf(a.x / N + EPS_POST), sq = fmaf(sc, fmaf(sc, a.z, 2.f * a.y), a.w), sc2 = rsqrtf(sq / N + EPS);
+    float mx = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        xx[i] = fmaf(v[i], sc, xx[i]);
+        v[i] = xx[i] * sc2 * wq[i];
+        mx = fmaxf(mx, fabsf(v[i]));
+    }
+    if (on) {
+        *(float4*) (x + row + base) = make_float4(xx[0], xx[1], xx[2], xx[3]);
+        *(float4*) (x + row + base + 32) = make_float4(xx[4], xx[5], xx[6], xx[7]);
+    }
+    lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
+}
+
+// MG_XDMA_WIN=1 (opt-in): copy-engine DMA + XNIL bit-exact f32 window exchange (T >= MG_XDMA_MIN_T) and bit-exact f32 SM P2P fallback (T < MG_XDMA_MIN_T).
+// Reduces NSEG column parts locally into xa (reusing Card::xa, 0 B extra VRAM), sends xa to peer via cudaMemcpyAsync(cudaMemcpyDefault), then waits on XNIL and runs 1-pass dual-RMS.
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_part_reduce_xnil_q(const float* __restrict__ part, size_t ss, float* __restrict__ xa) {
+    const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
+    if (tid >= nu) return;
+    const int u = u0 + tid, base = 64 * (u >> 3) + 4 * (u & 7);
+    const size_t row = (size_t) t * N;
+    F8 p[NSEG];
+#pragma unroll
+    for (int s = 0; s < NSEG; ++s) p[s] = f8ld(part + (size_t) s * ss + row, base);
+#pragma unroll
+    for (int s = 1; s < NSEG; ++s) p[0].lo = f4add(p[0].lo, p[s].lo), p[0].hi = f4add(p[0].hi, p[s].hi);
+    *(float4*) (xa + row + base) = make_float4(xnil_canon(p[0].lo.x), xnil_canon(p[0].lo.y), xnil_canon(p[0].lo.z), xnil_canon(p[0].lo.w));
+    *(float4*) (xa + row + base + 32) = make_float4(xnil_canon(p[0].hi.x), xnil_canon(p[0].hi.y), xnil_canon(p[0].hi.z), xnil_canon(p[0].hi.w));
+}
+__global__ void __launch_bounds__(XQT) k_join_xnil_wait_q(const float* __restrict__ xa, float* __restrict__ recv, int slot, unsigned k, int c,
+                                                          float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
+                                                          LrX P, uint4* __restrict__ meet, unsigned n) {
+    __shared__ __align__(16) float4 red[XQT / 32];
+    __shared__ float redm[XQT / 32];
+    const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
+    const bool on = tid < nu;
+    const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7);
+    const size_t row = (size_t) t * N, pbase = (size_t) slot * WMAXB * N + row;
+    const uint4 nil = make_uint4(XNIL, XNIL, XNIL, XNIL);
+    const F8 my8 = f8ld(xa + row, base);
+    const F8 x0 = F8{*(const float4*) (x + row + base), *(const float4*) (x + row + base + 32)}, pp = f8ld(pw, base), ww = f8ld(wn, base);
+    float v[8], xx[8], pq[8], wq[8];
+    f8_to(my8, v), f8_to(x0, xx), f8_to(pp, pq), f8_to(ww, wq);
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (t == 0 && tid < WMAXB) st128(meet + (((n + 1) & 1) * WMAXB + tid) * LWP + kp, nil);
+    if (on) {
+        uint4* const rlo = (uint4*) (recv + pbase + base);
+        uint4* const rhi = (uint4*) (recv + pbase + base + 32);
+        const uint4 wlo = xq_wait(rlo, k), whi = xq_wait(rhi, k);
+        st128(rlo, nil);
+        st128(rhi, nil);
+        const float o[8] = {__uint_as_float(wlo.x), __uint_as_float(wlo.y), __uint_as_float(wlo.z), __uint_as_float(wlo.w),
+                            __uint_as_float(whi.x), __uint_as_float(whi.y), __uint_as_float(whi.z), __uint_as_float(whi.w)};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float s = c == 0 ? v[i] + o[i] : o[i] + v[i];
+            a.x = fmaf(s, s, a.x);
+            v[i] = s * pq[i];
+            a.y = fmaf(xx[i], v[i], a.y);
+            a.z = fmaf(v[i], v[i], a.z);
+            a.w = fmaf(xx[i], xx[i], a.w);
+        }
+    }
+    a = block_sum4(a, red);
+    uint4* const mt = meet + ((n & 1) * WMAXB + t) * LWP;
+    if (tid == 0) st128(mt + kp, make_uint4(__float_as_uint(a.x), __float_as_uint(a.y), __float_as_uint(a.z), __float_as_uint(a.w)));
+    float4 b[LWP];
+#pragma unroll
+    for (int i = 0; i < LWP; ++i) {
+        const uint4 w = xq_wait(mt + i, k);
+        b[i] = make_float4(__uint_as_float(w.x), __uint_as_float(w.y), __uint_as_float(w.z), __uint_as_float(w.w));
+    }
+    a = b[0];
+#pragma unroll
+    for (int i = 1; i < LWP; ++i) a = f4add(a, b[i]);
+    const float sc = rsqrtf(a.x / N + EPS_POST), sq = fmaf(sc, fmaf(sc, a.z, 2.f * a.y), a.w), sc2 = rsqrtf(sq / N + EPS);
+    float mx = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        xx[i] = fmaf(v[i], sc, xx[i]);
+        v[i] = xx[i] * sc2 * wq[i];
+        mx = fmaxf(mx, fabsf(v[i]));
+    }
+    if (on) {
+        *(float4*) (x + row + base) = make_float4(xx[0], xx[1], xx[2], xx[3]);
+        *(float4*) (x + row + base + 32) = make_float4(xx[4], xx[5], xx[6], xx[7]);
+    }
+    lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
+}
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_join_sm_q(const float* __restrict__ part, size_t ss, float* __restrict__ send, float* __restrict__ recv,
+                                                   unsigned k, int c, float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn,
+                                                   LrX P, uint4* __restrict__ meet, unsigned n) {
+    __shared__ __align__(16) float4 red[XQT / 32];
+    __shared__ float redm[XQT / 32];
+    const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
+    const bool on = tid < nu;
+    const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7);
+    const size_t row = (size_t) t * N, pbase = (size_t) (k % XSLOTS) * WMAXB * N + row;
+    const uint4 nil = make_uint4(XNIL, XNIL, XNIL, XNIL);
+    F8 p[NSEG];
+#pragma unroll
+    for (int s = 0; s < NSEG; ++s) p[s] = f8ld(part + (size_t) s * ss + row, base);
+    const F8 x0 = F8{*(const float4*) (x + row + base), *(const float4*) (x + row + base + 32)}, pp = f8ld(pw, base), ww = f8ld(wn, base);
+#pragma unroll
+    for (int s = 1; s < NSEG; ++s) p[0].lo = f4add(p[0].lo, p[s].lo), p[0].hi = f4add(p[0].hi, p[s].hi);
+    float v[8], xx[8], pq[8], wq[8];
+    f8_to(p[0], v), f8_to(x0, xx), f8_to(pp, pq), f8_to(ww, wq);
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (t == 0 && tid < WMAXB) st128(meet + (((n + 1) & 1) * WMAXB + tid) * LWP + kp, nil);
+    if (on) {
+        st128((uint4*) (send + pbase + base), make_uint4(xnil_u32(v[0]), xnil_u32(v[1]), xnil_u32(v[2]), xnil_u32(v[3])));
+        st128((uint4*) (send + pbase + base + 32), make_uint4(xnil_u32(v[4]), xnil_u32(v[5]), xnil_u32(v[6]), xnil_u32(v[7])));
+        uint4* const rlo = (uint4*) (recv + pbase + base);
+        uint4* const rhi = (uint4*) (recv + pbase + base + 32);
+        const uint4 wlo = xq_wait(rlo, k), whi = xq_wait(rhi, k);
+        st128(rlo, nil);
+        st128(rhi, nil);
+        const float o[8] = {__uint_as_float(wlo.x), __uint_as_float(wlo.y), __uint_as_float(wlo.z), __uint_as_float(wlo.w),
+                            __uint_as_float(whi.x), __uint_as_float(whi.y), __uint_as_float(whi.z), __uint_as_float(whi.w)};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float s = c == 0 ? v[i] + o[i] : o[i] + v[i];
             a.x = fmaf(s, s, a.x);
             v[i] = s * pq[i];
             a.y = fmaf(xx[i], v[i], a.y);
