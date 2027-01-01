@@ -1432,16 +1432,18 @@ picture as before. Same cards at 180 W, UD projector `mmproj-F16.gguf`; the CPU 
 | 1280 x 800, 1920 x 1080 | ~1,000 | 20.4 s | **0.86-0.88 s** | 2.22 s |
 
 Through our server (`serve_qwen4.py` on Strata 0.2.9), one run, chunks of 512. Add to the command above `--vision` and `Q4E_VIT=/path/to/mmproj-F16.gguf`, and to the
-config the `vision` lines of [Pictures](#pictures). With pictures take `Q4E_SNAP_T=5` and at most `--lookup 4`: a screenshot wants 0.09 GB of a card's free VRAM, and `Q4E_SNAP_T=8`
-leaves less than 0.08, so the CPU would read it (by the numbers here, not tried). VRAM is tight anyway: with a desktop on the first card (226 MiB for Xorg and GNOME) the engine did not
-load at all with 64k of context, so give the desktop another card or none.
+config the `vision` lines of [Pictures](#pictures). They go together with `--lookup 7` and `Q4E_SNAP_T=8` (below): a screenshot wants 84 MiB of a card's free VRAM, and the `main` of
+the evening of 1 Jan leaves 278 with these two, 222 with `Q4E_GRAPH_T=8` as well (the build before #151 and #152 left 72, so the CPU had to read it). The times are those above and the
+answers the same. VRAM is tight anyway: with a desktop on the first card (226 MiB for Xorg and GNOME) the engine did not load at all with 64k of context, so give the desktop another
+card or none.
 
 Limits: prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
 fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
 
-**Copied text** (1 Jan 2027): with 404 Engine's kernels above prompt lookup pays here too, and the longest windows pay most. `--lookup 7` with `Q4E_SNAP_T=8` instead of 5, for
-120 MiB a card (74 MiB are then free; the P100's `--lookup 4` is for kernels that these cards do not run). Through the server, temperature 0, one run each, the same replies to the last character:
+**Copied text** (1 Jan 2027): with 404 Engine's kernels above prompt lookup pays here too, and the longest windows pay most. `--lookup 7` with `Q4E_SNAP_T=8` instead of 5, for 120 MiB a
+card (74 MiB were then free, 278 with the `main` of that evening; the P100's `--lookup 4` is for kernels that these cards do not run). Through the server, temperature 0, one run each,
+the same replies to the last character:
 
 | | no lookup | `--lookup 4` | **`--lookup 7`, `Q4E_SNAP_T=8`** |
 |---|---|---|---|
@@ -1452,8 +1454,9 @@ fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUD
 | A fresh story (400) | 146.2 | 146.2 | 146.0 |
 | A summary of 6,300 tokens (112) | 187.5 | 176.2 | 176.1 |
 
-`Q4E_GRAPH_T=8`, exact graphs for these windows too, writes the first two at 340.5 and 341.9, but leaves 18 MiB free. With the engine of 13 December, before 404 Engine's kernels, `--lookup 4` brought the
-first one from 154.5 to 170.7 and took the corrected text from 178.4 to 153.5.
+`Q4E_GRAPH_T=8`, exact graphs for these windows too, writes the first two at 340.5 and 341.9. It left 18 MiB free; the `main` of that evening leaves 222 with it, pictures included, and
+writes them at 338.0 and 339.4 against 328.7 and 331.3 with `Q4E_GRAPH_T=4`, the same ten replies: take it. With the engine of 13 December, before 404 Engine's kernels, `--lookup 4`
+brought the first one from 154.5 to 170.7 and took the corrected text from 178.4 to 153.5.
 
 ## Tesla P40 (sm_61, 24 GB cards)
 
