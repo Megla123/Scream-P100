@@ -56,7 +56,7 @@
   - long contexts: 786,432 tokens for Qwen4-35B-A3B in 64 GB of RAM, 1,048,576 for Muse Glimmer 1.5 (all of it on the cards) and Mistral 5 Nano;
   - up to four chats at once on q4e, each answer bit for bit the one it gets alone;
   - `build.sh` / `setup.sh` / `run.sh` that set it all up. No NVLink: plain PCIe.
-- 🧪 **Other cards:** two Tesla V100 32 GB, Tesla M40 24 GB, Tesla P40 24 GB, Quadro P5000 16 GB or Kepler Quadro K6000
+- 🧪 **Other cards:** two Tesla V100 32 GB, Tesla M40 24 GB, Tesla P40 24 GB, Quadro P5000 16 GB, or Kepler's Tesla K80 and Quadro K6000
   12 GB run builds of their own, and a community port runs the split engine on two Radeon MI25. [Other cards](#-other-cards-p40-p5000-m40)
 - 🧰 **Tools for your machine:** `tune/check.py` finds what limits it, `tune/tune.py` measures the exact switches on it, and
   `bench/bench.py` compares it with ours.
@@ -126,7 +126,7 @@ the reasoning's wording with the same final answer; the first 16 tokens matched 
 switches are separate: `FNX_P5000_PF` is the prompt path, `FNX_P5000_ROWS` the decode path. Details in
 [docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).<br>
 ⁶ On its own prompts at 125 W, not the shared tests above: new code through its server, with the model's MTP head drafting and the host CPU at its full clock, on
-the current upload (31 Dec, with the processors computing the experts the cards miss, `M5N_CPU`, which wants AVX-512; 153 the day before; every greedy reply the same; prose 136-149; a powersave governor costs more: [why](engine-m5n/README.md#host-cpu-clock)), and a
+the current upload (31 Dec, with the processors computing the experts the cards miss, `M5N_CPU`, with AVX-512 here (AVX2 works, too); 153 the day before; every greedy reply the same; prose 136-149; a powersave governor costs more: [why](engine-m5n/README.md#host-cpu-clock)), and a
 33,577-token prompt read layer by layer from a cold expert cache in FP16 with short sums (a 4,198-token one 1,160). `M5N_PF_HALF=0` reads in
 FP32 (990 and 810). The edit: a Python file rewritten with docstrings, drafts from the conversation. ([Mistral 5 Nano](#-mistral-5-nano-an-engine-of-its-own))<br>
 ⁷ These builds read the prompt with f32 products (the V100: f16 products added in f32) where the P100 rounds f16 ones, so
@@ -169,7 +169,7 @@ its server runs `strata-split-2` and `q4e`, its picture encoder reads their pict
   - **four chats at once** (`profile.json`): a chat app and a coding agent together, each with its own drafts, every answer
     the one it gets alone.
   - Both read pictures, a screenshot in 0.9 s. `strata-split-2`'s build for it is still here (`--engine split`).
-  - q4e also builds for two Tesla V100, Tesla M40, Tesla P40, Quadro P5000 or Quadro K6000 ([Other cards](#-other-cards-p40-p5000-m40)).
+  - q4e also builds for two Tesla V100, Tesla M40, Tesla P40, Quadro P5000, Tesla K80 or Quadro K6000 ([Other cards](#-other-cards-p40-p5000-m40)).
 - **Flash-Next 125B** and **Edge0-145B** run on `strata-split-2`. Their experts stream from RAM over PCIe; Flash-Next also runs in 64 or 32 GB of RAM, and it reads pictures.
 - **Inkling 2 Mini** runs on our own engine.
   - The whole model sits in VRAM.
@@ -485,7 +485,7 @@ bash run.sh /data/qwen4-35b                                             # four c
 bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # one chat at a time
 ```
 
-It also builds for two Tesla V100, Tesla M40, Tesla P40, Quadro P5000 or Quadro K6000: [Other cards](#-other-cards-p40-p5000-m40).
+It also builds for two Tesla V100, Tesla M40, Tesla P40, Quadro P5000, Tesla K80 or Quadro K6000: [Other cards](#-other-cards-p40-p5000-m40).
 
 Everything about it: [docs/Q4E.md](docs/Q4E.md).
 
@@ -506,6 +506,8 @@ We build and measure on the Tesla P100 (sm_60). These builds run the same engine
 | 2× **Titan Xp 12 GB** (sm_61) | `m5n` · Mistral 5 Nano MXFP4, 64k, read in FP32 ([how](engine-m5n/README.md#other-cards)) | 87.5 | 139 | 1,137 (14k) | dexmac221, 31 Dec (the reading before) |
 | 2× **Tesla P40 24 GB** (sm_61) | `m5n` · Mistral 5 Nano MXFP4, 128k, read in FP32 ([how](engine-m5n/README.md#other-cards)) | 76.1 | | 1,200 (14k) | spamferkel, 31 Dec |
 | 2× **Quadro P5000 16 GB** (sm_61) | `q4e --p5000` · Qwen4-35B-A3B UD-Q4_K_XL, 768k | 81 | | 696 | mdh-technics |
+| 2× **Tesla K80 12 GB** (sm_37, Kepler) | `q4e`, `ARCH=sm_37` with CUDA 11.8 · Qwen4-35B-A3B UD-Q3_K_XL, 1M with index keys in int8 (lossy) ([how](docs/KEPLER.md#tesla-k80-sm_37-builds-for-six-engines)) | 54.2 | | 231.6 (38.8k) | SocketSmith, 1 Jan |
+| 2× **Tesla K80 12 GB** (sm_37, Kepler) | `m5n` · Mistral 5 Nano MXFP4, 1M with index keys in int8 (lossy), and four more engines ([all six](docs/KEPLER.md#tesla-k80-sm_37-builds-for-six-engines)) | 43.0 | | 204.6 (35.4k) | SocketSmith, 1 Jan |
 | 2× **Quadro K6000 12 GB** (sm_35, Kepler) | `q4e`, `ARCH=sm_35` with CUDA 11.8 · Qwen4-35B-A3B UD-Q3_K_XL, 40k | 55.8 | 76.2 / 78.9 | 134.6 | technomonkey58 |
 | 2× Quadro P5000 16 GB | `strata-split-2 --p5000` · Flash-Next IQ3_S, 512k | 46.9 | 58.9 / 60.9 | 487 | mdh-technics |
 | 2× Quadro P5000 16 GB | `ink2 --p5000` · Inkling 2 Mini | 53.9 | 81.7 | 490 (53k) | mdh-technics |
@@ -518,7 +520,7 @@ None of the Tesla, Titan and Quadro builds gives the P100's bits. The V100 reads
 f16 and add in f32. Kepler and Maxwell have no f16 arithmetic and the Pascal GP104 / GP102 cards run it at 1/64 of f32, so
 their builds compute the prompt's products (and the P5000's expert rows) in f32 where the P100 rounds f16 ones. Their
 answers are the P100's at rounding level. CUDA 12.x is required for all of them (13 dropped Maxwell, Pascal and Volta),
-except the K6000's: CUDA 12 dropped Kepler, so it builds with 11.8. The RTX pair runs the P100's own FP16 code, built with CUDA 12.9; on 400 tokens
+except the K80's and the K6000's: CUDA 12 dropped Kepler, so they build with 11.8. The RTX pair runs the P100's own FP16 code, built with CUDA 12.9; on 400 tokens
 of prose its logits are at a mean KL of 0.004 from llama.cpp's.
 
 ### Two Tesla M40 24 GB
@@ -590,6 +592,14 @@ kernels are f32 throughout, so only the target changes). mdh-technics ran both w
 the two rows in the table above ([engine-mg/README.md](engine-mg/README.md#quadro-p5000-16-gb-sm_61),
 [engine-m5n/README.md](engine-m5n/README.md#quadro-p5000-16-gb-sm_61)). `engine-ds4` and `engine-hy41` build with `--p5000` too
 ([docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb)).
+
+### Two Tesla K80 12 GB (Kepler)
+
+> ⚠️ **A contributor's runs**: SocketSmith's, on two Tesla K80 12 GB (GK210, sm_37) at 130 W a card with two Xeon E5-2680 v3. We have no Kepler card: we
+> check that the builds compile, not how they run.
+
+q4e, `m5n`, `ink2`, `hy41`, `ds4` and `mg` build with CUDA 11.8 and g++-11 on the R470 driver, five of them with 1M of context on 12 GB cards. The commands, the numbers of all
+six, what is lossy and what is only in these builds are in [docs/KEPLER.md](docs/KEPLER.md#tesla-k80-sm_37-builds-for-six-engines).
 
 ### Two Quadro K6000 12 GB (Kepler)
 
@@ -836,7 +846,7 @@ The build-by-build story, with the gain of each step, is in [docs/HISTORY.md](do
 - **Linux x86-64.**
 - **Two Tesla P100 16 GB (PCIe)**, ideally each in a **Gen3 x16** slot. The default builds are for exactly two cards of
   compute capability 6.0 and refuse other cards. Two **Tesla V100 32 GB**, **Tesla M40 24 GB**, **Tesla P40 24 GB**,
-  **Quadro P5000 16 GB** or **Quadro K6000 12 GB** run builds of their own ([Other cards](#-other-cards-p40-p5000-m40)); other
+  **Quadro P5000 16 GB**, **Tesla K80 12 GB** or **Quadro K6000 12 GB** run builds of their own ([Other cards](#-other-cards-p40-p5000-m40)); other
   cards (GTX 10x0, ...) are not supported. DeepSeek V4.1 Flash has run on an RTX 4070 with an RTX 3060, once and not by us.
 - **Above 4G Decoding** on in the BIOS, so each card gets its 16 GiB BAR1. The engine refuses a card without one.
 - **64 GB of RAM** for Qwen4-35B-A3B; about 52 GB free for Mistral 5 Nano; Inkling 2 Mini and Muse Glimmer 1.5 sit in VRAM; **96 GB** and a CPU with AVX-512 or AVX2 for Hy4.1 flash; **128 GB** for DeepSeek V4 Flash and V4.1 Flash. For Flash-Next, **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or
@@ -868,7 +878,7 @@ the expert cache settles (q4e takes up to four at once). What has and has not be
 | [engine-mg/README.md](engine-mg/README.md) | Meta's **Muse Glimmer 1.5** (dense 30B) on `mg`, our own engine, measured on one machine only: 100 tok/s writing with Meta's DFlash 2 drafter (59 without; its kernels learned from Junk GPU Lab's 404 Engine), 433 tok/s reading (486 with the opt-in 185 W while reading), the full 1M context on the cards, an OpenAI-compatible server that reads only what a turn adds, tool calls, pictures |
 | [engine-m5n/README.md](engine-m5n/README.md) | Mistral AI's **Mistral 5 Nano** (preview) on `m5n`, our own engine, measured on one machine only: 170 tok/s writing code, 1,700 tok/s reading a 33.6k prompt from a cold expert cache (1,160 at 4.2k; 990 / 810 in FP32, a switch), up to 1M of context that takes memory only as it fills, the experts in page-locked RAM with a VRAM cache and the processors computing the ones it misses, its own OpenAI-compatible server with pictures |
 | [engine-ds4/README.md](engine-ds4/README.md) | ⚠️ **Test build**: DeepSeek's **V4 Flash** (284B) and **V4.1 Flash** (552B) on `ds4`, our own engine: 50 and 42 tok/s writing, 974 and 1,278 reading 16k tokens, 128 GB of RAM, its own OpenAI-compatible server, every speed-up with its gain and what did not help |
-| [docs/KEPLER.md](docs/KEPLER.md) | q4e on two Quadro K6000 12 GB (Kepler, CUDA 11.8), a contributor's runs: 55.8 tok/s writing, 134.6 reading |
+| [docs/KEPLER.md](docs/KEPLER.md) | Kepler with CUDA 11.8, contributors' runs: six engines on two Tesla K80 12 GB (q4e 54.2 tok/s writing, 231.6 reading, 1M of context), q4e on two Quadro K6000 12 GB (55.8 and 134.6) |
 | [docs/INKLING2-P5000.md](docs/INKLING2-P5000.md) | Inkling 2 Mini on one and two Quadro P5000 16 GB, a contributor's runs |
 | [NOTICE.md](NOTICE.md) · [docs/PROVENANCE.md](docs/PROVENANCE.md) · [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) | What is ours and what is Strata's, file by file and line by line |
 
@@ -880,8 +890,9 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 1 Jan 2027 (before midnight) | 🤝 **Six engines run on two Tesla K80 12 GB** (SocketSmith, #163 and #166 to #170), Kepler cards of 2014, with CUDA 11.8: at 130 W a card and with 1M of context **Qwen4-35B-A3B** writes at **54.2 tok/s** and reads at 231.6, **Mistral 5 Nano** at 43.0 and 204.6, **Inkling 2 Mini** at 26.5 and 160.0, **Hy4.1 flash** at 18.0 and 88.7, **DeepSeek V4.1 Flash** at 12.8 and 138.0, and **Muse Glimmer 1.5** (384k to 512k) at 10.4-10.7 and 52.2. The numbers are SocketSmith's: we have no K80. The P100's builds keep their kernels ([all the builds](docs/KEPLER.md#tesla-k80-sm_37-builds-for-six-engines)). **Repaired:** a GGUF whose n-gram table is **Q4_0** got wrong answers from `q4e` without a word (found by stomym, #148); Preyazz's Agnes Q4_K_M is one: pull and build again. With that **Agnes 3.1 Flash has run on two P100**, too: 195 tok/s, new code 279-282, 39k tokens read at 1,875 ([more](docs/Q4E.md#agnes-31-flash-48-layers-1-jan-2027)). **Mistral 5 Nano**'s processors now help from six cores a card on with AVX2, no longer from eight: 75 -> 93 tok/s on an RTX 4070 and a 3060 (dexmac221, #171), 160 -> 170 on km4gkd's two P100 |
 | 1 Jan 2027 (late) | 🤝 **Qwen4-35B-A3B runs on two Tesla V100 32 GB** (duskglow, #142): the V100 reads with its tensor cores, a 16,384-token prompt at **3,505 tok/s**, and writes at **232.6**, at 150 W a card and without P2P. The numbers are duskglow's: we have no V100. Unsloth's UD-Q4_K_M came with it (`--quant q4_k_m`). Nothing changes for two P100 ([more](docs/Q4E.md#two-tesla-v100-32-gb)). Repaired: two **Quadro P5000** read prompts wrongly with UD-Q2_K_XL (found by SocketSmith, #163); please pull and build again there. New and off unless you build it: `q4e` with the conversation's K/V cache in **int8** (`KV_INT8=1`, guylain-lavoie, #117), almost half the memory a position, with slightly different numbers ([more](docs/Q4E.md#correctness)) |
-| 1 Jan 2027 (night) | 🤝 **Agnes 3.1 Flash runs on `q4e`** (dexmac221, #160): a relative of Qwen4-35B-A3B with 48 layers, four of which come three times, and the cards hold those once. So far on two **Titan Xp 12 GB**, with 128k of context: a story at 122 tok/s, a program at 208. On a P100 only a stand-in has run, Qwen4's file read as 48 layers; if you try Agnes there, tell us in [#148](https://github.com/Megla123/Scream-P100/issues/148) ([more](docs/Q4E.md#agnes-31-flash-48-layers-1-jan-2027)). On the same cards Qwen4 gives a changed file back at **328 tok/s** instead of 185 with `--lookup 7` (dexmac221, #161; [the config](docs/Q4E.md#titan-xp-sm_61-12-gb-cards)) |
+| 1 Jan 2027 (night) | 🤝 **Agnes 3.1 Flash runs on `q4e`** (dexmac221, #160): a relative of Qwen4-35B-A3B with 48 layers, four of which come three times, and the cards hold those once. So far on two **Titan Xp 12 GB**, with 128k of context: a story at 122 tok/s, a program at 208. On our P100s only a stand-in ran, Qwen4's file read as 48 layers ([more](docs/Q4E.md#agnes-31-flash-48-layers-1-jan-2027)). On the same cards Qwen4 gives a changed file back at **328 tok/s** instead of 185 with `--lookup 7` (dexmac221, #161; [the config](docs/Q4E.md#titan-xp-sm_61-12-gb-cards)) |
 | 1 Jan 2027 | 🤝 **Fourteen contributions are merged, and four servers have a repair: please pull.** When a reply failed halfway, the requests after it could get the answer of the one before, until the server was restarted (justinbukoski, #139, for **Mistral 5 Nano**; we brought it to **Muse Glimmer**, **Hy4.1 flash** and **DeepSeek**). **Mistral**: the processors help with AVX2 as well, without P2P and on smaller cards, an RTX 4070 with an RTX 3060 75 -> **92 tok/s** (dexmac221, #138), and its server has a monitor page (Neon-Pumpkin, #146). **Glimmer**: a new conversation behind 16,384 tokens of instructions that the engine knows begins after **8 s instead of 53** (willtejeda, #143), and `read.read` is understood as the tool `read`. **Qwen4**: when only the last question changes, two Titan Xp wait **0.4 s instead of 5** (dexmac221, #149), they encode pictures too (dexmac221, #147), and the loop guard sees a thinking that goes round among the same few sentences (from 4claps's tests). **q4e** keeps **145,696 tokens** of a conversation on the cards instead of 85,000, and **Glimmer** needs 0.43 GiB a card less (both SetEveToZero, #151 to #157). All CUDA builds get around **glibc 2.41** now (guylain-lavoie, #140; [more](docs/HISTORY.md#older-news)) |
 | 1 Jan 2027 | ⚡ **Qwen4-35B-A3B reads and writes faster again, with the same answers**, at the same 125 W: a 39k prompt at 2,032 -> **2,173 tok/s**, a file edited at 356 / 360 -> **420 / 426**, new code 312 -> **324**, two and four chats at once 11-21 % more together (four fresh answers **331** in all). An agent's short steps gain most: 50 new tokens behind 20,000 read ones take **77 ms** instead of 132. The two cards no longer make the same rows twice while they read, and the writing has a few kernels of ours beside those of **Junk GPU Lab**'s [404 Engine](https://github.com/junkgpulab/404-engine) 🙏. Every test reply, sampled ones too, is the one the build of 31 December gave, to the last character. For two P100 with UD-Q4_K_XL; pull, rebuild and write the configs again ([more](docs/Q4E.md#faster-again-reading-and-writing-1-jan-2027)) |
 | 31 Dec 2026 | ⚡ **Qwen4-35B-A3B stops reading the same prompt again, and looks at pictures with the cards.** The engine can go back in a conversation only to a place where it saved the model's recurrent states, and a prompt had one such place, at its very end. A program that changed the last few tokens (the time, an opened reply) had everything read again. Now there are many, and instructions that conversations share are read once: an assistant's next step at 41k tokens begins after **0.3 s** instead of 17, a new chat behind 22k tokens of instructions after **0.2** instead of 9. The two P100 now encode **pictures**, too: a 1280 × 800 screenshot in **0.9 s** instead of 24 on our CPUs, a 640 × 480 picture in **0.2** instead of 5. Pull, rebuild and run `setup.sh` again; a config from before needs [a few lines](docs/Q4E.md#pictures) ([more](docs/Q4E.md#a-prompt-that-goes-back-31-dec-2026)) |
@@ -958,7 +969,7 @@ Mistral 5 Nano's `m5n` and Muse Glimmer 1.5's `mg` learned from them. Thank you!
 [ROCm port](https://github.com/dardeaw/basalt-rocm) by dardeaw gave q4e ideas for its drafts and its sampled replies on 1 Jan 2027.
 
 Contributors, thank you: **Keoian** (drafting, kernels, the CPU expert path and Glimmer's dates), **danieldiaspt** (pictures),
-**mdh-technics** (the Quadro P5000 builds), **spamferkel** (the P40 profile and tests, Mistral 5 Nano on two P40s), **technomonkey58** (q4e on Kepler), **duskglow** (q4e on two Tesla V100), **dexmac221** (q4e and Mistral 5 Nano on two Titan Xp, DeepSeek V4.1 Flash on two RTX cards and its conversations on disk, Mistral's experts in AVX2), **willtejeda** (q4e on a narrow link and with little RAM, shared instructions in Muse Glimmer 1.5), **guylain-lavoie** (the builds on Linux with glibc 2.41, q4e's int8 K/V build), **justinbukoski** (the servers' repair), **SocketSmith** (Mistral's test program, the repair for UD-Q2_K_XL on two P5000), **SetEveToZero** (Muse Glimmer 1.5: faster reading with the drafter, smaller matrices, fast writing under Windows), **4claps** (tests of the loop guard), **sbendhiba** (Unsloth's newer UD-Q4_K_XL on q4e), **Leachman-p100** (`FNX_ROWS_K2560`, four P100s on `main`),
+**mdh-technics** (the Quadro P5000 builds), **spamferkel** (the P40 profile and tests, Mistral 5 Nano on two P40s), **technomonkey58** (q4e on Kepler), **duskglow** (q4e on two Tesla V100), **dexmac221** (q4e and Mistral 5 Nano on two Titan Xp, DeepSeek V4.1 Flash on two RTX cards and its conversations on disk, Mistral's experts in AVX2), **willtejeda** (q4e on a narrow link and with little RAM, shared instructions in Muse Glimmer 1.5), **guylain-lavoie** (the builds on Linux with glibc 2.41, q4e's int8 K/V build), **justinbukoski** (the servers' repair), **SocketSmith** (six engines on two Tesla K80, Mistral's test program, the repair for UD-Q2_K_XL on two P5000), **stomym** (Agnes 3.1 Flash on two P100, Q4_0 n-gram tables), **km4gkd** (Mistral 5 Nano at three power limits and with its processors), **SetEveToZero** (Muse Glimmer 1.5: faster reading with the drafter, smaller matrices, fast writing under Windows), **4claps** (tests of the loop guard), **sbendhiba** (Unsloth's newer UD-Q4_K_XL on q4e), **Leachman-p100** (`FNX_ROWS_K2560`, four P100s on `main`),
 **ggppdk** (GGUF loading, `--rope-scaling none`), **plutext** (q4e on two M40s), **Neon-Pumpkin** (pictures for Muse Glimmer 1.5, its monitor page and Mistral's), **ajoakim** (UD-Q2_K_XL on q4e), **bicktwister** (the MI25 port,
 [Scream-GFX900](https://github.com/bicktwister/Scream-GFX900)), and everyone who sent numbers from their machines.
 

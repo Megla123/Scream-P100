@@ -2,7 +2,7 @@
 # build.sh [--p5000] [OUT] : build engine-ds4 (DeepSeek V4 Flash on two P100, or on two Quadro P5000 with --p5000) with nvcc.
 # MODEL=v41: for DeepSeek V4.1 Flash. NCARD=2 (default), 3 (V4.1), or 4. ARCH=sm_75 for tests on another card.
 # --p5000: sm_61 with -DDS4_P5000=1 (f32 prompt/expert paths), default output build-p5000/ds4 or build-p5000/ds41.
-# The CPU's experts are AVX-512 VNNI code. On a machine without it they are left out and the cards compute everything; VNNI=1 / VNNI=0 builds for another machine.
+# The CPU's experts are AVX-512 VNNI code. On a machine without it they are left out and the cards compute everything; VNNI=1 / VNNI=0 builds for another machine, AVX2=1 builds them for AVX2.
 # Guarded like m5n's: no build under 12 GiB free RAM, and nvcc stops when MemAvailable falls under 6 GiB.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)

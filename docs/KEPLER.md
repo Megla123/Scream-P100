@@ -1,8 +1,9 @@
-# Scream-P100 on Kepler: the Quadro K6000 (sm_35) port
+# Scream-P100 on Kepler: the Quadro K6000 (sm_35) and the Tesla K80 (sm_37)
 
 The first Kepler port of Scream-P100. It runs the q4e engine — Qwen4-35B-A3B — on a pair of
 **Quadro K6000** (GK110, compute capability 3.5, 2012-era professional cards), plus whatever
-else shares that architecture: the Tesla K40 (GK110), and the K80 (GK210, sm_37), which should run the sm_35 build.
+else shares that architecture, such as the Tesla K40 (GK110). The **Tesla K80** (GK210, sm_37) has builds of its own for
+six engines since 1 January 2027: [below](#tesla-k80-sm_37-builds-for-six-engines).
 The Quadro K5000 is GK104 (`sm_30`), which CUDA 11 no longer builds for.
 
 The port is **additive**: the sm_60/sm_61 (P100/P5000) and sm_52 (M40) paths are untouched.
@@ -158,12 +159,18 @@ Two environment gotchas on this hardware, learned the hard way:
   else in the suite passes.
 - `FOLD=0` costs a little generation speed versus the fold-enabled numbers.
 - The Tesla K40 (GK110, sm_35) should work identically (theIvanR's llama.cpp legacy work
-  field-tested K40c at ~35→55 tok/s with CUDA graphs). For native Tesla K80 (`sm_37`, GK210)
-  builds across all seven engines, see the section below.
+  field-tested K40c at ~35→55 tok/s with CUDA graphs). The Tesla K80 (`sm_37`, GK210) has builds of
+  its own for six engines, see the section below.
+- Since 1 January 2027 the IQ3_S and IQ4_XS experts of a prompt are decoded straight to f32 (they went through f16 before):
+  closer to the file's weights, so a reply can part from an older build's where two words are close.
 
 ---
 
-## Tesla K80 (`sm_37`, GK210) — Native Builds Across All Seven Engines
+## Tesla K80 (sm_37): builds for six engines
+
+> ⚠️ **A contributor's runs.** The port is SocketSmith's ([#163](https://github.com/Megla123/Scream-P100/pull/163), [#166](https://github.com/Megla123/Scream-P100/pull/166), [#167](https://github.com/Megla123/Scream-P100/pull/167), [#168](https://github.com/Megla123/Scream-P100/pull/168), [#169](https://github.com/Megla123/Scream-P100/pull/169), [#170](https://github.com/Megla123/Scream-P100/pull/170)).
+> We have no K80: we check that the builds compile and that the P100's kernels stay what they were, not how a K80 runs. If something is wrong
+> on yours, open an issue and mention SocketSmith there.
 
 Verified on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, R470 driver, CUDA 11.8,
 `g++-11`, P2P enabled, 130 W/GPU) with dual Xeon E5-2680 v3 (AVX2), temperature 0.
@@ -172,13 +179,15 @@ Verified on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, R470 driver, CUD
 
 ```bash
 CUDA=/usr/local/cuda-11.8 HOSTCXX=g++-11 ARCH=sm_37 CUBLAS=1 bash engine-q4e/build.sh
-CUDA=/usr/local/cuda-11.8 HOSTCXX=g++-11 bash build.sh --k80
 CUDA=/usr/local/cuda-11.8 HOST_CXX=g++-11 bash engine-inkling2/build.sh --k80
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-mg/build.sh
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-m5n/build.sh
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 AVX2=1 bash engine-hy41/build.sh
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v41 VNNI=0 AVX2=1 bash engine-ds4/build.sh   # or MODEL=v4
 ```
+
+Give it time: the optimizer of CUDA 11.8 works on one core. On our old Xeon E5-1620, beside other builds, `q4e` took 54 minutes and Muse Glimmer more than
+half an hour, the others 3 to 10 minutes each.
 
 ### Results — 2× Tesla K80 12 GB (130 W/GPU)
 
@@ -187,25 +196,44 @@ CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v41 VNNI=0 AVX2=1 bash engine-ds4/bui
 | **`engine-q4e`** | Qwen4-35B-A3B `UD-Q3_K_XL` + MTP | **1M** | `Q4E_KPOOL_Q8=1` (**lossy**), `Q4E_GRAPH_T=1`, `Q4E_GRAPH_SHORT_T=3` | **231.62 tok/s** *(38.8k)* | **54.23** / **45.38 tok/s** |
 | **`engine-m5n`** | Mistral 5 Nano 95B `MXFP4` + MTP | **1M** | `M5N_KI_Q8=1` (**lossy**), `M5N_CHUNK=4096` | **204.60 tok/s** *(35.4k)* | **43.03** / **28.97 tok/s** |
 | **`engine-inkling2`** | Inkling 2 Mini 26.4B `NVFP4` + DFlash 2 | **1M** | `INK2_KV_HOST=1`, `INK2_PF_TILE=1` (`KV8` from 65,536, **lossy**) | **160.02 tok/s** *(39.6k)* | **26.49** / **18.09 tok/s** |
-| **`strata-split-2`** | Qwen3.8-Flash-Next 125B `IQ3_S` + Q4_0 MTP | **256k–1M** | `FNX_WARM_MAXT=5`, `FNX_WIN_GRAPH_CAP=6`, `FNX_NUMA_PLE=0` | **156.94 tok/s** *(38.8k)* | **20.76** / **20.23 tok/s** |
 | **`engine-mg`** | Muse Glimmer 1.5 30B `INT4-Q4_K` | **384k–512k** | `MG_K80_PF=1`, `MG_LR=0`, `MG_FA=0` | **52.2 tok/s** | **10.4–10.7 tok/s** |
 | **`engine-hy41`** | Hy4.1 Flash 220B `INT4` + Engram + DFly 2.1 | **1M** | `HY41_KV_HOST=-1`, `HY41_KV_VRAM=65536`, `HY41_SEQ_LOAD=1` | **88.67 tok/s** *(35.6k)* | **17.99** / **15.75 tok/s** |
-| **`engine-ds4`** | DeepSeek V4.1 Flash 552B `IQ1_M` + Engram | **1M** | `DS4_KV_HOST=-1`, `DS4_KI_Q8=0` (FP16 indexer), `AVX2=1` | **89.7 / 138.0 tok/s** *(4k/16k)*; **43.5** *(1M)* | **12.76** *(fresh)* / **6.32** *(1.04M)* |
+| **`engine-ds4`** | DeepSeek V4.1 Flash 552B `IQ1_M` + Engram | **1M** | `DS4_KV_HOST=-1`, exact index keys, `AVX2=1` | **89.7 / 138.0 tok/s** *(4k/16k)*; **43.5** *(1M)* | **12.76** *(fresh)* / **6.32** *(1.04M)* |
+
+The split engine, `strata-split-2`, is not among them: its K80 port is a pull request of its own ([#165](https://github.com/Megla123/Scream-P100/pull/165)).
+
+### What only these builds have
+
+1M of context on 12 GB cards takes a few things that change the kernels of reading and writing. They are compiled in for cards before Maxwell
+(DeepSeek: before Pascal) only, so that the kernels of the others do not carry them. A switch that needs them stops with a message in a build
+that does not have them. Most of them can be built in on any card, for whoever wants to try:
+
+| What | Builds that have it | To have it in another build |
+|---|---|---|
+| `q4e`: index keys in int8 (`Q4E_KPOOL_Q8`, **lossy**) | `ARCH=sm_37` | `Q4E_NVFLAGS=-DQ4E_KPQ8=1 bash engine-q4e/build.sh` |
+| `m5n`: index keys in int8 (`M5N_KI_Q8`, **lossy**) | `sm_35`, `sm_37` | `M5N_NVFLAGS=-DM5N_KIQ8=1 bash engine-m5n/build.sh` |
+| `hy41`: the older rows of the conversation in RAM (`HY41_KV_HOST`) | `sm_35`, `sm_37` | no switch: it goes with the K80's f32 kernels |
+| `ds4`, V4.1: the older rows in RAM (`DS4_KV_HOST`), index keys in int8 (`DS4_KI_Q8`, **lossy**), and a list of candidate blocks instead of bits | `sm_35`, `sm_37`, `sm_52` | `NVCC_APPEND_FLAGS=-DDS4_V41X=1 MODEL=v41 bash engine-ds4/build.sh` |
+
+The index keys that stay exact but lie in RAM (`Q4E_KPOOL_HOST`, `M5N_KI_HOST`) are there on every card. All the int8 index keys are off unless you ask for them.
+`KV_INT8=1` (q4e's K/V cache in int8) is refused on Kepler: nobody has run it there.
 
 ### K80 `q4e` switches and accuracy cost
 
 - `Q4E_KPOOL_Q8=1` (default `0`, **lossy**): quantizes pooled QSA index keys to symmetric per-block int8 + f32 scale, halving 1M Kpool VRAM (~2.6 GiB/card saved). The 1M K80 numbers above were measured with `Q4E_KPOOL_Q8=1`; `6/6` passed on 50k multi-needle, but top-k passage selection can differ slightly from exact fp16 keys.
 - `Q4E_KPOOL_HOST=0|1|mtp|N` (default `0`, **exact**): keeps pooled index keys in mapped host RAM (`mtp` = MTP layer only, `1`/`all` = all QSA layers, `N` = last `N` layers) with zero quantization loss.
-- `Q4E_GRAPH_SHORT_T=N` (default `Q4E_GRAPH_T`, **exact**): captures short-context (`pos < QSA_LONG`) verification graphs up to `N` tokens while keeping long-context graphs capped at `Q4E_GRAPH_T`, fitting 2×12 GB VRAM.
+- `Q4E_GRAPH_SHORT_T=N` (default `Q4E_GRAPH_T`, **exact**): captures short-context (`pos < QSA_LONG`) verification graphs up to `N` tokens while keeping long-context graphs capped at `Q4E_GRAPH_T`, fitting 2×12 GB VRAM. With `3` instead of `1` on two K80, a window of two tokens takes 29.07 ms (was 32.05) and one of three 37.69 ms (was 40.16); the other widths stay within 0.8 %. The first token's logits and 64 greedy tokens of four prompts came out the same.
 - `Q4E_K80_HUGEPAGE=1` (default `0`, **exact**): aligns `>= 2 MiB` host allocations to 2 MiB with `MADV_HUGEPAGE`.
 
-See [SWITCHES.md](SWITCHES.md#tesla-k80-sm_37-switches) for the full list across all seven engines.
+See [SWITCHES.md](SWITCHES.md#tesla-k80-sm_37-switches) for the full list, and each engine's own section:
+[m5n](../engine-m5n/README.md#tesla-k80-12-gb-sm_37), [ink2](INKLING2.md#tesla-k80-2-12-gb-sm_37), [mg](../engine-mg/README.md#tesla-k80-2-12-gb-sm_37),
+[hy41](../engine-hy41/README.md#tesla-k80-2-12-gb-sm_37), [ds4](../engine-ds4/README.md#tesla-k80-2-12-gb-sm_37-and-v41-at-1m-context).
 
 ### Attribution & License
 
-The native `sm_37` / Tesla K80 port across all seven engines is contributed by `@SocketSmith` under the repository's MIT license. Where ideas were adapted from earlier MIT-licensed `llama.cpp` Kepler experiments (`llama-exp3.5`), the upstream sources are:
+The native `sm_37` / Tesla K80 port of these engines is contributed by SocketSmith under the repository's MIT license. Where ideas were adapted from earlier MIT-licensed `llama.cpp` Kepler experiments (`llama-exp3.5`), the upstream sources are:
 
 - **[`dogkeeper886/ollama37`](https://github.com/dogkeeper886/ollama37)** (MIT): Kepler `vmad` `dp4a` single-block fallback (`5d53ba8`, `#522`), FP32-decode Kepler `Q4_K` mat-vec design (`mmvq-k80.cu`), and chunked quantized F32 cuBLAS scratch concept (`257c4ab`, `#684`).
 - **[`leloch/llama.cpp`](https://github.com/leloch/llama.cpp)** (MIT): opt-in 2 MiB `posix_memalign` + `MADV_HUGEPAGE` on Linux (`87f6085`, `thp-alloc`).
 - **`llama.cpp` PR #35018** (MIT, Oliver Heard): inspired the host-wait yield check (implemented here only as an opt-in `cudaSetDeviceFlags(cudaDeviceScheduleYield)` toggle).
-- **Personal patches by `@SocketSmith`** (MIT): vectorized `Q8_0`/`Q4_K` → F32 dequantizers (`__byte_perm`), narrow subwarp `Q4_K` decode tuning, one-shot `*_K80_TRACE` logging, and all Scream-P100-specific 12 GB / 1M tiering, AVX2 CPU expert, and Strata web UI integrations.
+- **Personal patches by SocketSmith** (MIT): vectorized `Q8_0`/`Q4_K` → F32 dequantizers (`__byte_perm`), narrow subwarp `Q4_K` decode tuning, one-shot `*_K80_TRACE` logging, and all Scream-P100-specific 12 GB / 1M tiering, AVX2 CPU expert, and Strata web UI integrations.

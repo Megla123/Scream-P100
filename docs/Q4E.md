@@ -118,7 +118,8 @@ copies between the cards and through host memory. Of the replies above and the 8
 ```
 
 (the last two in the four-chat config only). Other cards, UD-Q3_K_XL and UD-Q5_K_XL keep the read and the settings they had, because we have checked the new ones
-only here; `Q4E_PF_RD=63` turns the read on for the other weights on a P100. An old config keeps working and writes as before.
+only here; `Q4E_PF_RD=63` turns the read on for the other weights on a P100. Files with Q4_K down experts (a Q4_K_M) have had it by themselves since the night of 1 January:
+stomym found the same bits in 61 prompts of up to 38,000 tokens ([below](#agnes-31-flash-48-layers-1-jan-2027)). An old config keeps working and writes as before.
 
 **What did not pay.** Off, for whoever wants to try: `Q4E_LOOKUP_LONG=64` (longer matches when a text is copied), `Q4E_LOOKUP_AGREE=1` (a short match only
 where the draft layer agrees with its first word), `Q4E_GUESS_CUT=1` (the cards' guess of a sampled word keeps to `top_p`). Not kept: PLE's products beside layer 0,
@@ -881,7 +882,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
 | `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %). Ignored in the int8 K/V build (`Q4E_KV_INT8=1`; the read falls back to `k_pf_qsap` or, with `Q4E_PF_QSAP=0`, `k_pf_qsa`, staging f32; the int8 `k_pf_qsa2` path is a separate change) |
 | `Q4E_PF_G3=0` | 7 (on) | – | (23 Dec, P100 only) the read's products as before, through `k_gemm`. Bits: 1 the dense Q8_0 matrices, 2 the mixers' up, 4 the experts through `k_gemm3`. Its last bits differ from `k_gemm`'s, the quality does not ([below](#a-faster-product-for-reading-23-dec-2026)) |
-| `Q4E_PF_RD=0` | 63 (all on) with UD-Q4_K_XL's expert types, else 0 | – | (1 Jan 2027, P100 only) the read as before, a mask of [its six parts](#faster-again-reading-and-writing-1-jan-2027): 1 the recurrence on 16 SMs, 2 its convolution, 4 small tiles for few tokens, 8 only the missing rows for a short piece, 16 every row's work once, 32 the experts in one pass |
+| `Q4E_PF_RD=0` | 63 (all on) with UD-Q4_K_XL's expert types and with Q4_K for down, else 0 | – | (1 Jan 2027, P100 only) the read as before, a mask of [its six parts](#faster-again-reading-and-writing-1-jan-2027): 1 the recurrence on 16 SMs, 2 its convolution, 4 small tiles for few tokens, 8 only the missing rows for a short piece, 16 every row's work once, 32 the experts in one pass |
 | `Q4E_PF_OWN=60` | 50 | – | (1 Jan 2027) card 0's share, in percent (10 to 90), of the rows that the two cards divide, for cards that do not run at one speed |
 | `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk. Since 22 Dec a reader of 4096 takes less memory than one of 2048 did ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): worth trying with extra slots too |
 
@@ -1367,9 +1368,28 @@ earlier one again runs on that one's weights: 40 layers' weights are on the card
 
 Two Titan Xp 12 GB ([their config](#titan-xp-sm_61-12-gb-cards)) with 128k of context, `Q4E_KV_KEEP_MIB=240 Q4E_KV_KEEP_TIER_MIB=240` and that Q4_K_M, temperature 0: a fresh story at 122
 tokens/s, a new program at 208 (Qwen4-35B-A3B there: 146 and 195), short prompts read at 500-560 in chunks of 256, 77 MB free on a card. llama.cpp b13494 writes at 31 on
-the same cards, without drafts. In eight replies of 160 tokens the two engines part after 4 to 67 tokens, each time where two or three words are close. Agnes has not run on a P100 yet, and
-`setup.sh` does not know the model. A stand-in has run there: our Qwen4 file read as 48 layers, with 16-19 three times. One copy of their weights writes what a copy for each layer writes (13 of 13 replies), and the same
-without drafts (12 of 12).
+the same cards, without drafts. In eight replies of 160 tokens the two engines part after 4 to 67 tokens, each time where two or three words are close.
+`setup.sh` does not know the model.
+
+**Two P100 16 GB** (stomym, [#148](https://github.com/Megla123/Scream-P100/issues/148), 1 Jan: 150 W a card, 64 GB of RAM, [Preyazz's Q4_K_M](https://huggingface.co/Preyazz/Agnes-3.1-Flash-GGUF)). The config is
+`fill_profile.py`'s for four chats of Qwen4, pointed at Agnes: 786,432 positions, 194 MB free on the cards, loaded in 24 to 44 s. `bench/bench.py`, one run each, tok/s:
+
+| | Agnes | Qwen4 UD-Q4_K_XL |
+|---|---:|---:|
+| fresh text | 195 | 266 |
+| new code (a C / a Python function) | 279 / 282 | 365 / 338 |
+| code edits (Py / Md) | 358 / 363 | 466 / 472 |
+| reading 39k tokens | **1,875** (1,665 with `Q4E_PF_RD=0`) | 2,205 |
+| writing right after it | 178 | 256 |
+| four chats at once, all together | 287 | 365 |
+
+- **Is your file's n-gram table Q4_0? Then pull and build again.** In that Q4_K_M it is, and until the night of 1 January q4e did not read such a table and did not say so: the model loaded and answered,
+  but wrongly (a median first-token KL of 1.14 against llama.cpp on 56 prompts, the same first token in 23). stomym found the cause and wrote the reader. With it the KL is 0.0057 and the first token the same in
+  52 of 56; Qwen4's are 0.0126 and 51. A table of a type the engine does not read now stops it while it loads, with the type's name.
+- **Leave the loop guard on.** stomym gave both models six coding tasks, three times each, with thinking at `xhigh` (Agnes's default) and the guard off: Agnes got stuck in 6 of 18, Qwen4 in none.
+  The guard's rule, run over those texts afterwards, sees two of the six. It misses the ones that do the same again with another number.
+- Before that a stand-in had run on our cards: our Qwen4 file read as 48 layers, with 16-19 three times. One copy of their weights writes what a copy for each layer writes (13 of 13 replies), and the same
+  without drafts (12 of 12).
 
 ## Titan Xp (sm_61, 12 GB cards)
 

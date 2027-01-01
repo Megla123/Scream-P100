@@ -1677,6 +1677,7 @@ Also verified at 1M: `100%` experts in VRAM (`10.70 GiB/card`), `6/6` 70.4k cros
 and `11.59 s` CPU Vision PNG (`ink2_vis`).
 
 K80 / long-context switches in `ink2_v1` (Kepler defaults are runtime-gated on `k80_is_kepler(0)`, leaving P100/P5000/M40 unchanged):
+- A context above 512k needs `INK2_KV_HOST=1`, on any card: without it `run.sh` stops with a message (on a K80 the engine sets it by itself). Nobody has run that on a P100.
 - `INK2_KV_HOST=1|0` (K80 auto on `ctx > 163840`, else `0`): places quantized full-layer KV8 rows in NUMA-local mapped host RAM (~16 GiB total at 1M; checks `/proc/meminfo` `MemAvailable` up front).
 - `INK2_PF_TILE=1|0` (K80 auto when `INK2_KV_HOST` or `ctx > 163840`, else `0`): tiles full-layer prefill attention with online softmax to bound score-matrix VRAM.
 - `INK2_MAX_PARTS=N` (K80 auto `1025` for long contexts, else `0`): caps decode attention split-K parts using `k_attn_dec_long` (requires default `p4f` attention).

@@ -45,6 +45,9 @@ before the present multiplication, fewer launches with no more code a window tha
 take the next step's weights into registers before its input is there, and words that say themselves whether their value has come (written anew); the thread layout of
 q4e's `k_pf_qsa2` (q in registers, 8 heads x 4 dims of sums a thread, the next rows loaded while a step is used) from `k_qsa_attend_c`
 in JahadTK's Project Neo (https://github.com/JahadTK/Project-Neo, `attnc.cu`, MIT), the layout only, written anew for q4e's data;
+the Tesla K80 port of six engines (SocketSmith, 1 Jan 2027) takes ideas from ollama37 (https://github.com/dogkeeper886/ollama37, MIT: a dp4a from Kepler's `vmad`, a Q4_K
+product decoded to f32, f32 scratch for cuBLAS in pieces) and from leloch's llama.cpp fork (https://github.com/leloch/llama.cpp, MIT: host memory in 2 MiB pages), and the idea of a yielding wait from
+llama.cpp's pull request 35018 (Oliver Heard), written anew for these engines ([docs/KEPLER.md](docs/KEPLER.md#attribution--license));
 Jesús Gulfo's Basalt (https://github.com/jesdga95/basalt, MIT) and its ROCm port by dardeaw and contributors (https://github.com/dardeaw/basalt-rocm, MIT) for
 what q4e learned on 1 Jan 2027: a bound from a row's k-th best word behind the sampled replies' short lists (`qtop`), a conversation's own words on the draft list (Basalt has it as 404 Engine does),
 and longer matches and matches that must agree with the draft layer (both off, they did not pay here), the ideas only, none of their code.

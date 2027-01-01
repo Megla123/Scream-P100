@@ -184,7 +184,7 @@ With `NCARD != 2`, the engine uses driver-staged exchanges between cards (direct
 - Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), cmake, Python 3 with `jinja2`, 101 GB of disk.
 - **A CPU with AVX-512 and VNNI** for the CPU's share. Without them the engine leaves everything to the cards: the same quality, but slower
   (an early build wrote 19 tok/s that way on two P100). `build.sh` looks at the processor it runs on and leaves the CPU's code out if it cannot run there; to build for another
-  machine, `VNNI=1` or `VNNI=0` says which it is.
+  machine, `VNNI=1` or `VNNI=0` says which it is. `AVX2=1` builds the CPU's experts for AVX2 instead (SocketSmith, for the [Tesla K80](#tesla-k80-2-12-gb-sm_37-and-v41-at-1m-context)'s two E5-2680 v3; not run beside P100s yet).
 
 ### Other machines
 We have run the real models on one machine with two P100 only. Two reports from others, both with V4.1 Flash:
@@ -335,9 +335,12 @@ Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU) + dua
 - **4K / 16K read:** **89.7 / 138.0 tok/s**; **code / thinking write:** **12.76 / 12.59 tok/s**.
 - **1M read:** **43.5 tok/s**; **1.04M write:** **6.32 tok/s** (drafts off) / **5.64 tok/s** (DSpark assisted).
 
-K80 / 1M switches (auto defaults are gated to `DS4_ARCH < 53`; P100/P5000 defaults remain unchanged):
+K80 / 1M switches. V4.1's rows in RAM and the int8 index keys are compiled into the builds for cards before Pascal only (`DS4_V41X`), and so is the list of candidate
+blocks that takes the place of bits there: with 1M of context a token looks at far fewer blocks, with the same result. SocketSmith checked that on two K80 against the bits of before,
+with 512 tokens read and 8 written at 32,760 and at 60,000 tokens of context: all 67 million logits of each run are the same, bit for bit. Every other build keeps its kernels. If you have
+two P100 and the RAM for V4.1, `NVCC_APPEND_FLAGS=-DDS4_V41X=1 MODEL=v41 bash engine-ds4/build.sh` brings all three in; we would like to know what the list does for a long context there.
 - `DS4_KV_HOST=-1|0|1` (`DS4_ARCH < 53`: `-1` auto at `ctx > 262144`, others: `0`): keeps V4.1 compressed KV rows past `DS4_KV_VRAM` (default `65536`) in mapped host RAM (`DS4_KV_NODE` overrides the NUMA node using `MPOL_PREFERRED`).
-- `DS4_KI_Q8=-1|0|1` (`DS4_ARCH < 53`: `-1` auto at `ctx > 262144`, others: `0`, **lossy**): quantizes V4.1 indexer keys to int8 + f32 scale; set `DS4_KI_Q8=0` to keep exact FP16 indexer keys (used for the 1M K80 numbers above).
+- `DS4_KI_Q8=0|1|-1` (default `0`, everywhere; `1` and `-1`, which means above 262,144 tokens, are **lossy**): quantizes V4.1 indexer keys to int8 + f32 scale. The numbers above are with the exact FP16 keys.
 - `DS4_SEQ_LOAD=1|0` (`DS4_ARCH < 53`: `1`, others: `0`): reads expert tensors sequentially per storage device with `POSIX_FADV_DONTNEED` (`DS4_LOAD_THREADS` applies when `DS4_SEQ_LOAD=0`).
 - `DS4_K80_YIELD=1` / `DS4_K80_TRACE=1`: opt-in `cudaDeviceScheduleYield` and dispatch trace.
 

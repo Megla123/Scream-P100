@@ -430,7 +430,7 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 
 ## Requirements
 
-- Two Tesla P100 16 GB (or two Quadro P5000 16 GB with `--p5000`, see below), CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), for the full writing speed a processor with AVX-512 or AVX2 and eight cores a card
+- Two Tesla P100 16 GB (or two Quadro P5000 16 GB with `--p5000`, see below), CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), for the full writing speed a processor with AVX-512 and eight cores a card, or with AVX2 and six
   (`M5N_CPU`; without them the missing experts go over PCIe, as before 31 Dec), about **52 GB of free RAM** for the pinned experts
   (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB. Conversations that wait take up to 8 GB more, as long as 6 GB stay free
   (`M5N_PARK_MIB=0`: none), pictures 1.8 GB from the first one on.
@@ -521,7 +521,7 @@ Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU), Mist
 Also verified at 1M: `4,427` full-1M expert slots, `6/6` 35k multi-needle, and `128/128` 32k exact match.
 
 K80 / 12 GB switches (all off by default):
-- `M5N_KI_Q8=1` (**lossy**): quantizes MQA indexer keys to int8 + f32 scale (132 B/pos vs 256 B/pos), freeing ~1 GiB/card at 1M. Because index keys are rounded to 8 bits, top-k passage selection can differ from exact fp16 keys; the 1M K80 table above was measured with `M5N_KI_Q8=1`. Saved states (`M5N_STATE_SAVE`) use a distinct header magic (`0x6d356e32` vs `0x6d356e31`) so fp16 and int8 state files cannot be mixed silently.
+- `M5N_KI_Q8=1` (**lossy**; compiled into the Kepler builds only, `M5N_NVFLAGS=-DM5N_KIQ8=1` brings it into another one): quantizes MQA indexer keys to int8 + f32 scale (132 B/pos vs 256 B/pos), freeing ~1 GiB/card at 1M. Because index keys are rounded to 8 bits, top-k passage selection can differ from exact fp16 keys; the 1M K80 table above was measured with `M5N_KI_Q8=1`. Saved states (`M5N_STATE_SAVE`) use a distinct header magic (`0x6d356e32` vs `0x6d356e31`) so fp16 and int8 state files cannot be mixed silently.
 - `M5N_KI_HOST=1` (**exact**): keeps fp16 MQA indexer keys in NUMA-local mapped host RAM (~2 GiB/card saved at 1M with no quantization loss).
 - `M5N_K80_YIELD=1`: opt-in `cudaDeviceScheduleYield` before context creation.
 
@@ -580,7 +580,16 @@ launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work d
   | edits (py / md) | 181.5 / 143.2 | 187.2 / 147.6 | 187.8 / 147.7 |
   | reading a 35,415-token prompt | 1,715 | 1,838 | 1,942 |
 
-  Seven cores a card and AVX2, so `M5N_CPU=auto` takes five threads a card there since 1 Jan 2027; in these runs the missing experts went over PCIe.
+  The build of 1 Jan (`26107bb`) at 150 W, in two rounds, with the missing experts over PCIe (`auto` still wanted eight cores a card, and this machine has seven) and with five threads a card:
+
+  | 150 W | 28 Dec | 1 Jan, over PCIe | 1 Jan, `M5N_CPU=5` |
+  |---|---:|---:|---:|
+  | fresh text | 139.0 | 159.9 | **170.3** |
+  | edits (py / md) | 187.2 / 147.6 | 237.9 / 202.1 | **251.7 / 206.0** |
+  | reading a 35,415-token prompt | 1,838 | 1,839 | 1,838 |
+  | writing after it | 100.5 | 116.5 | **123.6** |
+
+  Every greedy reply is the same with and without the processors, and it starts in 14.8 s instead of 25.1. With seven cores a card and AVX2 `auto` takes five threads a card there since then.
 
 ## Run
 
