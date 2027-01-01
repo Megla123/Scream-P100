@@ -71,7 +71,7 @@ ap.add_argument("--vis", default="", help="m5n_vis (default: beside --tok)")
 ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("M5N_VIS_THREADS", "14")))
 ap.add_argument("--vis-max-tokens", type=int, default=int(os.environ.get("M5N_VIS_MAX_TOKENS", "1024")),
                 help="a picture's most encoder rows (a bigger one is scaled down: the CPU encode takes about 60 ms a row)")
-ap.add_argument("--no-webui", action="store_true")
+ap.add_argument("--no-webui", action="store_true", help="disable the Strata web interface")
 A, _unknown = ap.parse_known_args()
 
 import gguf  # noqa: E402  (llama.cpp's gguf-py, in the venv that runs this)
@@ -474,7 +474,7 @@ STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0,
          "info": ""}
 TOTALS = {"prompt_tokens": 0, "prompt_seconds": 0.0, "cached_tokens": 0, "predicted": 0, "predicted_seconds": 0.0,
          "draft_accepted": 0, "draft_offered": 0}
-LOCK = threading.Lock()
+LOCK = threading.RLock()
 
 # Speed-graph history, sampled server-side once a second. Decode is a 2 s sliding-window rate;
 # prefill is the cumulative mean over newly read tokens, frozen while generating.
@@ -599,27 +599,102 @@ def _speed_stats():
 
 
 class Engine:
+    max_context = A.ctx
+
     def __init__(self):
+        self.ready = threading.Event()
+        self._wait_cb = threading.local()
+        self._spawn_q = queue.Queue()
+        self._spawner = threading.Thread(target=self._spawn_loop, daemon=True)
+        self._spawner.start()
+        self._start()
+
+    def _spawn_loop(self):
+        # Keep one long-lived thread as Popen's parent so PR_SET_PDEATHSIG works on reloads too.
+        while True:
+            cmd, env, reply = self._spawn_q.get()
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        preexec_fn=_pdeath, env=env)
+                reply.put((proc, None))
+            except Exception as exc:
+                reply.put((None, exc))
+
+    def _spawn(self, cmd, env):
+        reply = queue.Queue(maxsize=1)
+        self._spawn_q.put((cmd, env, reply))
+        proc, exc = reply.get()
+        if exc is not None:
+            raise exc
+        return proc
+
+    def _start(self):
+        self.unloaded = False
+        self.ready.clear()
         cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if A.mmproj else [])
         if LOOKUP > 0:   # 21 Dec: prompt-lookup drafts verified in windows of up to 4 tokens (the same tokens, faster on repeats)
             cmd += ["--lookup", str(LOOKUP)]
         print("m5n_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath,
-                                  env=dict(os.environ, M5N_MMPROJ=A.mmproj) if A.mmproj else None)
+        env = dict(os.environ, M5N_MMPROJ=A.mmproj) if A.mmproj else None
+        p = self._spawn(cmd, env)
+        self.p = p
         self.q = queue.Queue()
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, args=(p,), daemon=True)
+        self.reader.start()
 
-    def _read(self):
-        for line in self.p.stdout:
+    def alive(self):
+        return self.ready.is_set() and not self.unloaded
+
+    @property
+    def progress(self):
+        return STATE["n_cache"] + STATE["n_done"], STATE["n_total"]
+
+    def unload(self):
+        # Strata holds the same lock as generation during load and unload.
+        if self.unloaded:
+            return
+        self.unloaded = True
+        self.ready.clear()
+        STATE.update(ready=False, n_total=0, n_cache=0, n_done=0, n_decoded=0)
+        p = self.p
+        p.terminate()
+        try:
+            p.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        self.reader.join()
+        self.ready.clear()
+        STATE["ready"] = False
+        p.stdin.close()
+        p.stdout.close()
+
+    def restart(self):
+        if self.unloaded:
+            self._start()
+        cb = getattr(self._wait_cb, "fn", None)
+        deadline = time.monotonic() + 300
+        while not self.ready.wait(timeout=1.0):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("M5N did not finish loading in five minutes")
+            if cb:
+                cb()
+
+    def _read(self, p):
+        for line in p.stdout:
             s = line.decode("utf-8", "replace").rstrip("\n")
             if s.startswith("INFO "):
                 STATE["info"] = s[5:]
             elif s.startswith("READY"):
-                STATE["ready"] = True
-                print(f"m5n_server: the engine is ready ({s})", file=sys.stderr, flush=True)
+                if not self.unloaded and self.p is p:
+                    STATE["ready"] = True
+                    self.ready.set()
+                    print(f"m5n_server: the engine is ready ({s})", file=sys.stderr, flush=True)
             else:
                 self.q.put(s)
-        rc = self.p.wait()
+        rc = p.wait()
+        if self.unloaded or self.p is not p:
+            return
         print(f"m5n_server: the engine ended (exit {rc}); the server ends too", file=sys.stderr, flush=True)
         os._exit(1)
 
@@ -657,6 +732,7 @@ class Engine:
 
 
 ENGINE = None
+WEB = None
 
 
 def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
@@ -876,7 +952,7 @@ class H(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
-        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+        return self.rfile.read(n) if n > 0 else b""
 
     def _gone(self, streaming):
         poller = select.poll()
@@ -931,7 +1007,9 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         try:
-            body = self._body()
+            body = json.loads(self._body() or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("expected an object")
         except Exception as ex:
             return self._send(400, {"error": f"bad json: {ex}"})
         try:
@@ -947,7 +1025,7 @@ class H(BaseHTTPRequestHandler):
 
     def chat(self, body):
         t0 = time.time()
-        if not STATE["ready"]:
+        if not STATE["ready"] and not (WEB and ENGINE.unloaded):
             return self._send(503, {"error": {"message": "Loading model", "code": 503}})
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
@@ -992,8 +1070,16 @@ class H(BaseHTTPRequestHandler):
                     raise TimeoutError("timed out waiting for the engine")
                 service()
                 acquired = LOCK.acquire(timeout=1)
+            if WEB:
+                ENGINE._wait_cb.fn = service
+                try:
+                    WEB.ensure_loaded()
+                finally:
+                    ENGINE._wait_cb.fn = None
             STATE.update(busy=True, n_total=n_ids, n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
+            if WEB:
+                WEB.begin(n_ids, mx)
             if used:
                 emb = VIS.embeddings(used, service)
             line = gen_line(ids, mx, body, emb, keys, img_pad)
@@ -1011,6 +1097,8 @@ class H(BaseHTTPRequestHandler):
                     tok = int(line[2:])
                     out.append(tok)
                     STATE["n_decoded"] = len(out)
+                    if WEB:
+                        WEB.token(len(out))
                     for kind, val in pp.feed(tok):
                         if stream:
                             stream.part(kind, val)
@@ -1059,6 +1147,8 @@ class H(BaseHTTPRequestHandler):
             TOTALS["draft_offered"] += draft_off
             SPEED_WIN.append({"decode": n / (decode_ms / 1000) if decode_ms > 0 and n > 0 else None,
                               "prefill": read / (prompt_ms / 1000) if prompt_ms > 0 and read > 0 else None})
+            if WEB:
+                WEB.completed(finish, timings, draft_acc, draft_off)
             print(f"m5n_server: request: prompt {n_ids} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
                   f"tokenize {1000 * t_tok:.0f} ms, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
                   f"{len(calls)} tool calls, {fin}", file=sys.stderr, flush=True)
@@ -1090,6 +1180,8 @@ class H(BaseHTTPRequestHandler):
                 if owed:
                     ENGINE.drain()   # so the next request starts clean, whatever went wrong here
                 STATE.update(busy=False)
+                if WEB:
+                    WEB.end()
                 LOCK.release()
             if emb:
                 try:
@@ -1113,13 +1205,23 @@ def _stop(*_):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    strata_dir = os.environ.get("M5N_STRATA_DIR")
+    if strata_dir and not A.no_webui:
+        if not os.path.isdir(os.path.join(strata_dir, "serve")):
+            sys.exit(f"m5n_server: M5N_STRATA_DIR={strata_dir!r} has no serve/ directory")
+        sys.path.insert(0, strata_dir)
+        from strata_web import StrataWeb
     ENGINE = Engine()
     if A.mmproj:
         VIS = Vis()
     threading.Thread(target=lambda: TOK.ids("", False), daemon=True).start()   # the tokenizer up before the first request
     if not A.no_webui:  # the Speed graphs' 1 s history; --no-webui turns the whole monitor off
         threading.Thread(target=_monitor_loop, daemon=True).start()
-    srv = ThreadingHTTPServer((A.host, A.port), H)
+    handler = H
+    if strata_dir and not A.no_webui:
+        WEB = StrataWeb(A, ENGINE, TOK, VIS, LOCK)
+        handler = WEB.handler(H)
+    srv = ThreadingHTTPServer((A.host, A.port), handler)
     srv.daemon_threads = True
     print(f"m5n_server: {A.alias} on {A.host}:{A.port}, ctx {A.ctx}", file=sys.stderr, flush=True)
     srv.serve_forever()

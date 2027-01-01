@@ -711,6 +711,19 @@ Cold reads, 125 W, from empty expert slots each run (`M5N_SWEEP_COLD=1`, one pro
 On the traces of `M5N_PICK_TRACE`, ARC beats the engine's LRU by 0.1–0.6 points of hit rate and LRU-2 loses; only Belady's
 optimum (the future known) would reach 94–96 %.
 
+## Strata web interface (`M5N_STRATA_DIR`)
+
+When `M5N_STRATA_DIR` points to an installed Strata checkout (containing `serve/` and `serve/web/`), `m5n_server.py` serves
+Strata's chat web UI and monitor at `/` alongside M5N's own OpenAI-compatible API, tokenizer, and streaming parser (pass
+`--no-webui` to disable it). When `M5N_STRATA_DIR` is unset, `m5n_server.py` keeps its default behavior unchanged.
+
+- Tested with **Strata v0.2.9**; `serve/strata_web.py` subclasses Strata's internal `serve.server.Service`, so other Strata
+  versions may require adaptation.
+- The page exposes **Load** and **Unload** controls (`POST /load`, `POST /unload`); a chat request arriving while unloaded
+  restarts the engine automatically while sending 1-second SSE keepalives.
+- Requests to `/v1/chat/completions` from foreign web origins are rejected when the Strata web UI is enabled.
+- Live smoke test: `python3 engine-m5n/serve/test_strata_web.py /path/to/strata-v0.2.9 [PORT]`.
+
 ## Host CPU clock
 
 Since 31 Dec the processors also compute the experts the cards miss (`M5N_CPU`), so their clock counts twice.
