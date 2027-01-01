@@ -480,7 +480,8 @@ __global__ void k_layernorm_T(const float* __restrict__ x, const float* __restri
 // ------------------------------------------------------------------ MQA over a chunk
 // K / V rows of every token (k_kv_store), the indexer's k (k_layernorm over 128 + k_idx_store): grid T, 256 threads
 __global__ void k_kv_T(const float* __restrict__ ay, __half* __restrict__ K, __half* __restrict__ V, __half* __restrict__ Ki,
-                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0, int* __restrict__ tab) {
+                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0, int* __restrict__ tab,
+                       float* __restrict__ KiS = nullptr) {
     __shared__ float red[32];
     const int tok = blockIdx.x, i = threadIdx.x;
     if (tab && i == 0) tab[p0 + tok] = -1;   // (M5N_KVRAM: the position's slot in the ring forgotten)
@@ -493,7 +494,24 @@ __global__ void k_kv_T(const float* __restrict__ ay, __half* __restrict__ K, __h
     const float mean = block_sum(i < ID ? x : 0.f, red) / ID;
     const float d = i < ID ? x - mean : 0.f;
     const float sc = rsqrtf(block_sum(fmaf(d, d, 0.f), red) / ID + eps);
-    if (i < ID) Ki[pos * ID + i] = __float2half((x - mean) * sc * ikw[i] + ikb[i]);
+    const float kv = i < ID ? (x - mean) * sc * ikw[i] + ikb[i] : 0.f;
+    if (KiS) {
+        float am = fabsf(kv);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        if ((i & 31) == 0) red[i >> 5] = am;
+        __syncthreads();
+        am = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+        if (i < ID) {
+            const float inv = am > 0.f ? (127.f / am) : 0.f;
+            int q = __float2int_rn(kv * inv);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            ((int8_t*) Ki)[pos * ID + i] = (int8_t) q;
+            if (i == 0) KiS[pos] = am * (1.f / 127.f);
+        }
+    } else if (i < ID) {
+        Ki[pos * ID + i] = __float2half(kv);
+    }
 }
 // the indexer's scores of NQ queries (tokens t0 .. t0 + NQ of the chunk) over the keys 0 .. pos (each its own count); a warp a key,
 // k_idx_score's arithmetic. q: [t][IH * ID], w: [t][IH]; score: [NQ][ctx]. grid (ceil(nmax / 8), NQ)
@@ -635,6 +653,74 @@ __global__ void __launch_bounds__(IK3, 3) k_idx_score_T3(const float* __restrict
             s = fmaf(fmaxf(d, 0.f), ws[a][h], s);
         }
         score[(size_t) (q0 + a) * ctx + p] = s;
+    }
+}
+// M5N_KI_Q8=1: k_idx_score_T3 over int8+f32 Ki (half VRAM & half bandwidth, all math in f32)
+__global__ void __launch_bounds__(IK3, 3) k_idx_score_T3_q8(const float* __restrict__ q, const float* __restrict__ w, float wscale,
+                                                            const __half* __restrict__ Ki, const float* __restrict__ KiS, int p0, int t0, int nq,
+                                                            float* __restrict__ score, int ctx) {
+    __shared__ float4 qs[IQ3][IH][32];
+    __shared__ float ws[IQ3][IH];
+    const int q0 = blockIdx.y * IQ3, nqb = min(IQ3, nq - q0);
+    for (int x = threadIdx.x; x < IQ3 * IH * 32; x += blockDim.x) {
+        const int a = x / (IH * 32), h = (x / 32) % IH, i = x % 32;
+        const float* qq = q + (size_t) (t0 + q0 + a) * IH * ID + h * ID + i;
+        qs[a][h][i] = a < nqb ? make_float4(qq[0], qq[32], qq[64], qq[96]) : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    if (threadIdx.x < IQ3 * IH) {
+        const int a = threadIdx.x / IH, h = threadIdx.x % IH;
+        ws[a][h] = a < nqb ? w[(size_t) (t0 + q0 + a) * IH + h] * wscale : 0.f;
+    }
+    __syncthreads();
+    const int p = blockIdx.x * IK3 + threadIdx.x;
+    if (p >= p0 + t0 + q0 + nqb) return;
+    float kf[ID];
+    {
+        const uint4* k4 = reinterpret_cast<const uint4*>(((const int8_t*) Ki) + (size_t) p * ID);
+#pragma unroll
+        for (int v = 0; v < ID / 16; ++v) {
+            const uint4 u = __ldg(k4 + v);
+            const uint32_t uu[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t ww = uu[e];
+                kf[16 * v + 4 * e + 0] = (float) (int8_t) (ww & 0xffu);
+                kf[16 * v + 4 * e + 1] = (float) (int8_t) ((ww >> 8) & 0xffu);
+                kf[16 * v + 4 * e + 2] = (float) (int8_t) ((ww >> 16) & 0xffu);
+                kf[16 * v + 4 * e + 3] = (float) (int8_t) ((ww >> 24) & 0xffu);
+            }
+        }
+    }
+    const float ks = __ldg(KiS + p);
+    for (int a = 0; a < nqb; ++a) {
+        if (p >= p0 + t0 + q0 + a + 1) continue;
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < IH; ++h) {
+            float t0s = 0.f, t1s = 0.f, t2s = 0.f, t3s = 0.f, d = 0.f;
+#pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const int i = ((r & 1) << 4) | ((r & 2) << 2) | (r & 4) | ((r & 8) >> 2) | ((r & 16) >> 4);
+                const float4 qv = qs[a][h][i];
+                float v = 0.f;
+                v = fmaf(qv.x, kf[i], v);
+                v = fmaf(qv.y, kf[i + 32], v);
+                v = fmaf(qv.z, kf[i + 64], v);
+                v = fmaf(qv.w, kf[i + 96], v);
+                if (!(r & 1)) { t0s = v; continue; }
+                v = t0s + v;
+                if (!(r & 2)) { t1s = v; continue; }
+                v = t1s + v;
+                if (!(r & 4)) { t2s = v; continue; }
+                v = t2s + v;
+                if (!(r & 8)) { t3s = v; continue; }
+                v = t3s + v;
+                if (!(r & 16)) { d = v; continue; }
+                d = d + v;
+            }
+            s = fmaf(fmaxf(d, 0.f), ws[a][h], s);
+        }
+        score[(size_t) (q0 + a) * ctx + p] = s * ks;
     }
 }
 // the ITOP largest of a query's n scores as a list of positions in ascending order (ties: the earlier positions first, as
@@ -1964,6 +2050,79 @@ __global__ void __launch_bounds__(256, 3) k_idx_score_T5(const float* __restrict
 #pragma unroll
             for (int j = 0; j < 4; ++j) o[j] = fmaf(fmaxf(acc[e * IH + h][j], 0.f), wh, o[j]);
         }
+        float* out = score + (size_t) qi * ctx + p;
+        if (p + 3 < n && (((size_t) out) & 15) == 0) *(float4*) out = make_float4(o[0], o[1], o[2], o[3]);
+        else
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (p + j < n) out[j] = o[j];
+    }
+}
+// M5N_KI_Q8=1: k_idx_score_T5 over int8+f32 Ki (one uint4 load per 16 dims instead of two; all math in f32)
+__global__ void __launch_bounds__(256, 3) k_idx_score_T5_q8(const float* __restrict__ q, const float* __restrict__ w, float wscale,
+                                                            const __half* __restrict__ Ki, const float* __restrict__ KiS, int p0, int t0, int nq,
+                                                            float* __restrict__ score, int ctx) {
+    static_assert(IH == 4 && ID == 128, "k_idx_score_T5_q8: 4 heads of 128");
+    __shared__ __align__(16) float xs[16][IQ5 * IH + 4];
+    __shared__ __align__(16) float ws[16][IK5 + 4];
+    const int q0 = blockIdx.y * IQ5, nqb = min(IQ5, nq - q0), t = threadIdx.x, lane = t & 31, wp = t >> 5;
+    const int k0 = blockIdx.x * IK5, last = p0 + t0 + q0 + nqb;
+    if (k0 >= last) return;
+    const int qg = wp & 3, kc = (wp >> 2) * 128 + lane * 4;
+    const uint4* kr = (const uint4*) (((const int8_t*) Ki) + (size_t) min(k0 + t, last - 1) * ID);
+    const int xr = t & 31, xd = wp * 2;
+    const float* qr = xr / IH < nqb ? q + ((size_t) (t0 + q0 + xr / IH) * IH + (xr & 3)) * ID + xd : nullptr;
+    uint4 a = __ldg(kr);
+    float2 x = make_float2(0.f, 0.f);
+    if (qr) x = *(const float2*) qr;
+    float acc[8][4] = {};
+    for (int s = 0; s < ID / 16; ++s) {
+        __syncthreads();
+        {
+            const uint32_t u[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t ww = u[j];
+                ws[4 * j + 0][t] = (float) (int8_t) (ww & 0xffu);
+                ws[4 * j + 1][t] = (float) (int8_t) ((ww >> 8) & 0xffu);
+                ws[4 * j + 2][t] = (float) (int8_t) ((ww >> 16) & 0xffu);
+                ws[4 * j + 3][t] = (float) (int8_t) ((ww >> 24) & 0xffu);
+            }
+            xs[xd][xr] = x.x, xs[xd + 1][xr] = x.y;
+        }
+        __syncthreads();
+        if (s + 1 < ID / 16) {
+            a = __ldg(kr + s + 1);
+            if (qr) x = *(const float2*) (qr + (s + 1) * 16);
+        }
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            const float4 v0 = *(const float4*) &xs[d][qg * 8], v1 = *(const float4*) &xs[d][qg * 8 + 4], k = *(const float4*) &ws[d][kc];
+            const float v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[i][0] = fmaf(v[i], k.x, acc[i][0]), acc[i][1] = fmaf(v[i], k.y, acc[i][1]);
+                acc[i][2] = fmaf(v[i], k.z, acc[i][2]), acc[i][3] = fmaf(v[i], k.w, acc[i][3]);
+            }
+        }
+    }
+    const int p = k0 + kc;
+    float ks[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) ks[j] = p + j < last ? __ldg(KiS + p + j) : 0.f;
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int qi = q0 + 2 * qg + e, n = p0 + t0 + qi + 1;
+        if (qi >= nq || p >= n) continue;
+        float o[4] = {};
+#pragma unroll
+        for (int h = 0; h < IH; ++h) {
+            const float wh = w[(size_t) (t0 + qi) * IH + h] * wscale;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) o[j] = fmaf(fmaxf(acc[e * IH + h][j], 0.f), wh, o[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] *= ks[j];
         float* out = score + (size_t) qi * ctx + p;
         if (p + 3 < n && (((size_t) out) & 15) == 0) *(float4*) out = make_float4(o[0], o[1], o[2], o[3]);
         else
