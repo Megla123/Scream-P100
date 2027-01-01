@@ -1310,14 +1310,15 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& sgi = g.t(blk(il, "ffn_gate_inp_shexp.weight"));
         std::vector<uint8_t> rr = take_rows(r, {{0, NEXP}}), sr = take_rows(sgi, {{0, 1}});
         rr.insert(rr.end(), sr.begin(), sr.end());
-        L.router = mat(r, rr, N);
-        // Q4E_ON=rbf (8 Dec, off by default): k_router / k_router_sh read the rows' high halves when all the low halves are 0 (the
-        // GGUF's F32 router is BF16 widened: the same values, 1 MB a layer instead of 2)
-        static const bool rbf = [] {   // (on by default as Engine::on's DEF_ON: Q4E_OFF=rbf turns it off)
+        // Q4E_ON=rbf (8 Dec, on by default as Engine::on's DEF_ON; Q4E_OFF=rbf turns it off): keep the rows' high halves (BF16)
+        // when all the low halves are 0 (the GGUF's F32 router is BF16 widened: the same values, 1 MB a layer instead of 2).
+        // When exact, alias L.router to L.router_bf and skip the duplicate F32 upload (Q4E_ROUTER_BF16=0 keeps both)
+        static const bool rbf = [] {
             auto has = [](const char* n) { const char* e = std::getenv(n); return e && ("," + std::string(e) + ",").find(",rbf,") != std::string::npos; };
             return has("Q4E_ON") || !has("Q4E_OFF");
         }();
-        if (rbf && L.router.type == T_F32) {
+        static const bool rbf_only = [] { const char* e = std::getenv("Q4E_ROUTER_BF16"); return !(e && *e && std::atoi(e) == 0); }();
+        if (rbf && r.type == G_F32 && sgi.type == G_F32 && rr.size() == (size_t) (NEXP + 1) * N * 4) {
             const uint32_t* f = (const uint32_t*) rr.data();
             const size_t n = rr.size() / 4;
             std::vector<uint16_t> hb(n);
@@ -1328,6 +1329,15 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
                 CK(cudaMemcpy(L.router_bf, hb.data(), n * 2, cudaMemcpyHostToDevice));
             } else if (il == 0)
                 std::fprintf(stderr, "q4e: Q4E_ON=rbf: the router is not BF16 exactly, F32 kept\n");
+        }
+        if (L.router_bf && rbf_only) {
+            L.router.d = (uint8_t*) L.router_bf;
+            L.router.type = T_BF16;
+            L.router.ncols = N;
+            L.router.nrows = NEXP + 1;
+            L.router.rb = (size_t) N * 2;
+        } else {
+            L.router = mat(r, rr, N);
         }
         const GTensor& sg = g.t(blk(il, "ffn_gate_shexp.weight"));
         const GTensor& su = g.t(blk(il, "ffn_up_shexp.weight"));
@@ -4321,7 +4331,7 @@ struct Engine {
                             else
                                 k_router_t<T, true, true, 4><<<(NEXP + 1 + 7) / 8 + FFH / 8, 256, sm, kc.st>>>(L.router_bf, kc.w_mixed, kc.w_rlog, kc.d_rcnt, kc.w_sel, kc.w_wsel,
                                                                                                                L.sh_gu.q8, L.sh_gu.q8d, kc.w_shh);
-                        } else if (on("rpair")) {
+                        } else if (on("rpair") && L.router.type == T_F32) {
                             const int rb = (NEXP + 1 + 3) / 4;
                             k_router_sh<T, 4><<<rb + FFH / 8, 256, sm, kc.st>>>((const float*) L.router.d, kc.w_mixed, N, kc.w_rlog, NEXP + 1,
                                                                                 NEXP + 1, kc.d_rcnt, kc.w_sel, kc.w_wsel, rb, L.sh_gu.q8, L.sh_gu.q8d,
@@ -4360,6 +4370,9 @@ struct Engine {
                         else if (rw != 4)
                             k_router<T, 8><<<(NEXP + 1 + 7) / 8, 256, 0, kc.st>>>((const float*) L.router.d, kc.w_mixed, N, kc.w_rlog, NEXP + 1,
                                                                                  NEXP + 1, kc.d_rcnt, kc.w_sel, kc.w_wsel);
+                        else if (L.router.type == T_BF16)
+                            k_router<T, 4, true><<<(NEXP + 1 + 3) / 4, 128, 0, kc.st>>>((const float*) L.router.d, kc.w_mixed, N, kc.w_rlog,
+                                                                                       NEXP + 1, NEXP + 1, kc.d_rcnt, kc.w_sel, kc.w_wsel);
                         else
                             k_router<T, 4><<<(NEXP + 1 + 3) / 4, 128, 0, kc.st>>>((const float*) L.router.d, kc.w_mixed, N, kc.w_rlog, NEXP + 1,
                                                                                  NEXP + 1, kc.d_rcnt, kc.w_sel, kc.w_wsel);
@@ -4367,15 +4380,21 @@ struct Engine {
                 });
             // the windows of TG + 1 .. Q4E_ROUTERP_MAX (8): k_routerP, k_bf32's sums and the picks in one kernel (6 Dec, the same bits;
             // po99: T 6..8 -0.4..-0.5 ms; from 10 on +0.2..+0.5: 128 registers at T 16)
-            const bool krp = !rsh && !krouter && s_T > TG && s_T <= std::min(TS, envn("Q4E_ROUTERP_MAX", 8)) && L.router.type == T_F32;
+            const bool krp = !rsh && !krouter && s_T > TG && s_T <= std::min(TS, envn("Q4E_ROUTERP_MAX", 8)) &&
+                             (L.router.type == T_F32 || L.router.type == T_BF16);
             if (krp && !skip("route"))
                 with_T([&](auto tt) {
                     constexpr int T = decltype(tt)::value;
-                    if constexpr (T > TG)
-                        k_routerP<T><<<(NEXP + 1 + 7) / 8, 256, 0, kc.st>>>((const float*) L.router.d, kc.w_mixed, N, kc.w_rlog, NEXP + 1, NEXP + 1,
-                                                                          kc.d_rcnt, kc.w_sel, kc.w_wsel);
+                    if constexpr (T > TG) {
+                        if (L.router.type == T_BF16)
+                            k_routerP<T, true><<<(NEXP + 1 + 7) / 8, 256, 0, kc.st>>>((const float*) L.router.d, kc.w_mixed, N, kc.w_rlog, NEXP + 1, NEXP + 1,
+                                                                                     kc.d_rcnt, kc.w_sel, kc.w_wsel);
+                        else
+                            k_routerP<T><<<(NEXP + 1 + 7) / 8, 256, 0, kc.st>>>((const float*) L.router.d, kc.w_mixed, N, kc.w_rlog, NEXP + 1, NEXP + 1,
+                                                                               kc.d_rcnt, kc.w_sel, kc.w_wsel);
+                    }
                 });
-            if (!krouter && !krp && !rsh && !skip("route")) bf32(kc, L.router, kc.w_mixed, N, kc.w_rlog, NEXP + 1);
+            if (!krouter && !krp && !rsh && !skip("route")) ibf(kc, L.router, kc.w_mixed, N, kc.w_rlog, NEXP + 1);
             if (!krouter && !krp && !rsh && !skip("route")) k_route3<<<tg(), 32, 0, kc.st>>>(kc.w_rlog, NEXP + 1, kc.w_sel, kc.w_wsel);   // rows past T: harmless picks
             mark(kc, "w_route");
             if (kc.w_seldump && !Lover)

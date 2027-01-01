@@ -243,7 +243,7 @@ inline void Reader::own_chunk(const int* toks, int T, int pos0) {
             const int n = rn(c, h);
             taken(c, h);
             mixer(c, v, n, L.hcf_norm, L.hcf_di, L.hcf_up, true, X[1 - c][h]);
-            sgemm((const float*) L.router.d, NEXP + 1, N, v.mixed, N, n, v.rlog, NEXP + 1, q);
+            sgemm(L.router, NEXP + 1, N, v.mixed, N, n, v.rlog, NEXP + 1, q);
             k_route3<<<n, 32, 0, q>>>(v.rlog, NEXP + 1, v.o_sel, v.o_w);
             k_pf_gate<<<1, 256, 0, q>>>(v.rlog, NEXP + 1, v.o_gate, n);
             if (c == 0) mark("mixers (waits)");

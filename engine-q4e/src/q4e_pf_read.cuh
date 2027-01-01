@@ -961,7 +961,7 @@ struct Chunk {
     }
     // the router, the grouping, the experts and the shared expert: part = the MoE's partial sum (mixed already there)
     static void route(Bufs& b, const Layer& L, int T) {
-        sgemm((const float*) L.router.d, NEXP + 1, N, b.mixed, N, T, b.rlog, NEXP + 1, b.st);
+        sgemm(L.router, NEXP + 1, N, b.mixed, N, T, b.rlog, NEXP + 1, b.st);
         k_route3<<<T, 32, 0, b.st>>>(b.rlog, NEXP + 1, b.sel, b.wsel);
     }
     static void group(Bufs& b, const Layer& L, int T) {
