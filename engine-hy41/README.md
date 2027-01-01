@@ -276,6 +276,23 @@ HY41_GUESS_W=$PWD/guess.w serve/run_server.sh --port 8080 -c 64k --model /data/h
 **1,000 tok/s is out of reach at 125 W.** Reading stands at the cards' power limit nearly all the time, so what is left is more watts (the switch above) or less
 arithmetic.
 
+## Tesla K80 (2× 12 GB, `sm_37`)
+
+Build with CUDA 11.8 (`CXX` defaults to `g++-11` for `sm_35`/`sm_37`, `-DHY41_K80=1` is added automatically, and `sassfix.py` is skipped):
+
+```bash
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 AVX2=1 bash engine-hy41/build.sh
+```
+
+Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU) + dual Xeon E5-2680 v3 (AVX2), Hy4.1 Flash 220B INT4 + 33.2 GiB Engram + DFly 2.1 + Host-RAM Vision at **1M context** (`HY41_KV_HOST=-1`, `HY41_KV_VRAM=65536`, `HY41_SEQ_LOAD=1`):
+- `938/3,328` GPU slots at full 1M (`2,390` expert slots free), 2.0× faster cold load (`658.9 s`), ~140 GB host RAM (+25.3 GiB host FP16 KV).
+- 35.6k read / write (130 W): **88.67 tok/s** read, **15.75 tok/s** after-long / **17.99 tok/s** fresh (`6/6` needle at 21.3k, Host-RAM Vision PNG verified).
+
+K80 switches (auto defaults are gated to `HY41_K80`; P100/P5000 defaults and kernel bytes are unchanged):
+- `HY41_KV_HOST=-1|0|1` (`HY41_K80` default `-1` auto; non-K80 default `0`): keeps sparse KV rows past `HY41_KV_VRAM` (default `65536`) in NUMA-local mapped host RAM (`HY41_KV_NODE` overrides the NUMA node; checks `/proc/meminfo` `MemAvailable` up front).
+- `HY41_SEQ_LOAD=1|0` (`HY41_K80` auto when `HY41_LOAD_THREADS <= 4`, else `0`): reads each layer's expert tensors sequentially (4 contiguous reads/layer) and repacks in parallel.
+- `HY41_ENGRAM_NODE=N`: places the CPU-read-only Engram table on NUMA node `N` via `mmap` + `mbind` (on `HY41_K80`, auto-picks the non-GPU socket when both K80 dies share one socket).
+
 ## Not there yet
 - Pictures, but no video.
 - 1M of context: the rows would have to be split between the cards.

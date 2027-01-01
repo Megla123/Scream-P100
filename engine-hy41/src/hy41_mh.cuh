@@ -23,7 +23,7 @@ __global__ void __launch_bounds__(NT) k_mh(const MvG G, int T) {
     const int NG = e8 ? 4 : 2, nq = M.cols / (4 * NG);
     const uint4* w = (const uint4*) M.w + (size_t) r0 * nq + lane;
     const uint16_t* sc = M.sc + (size_t) (rb >> 7) * (M.cols >> 7);
-#if HY41_P5000
+#if HY41_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
     float s[RPW * TM < P ? P : RPW * TM];
 #pragma unroll
     for (int i = 0; i < P; ++i) s[i] = 0.f;
@@ -122,6 +122,33 @@ __global__ void __launch_bounds__(NT) k_mh(const MvG G, int T) {
 #pragma unroll
                 for (int g = 0; g < 4; ++g) v[r][2 * g] = e4h(b[g] << 8), v[r][2 * g + 1] = e4h(b[g]);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                float2 wf[RPW][4];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    wf[r][0] = __half22float2(as_h2(v[r][4 * g + 0]));
+                    wf[r][1] = __half22float2(as_h2(v[r][4 * g + 1]));
+                    wf[r][2] = __half22float2(as_h2(v[r][4 * g + 2]));
+                    wf[r][3] = __half22float2(as_h2(v[r][4 * g + 3]));
+                }
+#pragma unroll
+                for (int t = 0; t < TM; ++t) {
+                    const uint4 x = xs[t][g][lane];
+                    const float2 x0 = __half22float2(as_h2(x.x)), x1 = __half22float2(as_h2(x.y)), x2 = __half22float2(as_h2(x.z)), x3 = __half22float2(as_h2(x.w));
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        float acc = s[r * TM + t];
+                        acc = fmaf(wf[r][0].x, x0.x, fmaf(wf[r][0].y, x0.y, acc));
+                        acc = fmaf(wf[r][1].x, x1.x, fmaf(wf[r][1].y, x1.y, acc));
+                        acc = fmaf(wf[r][2].x, x2.x, fmaf(wf[r][2].y, x2.y, acc));
+                        acc = fmaf(wf[r][3].x, x3.x, fmaf(wf[r][3].y, x3.y, acc));
+                        s[r * TM + t] = acc;
+                    }
+                }
+            }
+#else
 #pragma unroll
             for (int t = 0; t < TM; ++t)
 #pragma unroll
@@ -131,7 +158,32 @@ __global__ void __launch_bounds__(NT) k_mh(const MvG G, int T) {
                     for (int r = 0; r < RPW; ++r)
                         a[r][t] = p5_hfma2(as_h2(v[r][4 * g + 3]), as_h2(x.w), p5_hfma2(as_h2(v[r][4 * g + 2]), as_h2(x.z), p5_hfma2(as_h2(v[r][4 * g + 1]), as_h2(x.y), p5_hfma2(as_h2(v[r][4 * g]), as_h2(x.x), a[r][t]))));
                 }
-        } else
+#endif
+        } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            float2 wf[RPW][4];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                wf[r][0] = __half22float2(as_h2(q[r].x));
+                wf[r][1] = __half22float2(as_h2(q[r].y));
+                wf[r][2] = __half22float2(as_h2(q[r].z));
+                wf[r][3] = __half22float2(as_h2(q[r].w));
+            }
+#pragma unroll
+            for (int t = 0; t < TM; ++t) {
+                const uint4 x = xs[t][0][lane];
+                const float2 x0 = __half22float2(as_h2(x.x)), x1 = __half22float2(as_h2(x.y)), x2 = __half22float2(as_h2(x.z)), x3 = __half22float2(as_h2(x.w));
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    float acc = s[r * TM + t];
+                    acc = fmaf(wf[r][0].x, x0.x, fmaf(wf[r][0].y, x0.y, acc));
+                    acc = fmaf(wf[r][1].x, x1.x, fmaf(wf[r][1].y, x1.y, acc));
+                    acc = fmaf(wf[r][2].x, x2.x, fmaf(wf[r][2].y, x2.y, acc));
+                    acc = fmaf(wf[r][3].x, x3.x, fmaf(wf[r][3].y, x3.y, acc));
+                    s[r * TM + t] = acc;
+                }
+            }
+#else
 #pragma unroll
             for (int t = 0; t < TM; ++t) {
                 const uint4 x = xs[t][0][lane];
@@ -139,6 +191,9 @@ __global__ void __launch_bounds__(NT) k_mh(const MvG G, int T) {
                 for (int r = 0; r < RPW; ++r)
                     a[r][t] = p5_hfma2(as_h2(q[r].w), as_h2(x.w), p5_hfma2(as_h2(q[r].z), as_h2(x.z), p5_hfma2(as_h2(q[r].y), as_h2(x.y), p5_hfma2(as_h2(q[r].x), as_h2(x.x), a[r][t]))));
             }
+#endif
+        }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         if (++k == (e8 ? KS : 2 * KS) || c + 32 >= nq) {
             k = 0;
 #pragma unroll
@@ -149,6 +204,7 @@ __global__ void __launch_bounds__(NT) k_mh(const MvG G, int T) {
                     s[r * TM + t] += f.x + f.y, a[r][t] = as_h2(0u);
                 }
         }
+#endif
 #endif
     }
     const float v = sums_to_lanes<P>(s);

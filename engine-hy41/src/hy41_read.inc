@@ -304,13 +304,27 @@ void st_front(Card& C, int il, int i) {
         gm(C, l.qa, x, P.xs + o.a, N, n, P.qr, QLR), gm(C, l.kva, x, P.xs + o.a, N, n, P.kvr, KROW); tk("front qa kva");
         const size_t at = (size_t) (sp ? cp0 + o.a : SWA + o.a) * KROW;
         __half* rows = sp ? l.cache : P.rw;
-        k_prep_pf<<<dim3(n, 2), 256, 0, C.s>>>(P.qr, l.qn, P.kvr, l.cn, rows + at, cp0 + o.a, sp ? 1e7f : 1e4f);
+        k_prep_pf<<<dim3(n, 2), 256, 0, C.s>>>(P.qr, l.qn, P.kvr, l.cn, rows ? rows + at : nullptr, cp0 + o.a, sp ? 1e7f : 1e4f, sp ? l.cache_h : nullptr, sp ? kv_vram : 0);
         half_rows(C, P.qr, QLR, QLR, n, P.qh + (size_t) o.a * QLR, QLR, P.qs + o.a); tk("front prep");
         behind(C);
         send_to(C, x, O.xh + (size_t) o.a * N, (size_t) n * N * 2), send_to(C, P.xs + o.a, O.xs + o.a, n * 4);
         send_to(C, P.qh + (size_t) o.a * QLR, O.qh + (size_t) o.a * QLR, (size_t) n * QLR * 2), send_to(C, P.qs + o.a, O.qs + o.a, n * 4);
         if (!sp) wait_on(P.px, O.ev_w);   // (the other card has kept what it needs of the last window layer's rows there)
-        send_to(C, rows + at, (sp ? K[1 - C.c].L[il].cache : O.rw) + at, (size_t) n * KROW * 2);
+        if (sp && kv_host) {
+            const int p_lo = cp0 + o.a, p_hi = p_lo + n;
+            const int v_hi = std::min(p_hi, kv_vram);
+            if (p_lo < v_hi)
+                send_to(C, l.cache + (size_t) p_lo * KROW, K[1 - C.c].L[il].cache + (size_t) p_lo * KROW, (size_t) (v_hi - p_lo) * KROW * 2);
+            const int h_lo = std::max(p_lo, kv_vram);
+            if (h_lo < p_hi) {
+                const size_t ho = (size_t) (h_lo - kv_vram) * KROW;
+                const uint8_t* src_h = C.kv_host_raw + ((uint8_t*) (l.cache_h + ho) - C.kv_host_dev);
+                uint8_t* dst_h = K[1 - C.c].kv_host_raw + ((uint8_t*) (K[1 - C.c].L[il].cache_h + ho) - K[1 - C.c].kv_host_dev);
+                CK(cudaMemcpyAsync(dst_h, src_h, (size_t) (p_hi - h_lo) * KROW * 2, cudaMemcpyHostToHost, P.px));
+            }
+        } else {
+            send_to(C, rows + at, (sp ? K[1 - C.c].L[il].cache : O.rw) + at, (size_t) n * KROW * 2);
+        }
     }
     CK(cudaEventRecord(P.ev_a[i], P.px));
 }
@@ -382,7 +396,7 @@ void st_attend(Card& C, int il, int i) {
         const Span o = own(k, i);
         const int n = o.n(), p0 = cp0 + o.a;
         if (!n) continue;
-        const Keys Y{sp ? l.cache : P.rw, sp ? 0 : cp0 - SWA, sp ? 0 : 1, li ? P.grp + (size_t) o.a * TOPPOOL : nullptr, li ? P.nsel + o.a : nullptr};
+        const Keys Y{sp ? l.cache : P.rw, sp ? 0 : cp0 - SWA, sp ? 0 : 1, li ? P.grp + (size_t) o.a * TOPPOOL : nullptr, li ? P.nsel + o.a : nullptr, sp ? l.cache_h : nullptr, sp ? kv_vram : 0};
         gm(C, l.qb, P.qh + (size_t) o.a * QLR, P.qs + o.a, QLR, n, q, H * HD); fm(1);
         gm(C, l.gate, P.xh + (size_t) o.a * N, P.xs + o.a, N, n, gt, H * HD); fm(2);
         half_rows(C, q, H * HD, H * HD, n, a16, H * HD, t1);

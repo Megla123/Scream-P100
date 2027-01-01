@@ -15,7 +15,10 @@
 #include "hy41_av.cuh"
 #include "hy41_band.cuh"
 #include "hy41_learn.cuh"
-#if !HY41_P5000
+#ifndef HY41_K80
+#define HY41_K80 0
+#endif
+#if !HY41_P5000 && !HY41_K80
 #include "hy41_chain_run.cuh"
 #endif
 #include "hy41_power.hpp"
@@ -105,8 +108,7 @@ static std::vector<int> node_cpus(int node) {
     std::fclose(f);
     return v;
 }
-static int card_node(int dev) {   // the processor card dev hangs on (HY41_NODES=0,1 says it instead); a board that does not tell has one
-    if (const char* e = getenv("HY41_NODES")) return dev ? std::atoi(std::strchr(e, ',') ? std::strchr(e, ',') + 1 : e) : std::atoi(e);
+static int pci_node(int dev) {   // physical PCIe NUMA node of card dev (ignores HY41_NODES)
     char id[32] = {};
     if (cudaDeviceGetPCIBusId(id, sizeof id, dev) != cudaSuccess) return 0;
     for (char* p = id; *p; ++p) *p = (char) std::tolower(*p);
@@ -116,6 +118,10 @@ static int card_node(int dev) {   // the processor card dev hangs on (HY41_NODES
         std::fclose(f);
     }
     return std::max(n, 0);
+}
+static int card_node(int dev) {   // the processor card dev hangs on (HY41_NODES=0,1 says it instead); a board that does not tell has one
+    if (const char* e = getenv("HY41_NODES")) return dev ? std::atoi(std::strchr(e, ',') ? std::strchr(e, ',') + 1 : e) : std::atoi(e);
+    return pci_node(dev);
 }
 // The cores for card c's threads: its processor's, one thread of each core. Two cards on one processor get half of them each
 static std::vector<int> card_cpus(const int (&dev)[NC], int c) {
@@ -166,6 +172,7 @@ struct Layer {
     float* ern = nullptr;
     EgW eg{};
     __half* cache = nullptr;
+    __half* cache_h = nullptr;   // HY41_KV_HOST two-tier: sparse rows >= kv_vram in Node-1 mapped host RAM
     float* ivg = nullptr;
     __half* pooled = nullptr;
 };
@@ -205,7 +212,7 @@ struct Card {
     unsigned xk = 0;
     unsigned long long* meet = nullptr;   // k_step: where a token's blocks meet
     unsigned met = 0;
-#if !HY41_P5000
+#if !HY41_P5000 && !HY41_K80
     Chain ch;                     // the attention of short windows
     Turns tn;                     // what lies between a layer's attention and the host, and between the host and the next layer
 #endif
@@ -214,6 +221,8 @@ struct Card {
     std::vector<Mail> mail;
     int* tab = nullptr;           // mapped [NL][NE]: an expert's slot, -1: not in VRAM
     uint8_t* pool = nullptr;
+    uint8_t *kv_host_raw = nullptr, *kv_host_dev = nullptr;   // HY41_KV_HOST: sparse l.cache in NUMA-local mapped host RAM
+    size_t kv_host_bytes = 0;
     int ns = 0;
     // which expert has a slot: the most used ones, a use counting DECAY less with each token after it. Kept by the card's service thread
     std::vector<int> owner;          // [ns + 32]
@@ -561,7 +570,7 @@ struct Engine {
         CK(cudaMemset((void*) C.meet, 0, (size_t) TW * SPB * SPW * 8));
         C.part2 = f(TW * N), C.hp = f(TW * HCB * 9), C.xg = f(TW * N);
         CK(cudaMemset(C.part, 0, TW * N * 4));
-#if !HY41_P5000
+#if !HY41_P5000 && !HY41_K80
         int sm = 56;   // half of the card for a launch whose blocks wait for others: what they wait for needs room beside them
         CK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, C.dev));
         C.ch.b1 = C.ch.b3 = C.ch.b3v = sm, C.ch.bg = sm < 40 ? sm : 2 * sm, C.ch.warps = std::min(AT_WARPS, 6 * sm), C.ch.flush = a.virt;
@@ -725,8 +734,8 @@ struct Engine {
                 std::snprintf(m, sizeof m, "hy41: the experts need %.1f GB of page-locked RAM and %.0f GB left free, only %.1f GB can be page-locked now", want, leave, have);
                 throw std::runtime_error(m);
             }
-            const double t = EG_OFF[16] * EGB / 1e9;
-            if (table = keep && want + t + env_i("HY41_SPARE_MIB", 4096) * 1.048576e-3 <= have; keep && !table) std::fprintf(stderr, "hy41: too little free RAM to keep the Engram table's first layer (%.1f GB): new texts are read a little slower\n", t);
+            const double t = keep_rows_target() * (double) EGB / 1e9;
+            if (table = keep && want + t + env_i("HY41_SPARE_MIB", 4096) * 1.048576e-3 <= have; keep && !table) std::fprintf(stderr, "hy41: too little free RAM to keep the Engram table's %s (%.1f GB): new texts are read a little slower\n", keep_all ? "4 layers" : "first layer", t);
         }
         std::vector<const StTensor*> T;
         for (int il = 1; il < lim; ++il) {
@@ -770,23 +779,81 @@ struct Engine {
             }
             if (!ok) ++bad;
         });
-        if (table) pin.emplace_back([&] {   // behind the experts, beside the processor with more room
+        if (table) pin.emplace_back([&] {   // behind the experts, on HY41_ENGRAM_NODE (or non-GPU NUMA node when both GPUs share a socket)
             while (there[lim - 1].load() < NC) { if (bad) return; std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
-            const Card& C = K[node_mem(card_node(K[1].dev)).first > node_mem(card_node(K[0].dev)).first];
-            pin_to(node_cpus(card_node(C.dev)));
-            bool ok = cudaSetDevice(C.dev) == cudaSuccess;
+            int eg_node = engram_node;
+#ifdef HY41_K80
+            if (eg_node < 0 && !access("/sys/devices/system/node/node1", F_OK) && card_node(K[0].dev) == card_node(K[1].dev))
+                eg_node = card_node(K[0].dev) == 0 ? 1 : 0;   // both GPUs share one socket: keep Engram on the other socket so GPU-local RAM stays free for experts
+#endif
+            const uint64_t target_rows = keep_rows_target();
             std::vector<uint8_t*> v;
-            for (uint64_t r = 0; r < EG_OFF[16] && ok; r += 1ull << KLOG) {
-                const size_t n = std::min<uint64_t>(1ull << KLOG, EG_OFF[16] - r) * EGB;
-                uint8_t* const q = locked_ram(n, card_node(C.dev), C.dev);
-                if (!(ok = q)) break;
-                v.push_back(q);
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            bool ok = true;
+            if (eg_node >= 0 || keep_all) {   // CPU-read-only Engram table: anonymous mmap + mbind avoids GPU page-table tax (~2 MiB VRAM/GiB)
+                for (uint64_t r = 0; r < target_rows && ok; r += 1ull << KLOG) {
+                    const size_t n = std::min<uint64_t>(1ull << KLOG, target_rows - r) * EGB;
+                    void* q = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (q == MAP_FAILED) { ok = false; break; }
+                    madvise(q, n, MADV_NOHUGEPAGE);
+                    if (eg_node >= 0 && eg_node < 63) {
+                        unsigned long mask = 1ul << eg_node;
+                        if (syscall(SYS_mbind, q, n, 2 /* MPOL_BIND */, &mask, 8 * sizeof mask, 0) != 0)
+                            syscall(SYS_mbind, q, n, 1 /* MPOL_PREFERRED */, &mask, 8 * sizeof mask, 0);
+                    }
+                    { std::lock_guard<std::mutex> g(ram_mu); ram.push_back({(uint8_t*) q, n, 0, 0}); }
+                    v.push_back((uint8_t*) q);
+                }
+                if (ok) std::fprintf(stderr, "hy41: Engram RAM buffer (%s, %.1f GiB) mapped on NUMA node %d\n",
+                                     keep_all ? "all 4 layers" : "layer 1", target_rows * (double) EGB / 1073741824.0, eg_node);
+            } else {
+                const Card& C = K[node_mem(card_node(K[1].dev)).first > node_mem(card_node(K[0].dev)).first];
+                pin_to(node_cpus(card_node(C.dev)));
+                ok = cudaSetDevice(C.dev) == cudaSuccess;
+                for (uint64_t r = 0; r < target_rows && ok; r += 1ull << KLOG) {
+                    const size_t n = std::min<uint64_t>(1ull << KLOG, target_rows - r) * EGB;
+                    uint8_t* const q = locked_ram(n, card_node(C.dev), C.dev);
+                    if (!(ok = q)) break;
+                    v.push_back(q);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
             }
             if (ok) kept = std::move(v);
         });
         std::atomic<long> waited{0};
-        if (!there_already) par_for((lim - 1) * NE / EB, env_i("HY41_LOAD_THREADS", 12), [&](int k) {
+        const int load_th = env_i("HY41_LOAD_THREADS", 12);
+#ifdef HY41_K80
+        const bool seq_load = env_i("HY41_SEQ_LOAD", load_th <= 4 ? 1 : 0) != 0;
+#else
+        const bool seq_load = env_i("HY41_SEQ_LOAD", 0) != 0;
+#endif
+        if (!there_already) {
+        if (seq_load) {   // Sequential tensor load: 4 contiguous reads/layer instead of 256 interleaved seeks, repacked in parallel
+            constexpr size_t RG = LAT / 2, RD = FE / 2, GB = 2 * FE * RG, DB = LAT * RD, GSB = 2 * FE * (LAT / 128) * 2, DSB = LAT * (FE / 128) * 2;
+            std::vector<uint8_t> g((size_t) NE * GB), gs((size_t) NE * GSB), d((size_t) NE * DB), ds((size_t) NE * DSB);
+            for (int i = 0; i < lim - 1 && !bad; ++i) {
+                const int il = i + 1;
+                for (; there[il].load(std::memory_order_acquire) < NC; ++waited) { if (bad) break; std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+                if (bad) break;
+                try {
+                    rd(T[4 * i]->fd, g.data(), g.size(), T[4 * i]->off);
+                    rd(T[4 * i + 1]->fd, gs.data(), gs.size(), T[4 * i + 1]->off);
+                    rd(T[4 * i + 2]->fd, d.data(), d.size(), T[4 * i + 2]->off);
+                    rd(T[4 * i + 3]->fd, ds.data(), ds.size(), T[4 * i + 3]->off);
+                } catch (const std::exception&) { ++bad; break; }
+                for (int j = 0; j < 4; ++j)
+                    posix_fadvise(T[4 * i + j]->fd, T[4 * i + j]->off, (size_t) NE * (j == 0 ? GB : j == 1 ? GSB : j == 2 ? DB : DSB), POSIX_FADV_DONTNEED);
+                par_for(NE, 12, [&](int e) {
+                    for (Card& C : K) {
+                        uint8_t* o = C.half[il * NE + e];
+                        const uint8_t *G = &g[(size_t) e * GB], *S = &gs[(size_t) e * GSB], *D = &d[(size_t) e * DB], *Z = &ds[(size_t) e * DSB];
+                        const size_t r = C.c * FEC, sg = (LAT / 128) * 2, sd = (FE / 128) * 2;
+                        to_r16(G + r * RG, RG, FEC, LAT / 128, o + OFF_G), to_r16(G + (FE + r) * RG, RG, FEC, LAT / 128, o + OFF_U), to_r16(D + r / 2, RD, LAT, FEC / 128, o + OFF_D);
+                        sc_r16(S + r * sg, sg, FEC, LAT / 128, o + OFF_GS), sc_r16(S + (FE + r) * sg, sg, FEC, LAT / 128, o + OFF_US), sc_r16(Z + C.c * (FEC / 128) * 2, sd, LAT, FEC / 128, o + OFF_DS);
+                    }
+                }, cores);
+            }
+        } else {
+        par_for((lim - 1) * NE / EB, load_th, [&](int k) {
             const int i = k * EB / NE, il = i + 1, e0 = k * EB % NE;
             constexpr size_t RG = LAT / 2, RD = FE / 2, GB = 2 * FE * RG, DB = LAT * RD, GSB = 2 * FE * (LAT / 128) * 2, DSB = LAT * (FE / 128) * 2;
             std::vector<uint8_t> g(EB * GB), d(EB * DB), gs(EB * GSB), ds(EB * DSB);
@@ -805,11 +872,14 @@ struct Engine {
                 }
             for (int j = 0; j < 4; ++j) posix_fadvise(T[4 * i + j]->fd, T[4 * i + j]->off + e0 * (j == 0 ? GB : j == 1 ? GSB : j == 2 ? DB : DSB), EB * (j == 0 ? GB : j == 1 ? GSB : j == 2 ? DB : DSB), POSIX_FADV_DONTNEED);
         }, cores);
+        }
+        }
         const double t1 = now_s();
         for (auto& x : pin) x.join();
         if (bad) throw std::runtime_error("hy41: no page-locked RAM for the experts, or a read of them failed");
         if (held() && !there_already) held_mark(true);
-        std::fprintf(stderr, "hy41: experts in RAM: read %.1f s, the memory for it %.1f and %.1f s beside it, waited for %.1f s a thread\n", t1 - t0, t_pin[0], t_pin[1], waited * .002 / env_i("HY41_LOAD_THREADS", 12));
+        std::fprintf(stderr, "hy41: experts in RAM (%s): read %.1f s, the memory for it %.1f and %.1f s beside it, waited for %.1f s a thread\n",
+                     seq_load ? "sequential" : "parallel", t1 - t0, t_pin[0], t_pin[1], waited * .002 / (seq_load ? 1 : load_th));
     }
     std::mutex ram_mu;
     std::vector<int> cores;   // those the process may run on
@@ -817,6 +887,11 @@ struct Engine {
         leaving = true;
         { std::lock_guard<std::recursive_mutex> g(spare_mu); }   // (what is still being read into this RAM ends first)
         for (Card& C : K) if (C.s && cudaSetDevice(C.dev) == cudaSuccess) cudaStreamSynchronize(C.s), cudaStreamSynchronize(C.cp);
+        for (Card& C : K) if (C.kv_host_raw) {
+            cudaHostUnregister(C.kv_host_raw);
+            munmap(C.kv_host_raw, C.kv_host_bytes);
+            C.kv_host_raw = C.kv_host_dev = nullptr, C.kv_host_bytes = 0;
+        }
         std::vector<Block> all;
         { std::lock_guard<std::mutex> g(ram_mu); all.swap(ram); }
         const double t0 = now_s();
@@ -845,6 +920,7 @@ struct Engine {
         int nd = 0;
         CK(cudaGetDeviceCount(&nd));
         if (nd < NC) a.virt = true;
+        const bool k80_yield = env_i("HY41_K80_YIELD", 0) != 0;
         // The driver takes all its page-locked memory from the processor the first thread to ask runs on, for both cards, and that was a matter of luck: with
         // two Xeon Bronze 3106 windows took 3 to 5 % longer whenever it lay beside the second one, whose RAM is the slower
         cores = my_cpus();
@@ -854,8 +930,15 @@ struct Engine {
             C.c = c, C.dev = a.virt ? 0 : c, C.L.resize(NL);
             CK(cudaSetDevice(C.dev));
             CK(cudaDeviceSetLimit(cudaLimitStackSize, 1024));
-            CK(cudaSetDeviceFlags(cudaDeviceScheduleSpin)), cudaGetLastError();
+            CK(cudaSetDeviceFlags(k80_yield ? cudaDeviceScheduleYield : cudaDeviceScheduleSpin)), cudaGetLastError();
             CK(cudaStreamCreate(&C.s)), CK(cudaStreamCreate(&C.cp));
+        }
+        if (env_i("HY41_K80_TRACE", 0)) {
+            cudaDeviceProp dp{};
+            cudaGetDeviceProperties(&dp, K[0].dev);
+            std::fprintf(stderr, "hy41 K80_TRACE: cc=%d.%d f32_kernels=%d sched=%s card_nodes=(%d,%d) keep=%d keep_all=%d engram_node=%d\n",
+                         dp.major, dp.minor, (dp.major * 10 + dp.minor) < 53 ? 1 : 0, k80_yield ? "Yield" : "Spin",
+                         card_node(K[0].dev), card_node(K[1].dev), keep, keep_all ? 1 : 0, engram_node);
         }
         emb = need("model.embed_tokens.weight", {NV, N}).data;
         {
@@ -891,6 +974,7 @@ struct Engine {
         if (a.chunk) chunk_host(a.chunk);
         std::fprintf(stderr, "hy41: %d layers on the cards, %.2f GiB each, %.1f s\n", lim, K[0].vram / 1073741824.0, now_s() - t0);
         if (lim > 1) experts();
+        size_t ns_card[NC]{};
         for (Card& C : K) {
             CK(cudaSetDevice(C.dev));
             size_t fr, tot;
@@ -898,12 +982,97 @@ struct Engine {
             const size_t keep = (size_t) env_i("HY41_KEEP_MIB", 300) << 20;
             size_t ns = fr > keep ? (fr - keep) / HALF_EXP : 0;
             ns = ns > NTRANS ? std::min<size_t>(ns - NTRANS, (1 << SLOT_BITS) - NTRANS - 16) / 16 * 16 : 0;
-            if (a.virt && C.c == 0) ns /= 2;
+            if (a.virt) ns /= 2;
             if (a.slots) ns = std::min(ns, (size_t) a.slots / 16 * 16);
             ns = std::min(ns, (size_t) std::max(0, lim - 1) * NE);
             if (lim > 1 && ns < TW * TK) throw std::runtime_error("hy41: no room for experts on the card");
             if (ns > (size_t) (lim - 1) * NE) ns = (size_t) (lim - 1) * NE;
-            C.ns = (int) ns;
+            C.ns = (int) (ns_card[C.c] = ns);
+        }
+        // HY41_KV_HOST: 1 = force sparse l.cache in NUMA-local mapped host RAM; 0 = VRAM only; -1 (auto) = enable when full ctx won't fit in VRAM slots
+#ifdef HY41_K80
+        const int kvh_env = env_i("HY41_KV_HOST", -1);
+#else
+        const int kvh_env = env_i("HY41_KV_HOST", 0);
+#endif
+        if (kvh_env >= 0) {
+            kv_host = (kvh_env != 0);
+        } else if (lim > 1 && !a.virt) {
+            kv_host = false;
+            const size_t kv_vram_slots = (kv_place(K[0], false) + HALF_EXP - 1) / HALF_EXP;
+            const size_t need_min = kv_vram_slots + (a.chunk ? (size_t) lend_slots(K[0], SL) : 0) + TW * TK;
+            if (std::min(ns_card[0], ns_card[1]) < need_min) kv_host = true;
+        }
+        if (kv_host) {
+#ifndef HY41_K80
+            throw std::runtime_error("hy41: HY41_KV_HOST requires a Kepler (HY41_K80 / ARCH=sm_37) build");
+#endif
+            kv_vram = std::min(a.ctx, std::max(0, env_i("HY41_KV_VRAM", 65536)) / KV_STEP * KV_STEP);
+            const size_t sz = kv_host_size();
+            const double th0 = now_s();
+            if (sz > 0) {
+                const size_t need = ((sz + 4095) & ~size_t(4095)) * (size_t) NC;
+                size_t av_kb = 0;
+                if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                    char line[128];
+                    while (std::fgets(line, sizeof line, mf))
+                        if (std::sscanf(line, "MemAvailable: %zu kB", &av_kb) == 1) break;
+                    std::fclose(mf);
+                }
+                const size_t av = av_kb * 1024, reserve = (size_t) 4 << 30;
+                if (av > 0 && av < need + reserve) {
+                    char msg[256];
+                    std::snprintf(msg, sizeof msg,
+                                  "hy41: HY41_KV_HOST needs %.2f GiB RAM (+4 GiB headroom) for ctx=%d, but only %.2f GiB is available (missing %.2f GiB)",
+                                  need / 1073741824.0, a.ctx, av / 1073741824.0, (need + reserve - av) / 1073741824.0);
+                    throw std::runtime_error(msg);
+                }
+            }
+            if (sz > 0) for (Card& C : K) {
+                CK(cudaSetDevice(C.dev));
+                const size_t psz = (sz + 4095) & ~size_t(4095);
+                uint8_t* p = (uint8_t*) mmap(nullptr, psz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) throw std::runtime_error("hy41: mmap failed for host KV cache");
+                madvise(p, psz, MADV_NOHUGEPAGE);
+                madvise(p, psz, MADV_DONTFORK);
+                const int kv_nd_env = env_i("HY41_KV_NODE", -1);
+                const int nd = kv_nd_env >= 0 ? kv_nd_env : pci_node(C.dev);
+                if (nd >= 0 && nd < 63) {
+                    unsigned long mask = 1ul << nd;
+                    syscall(SYS_mbind, p, psz, 1 /* MPOL_PREFERRED */, &mask, 8 * sizeof mask, 0);
+                }
+                const size_t nmb = (psz + (1 << 20) - 1) >> 20;
+                std::atomic<size_t> at{0};
+                std::vector<std::thread> ttouch;
+                auto touch_fn = [&] {
+                    for (size_t i; (i = at++) < nmb;)
+                        for (size_t o = i << 20; o < std::min(psz, (i + 1) << 20); o += 4096) ((volatile uint8_t*) p)[o] = 0;
+                };
+                for (int t = 1; t < 8; ++t) ttouch.emplace_back(touch_fn);
+                touch_fn();
+                for (auto& t : ttouch) t.join();
+                const cudaError_t rerr = cudaHostRegister(p, psz, cudaHostRegisterMapped | cudaHostRegisterPortable);
+                if (rerr != cudaSuccess) {
+                    munmap(p, psz);
+                    throw std::runtime_error(std::string("hy41: cudaHostRegister(host KV): ") + cudaGetErrorString(rerr));
+                }
+                void* dp = nullptr;
+                const cudaError_t derr = cudaHostGetDevicePointer(&dp, p, 0);
+                if (derr != cudaSuccess) {
+                    cudaHostUnregister(p);
+                    munmap(p, psz);
+                    throw std::runtime_error(std::string("hy41: cudaHostGetDevicePointer(host KV): ") + cudaGetErrorString(derr));
+                }
+                C.kv_host_raw = p, C.kv_host_dev = (uint8_t*) dp, C.kv_host_bytes = psz;
+            }
+            const size_t kvs = (kv_place(K[0], false) + HALF_EXP - 1) / HALF_EXP;
+            const int kv_nd = env_i("HY41_KV_NODE", -1) >= 0 ? env_i("HY41_KV_NODE", -1) : pci_node(K[0].dev);
+            std::fprintf(stderr, "hy41: two-tier sparse KV: %d pos in VRAM + %d in Node-%d host RAM (%.2f GiB/card, %.1f s); %zu of %zu GPU slots at full %d ctx\n",
+                         kv_vram, a.ctx - kv_vram, kv_nd, sz / 1073741824.0, now_s() - th0, kvs, ns_card[0], a.ctx);
+        }
+        for (Card& C : K) {
+            CK(cudaSetDevice(C.dev));
+            size_t ns = ns_card[C.c];
             const size_t kv = (kv_place(C, false) + HALF_EXP - 1) / HALF_EXP;
             if (lim > 1 && ns < kv + TW * TK) throw std::runtime_error("hy41: a context of " + std::to_string(a.ctx) + " positions takes " + std::to_string(kv) + " of the " + std::to_string(ns) + " expert slots");
             if (a.chunk && lim > 1) {   // the reading path's buffers beside a full context's rows
@@ -948,6 +1117,9 @@ struct Engine {
     // while no prompt is read. In the page cache it did not stay: every 54 bytes that a new text needs bring 4 KiB, and 100,000 tokens later a quarter of it was gone
     static constexpr int EGB = EDIM / 32 * 18, KLOG = 24;   // bytes a row; rows a block (2^KLOG)
     int keep = env_i("HY41_KEEP", 1);     // 0: not, 1: in the background, 2: before going on (tests)
+    bool keep_all = env_i("HY41_KEEP_ALL", 0) != 0;   // 1: keep all 4 Engram layers (33.2 GiB) in RAM (ideal with NUMA split)
+    int engram_node = env_i("HY41_ENGRAM_NODE", -1);  // >= 0: mbind Engram RAM to this NUMA node (-1: auto non-GPU node on 2-socket)
+    uint64_t keep_rows_target() const { return keep_all ? (uint64_t) EG_OFF[63] + EG_VOC[63] : (uint64_t) EG_OFF[16]; }
     std::vector<uint8_t*> kept;           // its blocks (experts() takes them)
     std::atomic<uint64_t> kept_rows{0};   // the rows that are in them
     std::function<void()> then;           // what else can be made ready while nothing is asked
@@ -961,11 +1133,12 @@ struct Engine {
         int fd = -1;
         size_t off = 0;
         if (kept.empty() || !eg->place(et->data, fd, off)) return;
+        const uint64_t target_rows = keep_rows_target();
         const double t0 = now_s();
         try {
-            for (uint64_t r = 0, n; r < EG_OFF[16]; r += n) {
+            for (uint64_t r = 0, n; r < target_rows; r += n) {
                 while (keep == 1 && (at_work.load() > 0 || now_s() - work_end.load() < 0.5)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                n = std::min<uint64_t>(1 << 14, EG_OFF[16] - r);
+                n = std::min<uint64_t>(1 << 14, target_rows - r);
                 const double t1 = now_s();
                 {
                     std::lock_guard<std::recursive_mutex> g(spare_mu);
@@ -977,8 +1150,10 @@ struct Engine {
                 if (keep == 1 && t2 - wrote.load() < 0.5) std::this_thread::sleep_for(std::chrono::duration<double>(std::min(0.2, 7 * (t2 - t1))));
             }
         } catch (const std::exception&) { return; }   // (the rest comes from the disk)
-        posix_fadvise(fd, off, EG_OFF[16] * EGB, POSIX_FADV_DONTNEED);   // (not in RAM twice)
-        std::fprintf(stderr, "hy41: the Engram table's first layer in RAM (%.1f GiB) after %.0f s\n", EG_OFF[16] * EGB / 1073741824., now_s() - t0);
+        if (!env_i("HY41_KEEP_ENGRAM_CACHE", 0))
+            posix_fadvise(fd, off, target_rows * EGB, POSIX_FADV_DONTNEED);   // (not in RAM twice)
+        std::fprintf(stderr, "hy41: the Engram table's %s in RAM (%.1f GiB) after %.0f s\n",
+                     keep_all ? "4 layers" : "first layer", target_rows * (double) EGB / 1073741824., now_s() - t0);
     }
     void idle_start() {   // after loading
         if (lim > 1 && keep == 2) keep_table();
@@ -998,21 +1173,49 @@ struct Engine {
     // A context of 256k positions takes 3.8 GB a card, a third of the slots for experts. So a conversation gets it as it grows: the rows of all
     // positions have their addresses in the pool's first slots, and a slot leaves the experts only when the conversation reaches it (as engine-m5n)
     static constexpr int KV_STEP = 4096;
-    size_t kv_place(Card& C, bool set) {   // the bytes of a full context
+    bool kv_host = false;   // HY41_KV_HOST: sparse l.cache rows >= kv_vram in Node-1 mapped host RAM, l.pooled + [0..kv_vram) in GPU pool
+    int kv_vram = 0;        // multiple of KV_STEP (4096 = PARK_POS): sparse positions kept in GPU VRAM
+    size_t kv_host_size() const {
+        if (!kv_host || a.ctx <= kv_vram) return 0;
         size_t o = 0;
+        const size_t one = ((size_t) (a.ctx - kv_vram) * KROW * 2 + 255) / 256 * 256;
+        for (int il = 0; il < lim; ++il) if (sparse_layer(il)) o += one;
+        return o;
+    }
+    size_t kv_place(Card& C, bool set) {   // the VRAM pool bytes of a full context
+        size_t o = 0, ho = 0;
         auto at = [&](size_t n) { uint8_t* q = set ? C.pool + o : nullptr; o += (n + 255) / 256 * 256; return (__half*) q; };
+        auto hat = [&](size_t n) { uint8_t* q = set && n ? C.kv_host_dev + ho : nullptr; ho += (n + 255) / 256 * 256; return (__half*) q; };
         for (int il = 0; il < lim; ++il) if (sparse_layer(il)) {
-            __half *r = at((size_t) a.ctx * KROW * 2), *g = at((size_t) (a.ctx / KPOOL + 1) * IXD * 2);
+            const size_t nv = kv_host ? (size_t) kv_vram : (size_t) a.ctx;
+            const size_t nh = kv_host && a.ctx > kv_vram ? (size_t) (a.ctx - kv_vram) : 0;
+            __half *r = nv ? at(nv * KROW * 2) : nullptr;
+            __half *rh = nh ? hat(nh * KROW * 2) : nullptr;
+            __half *g = at((size_t) (a.ctx / KPOOL + 1) * IXD * 2);
             if (!set) continue;
-            C.L[il].cache = r, C.L[il].pooled = g;
-            if (drafts && draft_plane(il) < DL) D_[C.c].L[draft_plane(il)].l.cache = r;
+            C.L[il].cache = r, C.L[il].cache_h = rh, C.L[il].pooled = g;
+            if (drafts && draft_plane(il) < DL) D_[C.c].L[draft_plane(il)].l.cache = r, D_[C.c].L[draft_plane(il)].l.cache_h = rh;
         }
         return o;
     }
     // k_att2 reads rows in fours, those behind a token's own with weight 0: an expert's bits that lay there could be a NaN
     void kv_clear(Card& C, int lo, int hi) {
-        for (int il = 0; il < lim && lo < hi; ++il) if (sparse_layer(il)) CK(cudaMemsetAsync((uint8_t*) C.L[il].cache + (size_t) lo * KROW * 2, 0, (size_t) (hi - lo) * KROW * 2, C.s));
+        if (lo >= hi) return;
+        const int v_hi = kv_host ? std::min(hi, kv_vram) : hi;
+        for (int il = 0; il < lim; ++il) if (sparse_layer(il)) {
+            if (lo < v_hi && C.L[il].cache)
+                CK(cudaMemsetAsync((uint8_t*) C.L[il].cache + (size_t) lo * KROW * 2, 0, (size_t) (v_hi - lo) * KROW * 2, C.s));
+        }
         CK(cudaStreamSynchronize(C.s));
+        if (kv_host && hi > kv_vram && C.kv_host_raw) {
+            const int h_lo = std::max(lo, kv_vram);
+            const size_t bytes = (size_t) (hi - h_lo) * KROW * 2;
+            const size_t off = (size_t) (h_lo - kv_vram) * KROW * 2;
+            for (int il = 0; il < lim; ++il) if (sparse_layer(il) && C.L[il].cache_h) {
+                uint8_t* dst = C.kv_host_raw + ((uint8_t*) C.L[il].cache_h - C.kv_host_dev) + off;
+                std::memset(dst, 0, bytes);
+            }
+        }
     }
     void kv_set(Card& C, int cap) {   // positions below cap in use; the card and its service at rest
         CK(cudaSetDevice(C.dev));
@@ -1028,7 +1231,11 @@ struct Engine {
         }
         std::vector<char> in(C.ns, 0);
         auto rows = [&](const void* p, size_t n) { const size_t lo = (const uint8_t*) p - C.pool; for (size_t s = lo / HALF_EXP; s * HALF_EXP < lo + n && s < (size_t) C.ns; ++s) in[s] = 1; };
-        if (cap) for (int il = 0; il < lim; ++il) if (sparse_layer(il)) rows(C.L[il].cache, (size_t) cap * KROW * 2), rows(C.L[il].pooled, (size_t) (cap / KPOOL + 1) * IXD * 2);
+        if (cap) for (int il = 0; il < lim; ++il) if (sparse_layer(il)) {
+            const int vc = kv_host ? std::min(cap, kv_vram) : cap;
+            if (vc > 0) rows(C.L[il].cache, (size_t) vc * KROW * 2);
+            rows(C.L[il].pooled, (size_t) (cap / KPOOL + 1) * IXD * 2);
+        }
         for (int s = std::max(0, C.ns - C.lent); s < C.ns; ++s) in[s] = 1;
         std::vector<int> out, stay;   // slots that go, slots that stay
         for (int s = 0; s < C.ns; ++s) {
@@ -1517,8 +1724,8 @@ struct Engine {
     int chain = env_i("HY41_CHAIN", 1);   // the attention of up to FT tokens: 1: four launches (hy41_chain_run.cuh), 0: one after the other
     std::mutex one_card;
     void attention(Card& C, int il, int T, int p0) {
-#if !HY41_P5000
-        if (chain && fresh && pairs && T <= FT && Chain::fits(C.L[il], sparse_layer(il))) { attention_chain(C, il, T, p0); return; }
+#if !HY41_P5000 && !HY41_K80
+        if (chain && !kv_host && fresh && pairs && T <= FT && Chain::fits(C.L[il], sparse_layer(il))) { attention_chain(C, il, T, p0); return; }
 #endif
         Layer& l = C.L[il];
         const bool sp = sparse_layer(il);
@@ -1536,11 +1743,11 @@ struct Engine {
         mv(C, b, T); lap(C, 2);
         if (a.virt) cudaStreamQuery(C.s);
         dbg(C, il, "qr", C.qr, T * QLR * 4), dbg(C, il, "kvr", C.kvr, T * KROW * 4), dbg(C, il, "gt", C.gt, T * H * HD * 4);
-        k_mla_prep<<<dim3(T, sp ? 3 : 2), 256, 0, C.s>>>(C.qr, l.qn, C.kvr, l.cn, l.cache, sp ? 0 : RING, C.ik, l.ikn, C.pos, base); lap(C, 3);
+        k_mla_prep<<<dim3(T, sp ? 3 : 2), 256, 0, C.s>>>(C.qr, l.qn, C.kvr, l.cn, l.cache, sp ? 0 : RING, C.ik, l.ikn, C.pos, base, sp ? l.cache_h : nullptr, sp ? kv_vram : 0); lap(C, 3);
         b.add(l.qb, C.qr, QLR, C.q, H * HD);
         if (pick) b.add(l.iqb, C.qr, QLR, C.iq, IXH * IXD);
         mv(C, b, T); lap(C, 4);
-        dbg(C, il, "q", C.q, T * H * HD * 4), dbg(C, il, "cache", l.cache, T * KROW * 2);
+        dbg(C, il, "q", C.q, T * H * HD * 4), dbg(C, il, "cache", l.cache ? l.cache : l.cache_h, T * KROW * 2);
         b.add(l.kb, C.q, H * HD, C.qa, H * KVL, 0, KVL, HD);
         mv(C, b, T); lap(C, 5);
         if (sp) index(C, l, T, p0, groups, pick, base, sel, nsel);
@@ -1548,7 +1755,7 @@ struct Engine {
         const int most = sp ? std::min(p0 + T, MAXSEL) : std::min(p0 + T, SWA), subs = (most + MSUB - 1) / MSUB;
         const int nr = std::max(1, std::min(subs, 224 * MHG / (H * T))), per = (subs + nr - 1) / nr;
         dbg(C, il, "qa", C.qa, T * H * KVL * 4);
-        k_mla_part<<<dim3(nr, H / MHG, T), 256, 0, C.s>>>(C.qa, C.q, base, l.cache, C.pos, sp ? 0 : 1, pick ? sel : nullptr, pick ? nsel : nullptr, H, per, -1, C.opart, C.ml); lap(C, 7);
+        k_mla_part<<<dim3(nr, H / MHG, T), 256, 0, C.s>>>(C.qa, C.q, base, l.cache, C.pos, sp ? 0 : 1, pick ? sel : nullptr, pick ? nsel : nullptr, H, per, -1, C.opart, C.ml, sp ? l.cache_h : nullptr, sp ? kv_vram : 0); lap(C, 7);
         k_mla_comb<<<dim3(H, T, 4), 128, 0, C.s>>>(C.opart, C.ml, l.sink, nr, C.oc, H); lap(C, 8);
         dbg(C, il, "oc", C.oc, T * H * KVL * 4);
         b.add(l.vb, C.oc, H * KVL, C.ao, H * HD, 0, HD, KVL, step ? C.gt : nullptr);
@@ -1559,7 +1766,7 @@ struct Engine {
         mv(C, b, T); lap(C, 11);
         dbg(C, il, "part", C.part, T * N * 4);
     }
-#if !HY41_P5000
+#if !HY41_P5000 && !HY41_K80
     void attention_chain(Card& C, int il, int T, int p0) {
         Layer& l = C.L[il];
         const bool sp = sparse_layer(il);
@@ -1645,7 +1852,7 @@ struct Engine {
         mv(C, b, T); lap(C, 18);
         if (a.virt) cudaStreamQuery(C.s);
     }
-#if !HY41_P5000
+#if !HY41_P5000 && !HY41_K80
     // hy41_turn.cuh's two launches around the experts (HY41_TURN=0: one after the other)
     int turn = env_i("HY41_TURN", 1);
     bool turned(const Card& C, int il, int T) const { return turn && fresh && step && pairs && il && T <= FT && Turns::fits(C.L[il]); }
