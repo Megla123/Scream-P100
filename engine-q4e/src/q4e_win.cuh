@@ -436,8 +436,8 @@ __global__ void __launch_bounds__(WPB * 32) k_router(const float* __restrict__ W
 
 // the router for the windows of TG + 1 .. TS tokens (6 Dec): k_bf32<1, TT>'s sums (x in chunks of 512: TT x 8 KB does not fit) and,
 // in the block that finishes last, k_router's picks (k_route3's): one launch instead of two, the same bits. Blocks of 8 warps, a row
-// a warp
-template <int TT>
+// a warp. B16: W holds BF16 rows (the same values and sums, half the bytes)
+template <int TT, bool B16 = false>
 __global__ void __launch_bounds__(256) k_routerP(const float* __restrict__ W, const float* __restrict__ X, int ldx, float* Y, int ldy, int M,
                                                  unsigned* cnt, int* __restrict__ sel, float* __restrict__ wsel) {
     constexpr int KK = 2048;
@@ -457,9 +457,15 @@ __global__ void __launch_bounds__(256) k_routerP(const float* __restrict__ W, co
         }
         __syncthreads();
         float4 wv[4];
-        const float4* w = (const float4*) (W + (size_t) r * KK + c0);
+        if constexpr (B16) {
+            const uint2* wb = (const uint2*) W + (size_t) r * (KK / 4) + (c0 >> 2);
 #pragma unroll
-        for (int u = 0; u < 4; ++u) wv[u] = __ldg(w + 32 * u + lane);
+            for (int u = 0; u < 4; ++u) wv[u] = bf4(__ldg(wb + 32 * u + lane));
+        } else {
+            const float4* w = (const float4*) (W + (size_t) r * KK + c0);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) wv[u] = __ldg(w + 32 * u + lane);
+        }
 #pragma unroll
         for (int t = 0; t < TT; ++t) {
             float4 x0[4];
