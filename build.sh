@@ -45,12 +45,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 V32=0
 V4X=0
 P5000=0
+K80=0
 case "${1:-}" in
   --32g) V32=1 ;;
   --4x) V4X=1 ;;
   --p5000) P5000=1 ;;
+  --k80) K80=1 ;;
   "") ;;
-  *) echo "build.sh: unknown option $1 (--32g, --4x or --p5000)" >&2; exit 1 ;;
+  *) echo "build.sh: unknown option $1 (--32g, --4x, --p5000 or --k80)" >&2; exit 1 ;;
 esac
 if [ "$V32" = 1 ] && [ "$P5000" = 1 ]; then
   echo "build.sh: --32g and --p5000 are separate builds (the low-RAM engine's patches are the P100's)" >&2
@@ -67,7 +69,8 @@ if [ "$V4X" = 1 ] && [ "$MODEL" != fnx ]; then
 fi
 ARCH=60
 [ "$P5000" = 1 ] && ARCH=61
-if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$P5000" = 1 ] && [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35-p5000}; elif [ "$P5000" = 1 ]; then B=${B:-$HERE/build-p5000}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
+[ "$K80" = 1 ] && ARCH=37
+if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$K80" = 1 ] && [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35-k80}; elif [ "$K80" = 1 ]; then B=${B:-$HERE/build-k80}; elif [ "$P5000" = 1 ] && [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35-p5000}; elif [ "$P5000" = 1 ]; then B=${B:-$HERE/build-p5000}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
 CARDS=2
 if [ "$V4X" = 1 ]; then B=${B_4X:-$HERE/build-4x}; CARDS=4; fi   # the 4-card proof of concept
 JOBS=${JOBS:-8}
@@ -85,7 +88,7 @@ case $FF4X in 32|64) ;; *) die "FF4X=$FF4X: 64 (192/192/128/128 columns) or 32 (
 
 # --- toolchain
 . "$HERE/scripts/toolchain.sh"
-pick_toolchain
+ARCH="sm_$ARCH" pick_toolchain
 say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/null || echo '?') ($HOSTCXX), $(cmake --version | head -1)"
 cuda_flags=${CUDAFLAGS:-}
 probe_split_flags "$cuda_flags" || die "CUDAFLAGS is not a valid flag string (unbalanced quote)"

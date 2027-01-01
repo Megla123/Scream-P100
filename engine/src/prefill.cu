@@ -693,6 +693,7 @@ void pf_sgemm32(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x,
 }
 // out = W . xh for a split-layout Q8_0 matrix, xh: C rows of cols as f16 already in p.xh
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
+#if FNX_ARCH == 61 || FNX_ARCH < 53
 #if FNX_ARCH == 61
     if (p5d::dense_dp4a_on()) {
         if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
@@ -710,6 +711,7 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
             return;
         }
     }
+#endif
     // X (p.xh, C rows of cols) to f32 in p.xf; p.xf is free here (the embeddings' copy is spent, the draft's input is
     // written right before its own products) and holds pf_c_ * D floats, more than C rows of N
     k_f16_f32_flat<<<grid_for((size_t) C * cols), 256, 0, s>>>(p.xh, (size_t) C * cols, p.xf);
@@ -728,7 +730,7 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
 }
 // the same from x (f32, C rows of cols), converted into p.xh first
 void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
-#if FNX_ARCH == 61
+#if FNX_ARCH == 61 || FNX_ARCH < 53
     pf_sgemm32(p, w, rows, cols, x, C, out, ldo, s);
 #else
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
@@ -737,6 +739,7 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
 }
 // the shared expert's down product (out = sh_down . shh for C rows), f16 X in p.shh
 void pf_shared_down(Engine::Pf& p, const Q8S& w, int ffs, int C, float* out, cudaStream_t s) {
+#if FNX_ARCH == 61 || FNX_ARCH < 53
 #if FNX_ARCH == 61
     if (p5d::dense_dp4a_on()) {
         if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
@@ -754,6 +757,7 @@ void pf_shared_down(Engine::Pf& p, const Q8S& w, int ffs, int C, float* out, cud
             return;
         }
     }
+#endif
     k_f16_f32_flat<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shh, (size_t) C * ffs, p.xf);
     pf_sgemm32(p, w, N, ffs, p.xf, C, out, N, s);
 #else
@@ -782,6 +786,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     static const bool prep4 = env_flag("FNX_PF_PREP");   // prep_patch.py
     if (prep4) k_hcb_prep4<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
     else k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
+#if FNX_ARCH == 61 || FNX_ARCH < 53
 #if FNX_ARCH == 61
     if (p5d::dense_on() || p5d::dense_dp4a_on()) {
         // direct Q8_0 tiles (p5000_dense.cuh): p.xh is f16, p.lo16 is f16, no staging; each product falls back to
@@ -806,8 +811,10 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
             pf_sgemm(p, wf, D, LR, p.xf, C, p.up32, D);
         }
         ckc(cudaGetLastError(), "p5000 dense hc_read");
-    } else {
-        // f32 down and up products (sm_61): X in p.xf (pf_c_ * D floats), the weights in p.wh as floats
+    } else
+#endif
+    {
+        // f32 down and up products (sm_61 / sm_37): X in p.xf (pf_c_ * D floats), the weights in p.wh as floats
         float* wf = reinterpret_cast<float*>(p.wh);
         k_f16_f32_flat<<<grid_for((size_t) C * D), 256, 0, s>>>(p.xh, (size_t) C * D, p.xf);
         k_q8s_f32<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, wf);
@@ -1153,9 +1160,9 @@ void Engine::prefill_alloc() {
         ckb(cublasSetStream(p->blas, b.st), "stream");
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         p->f16acc = env_flag("FNX_PF_F16ACC");
-#if FNX_ARCH == 61
-        if (p->f16acc)   // GP104's half2 runs at 1/64 of its f32 rate: the f16-accumulating dense path is the P100's
-            std::fprintf(stderr, "fnx: FNX_PF_F16ACC ignored on sm_61 (FP16 at 1/64 of FP32): the dense prompt products run in f32\n");
+#if FNX_ARCH == 61 || FNX_ARCH < 53
+        if (p->f16acc)   // GP104 and pre-sm_53 cards have no native fast FP16: the dense prompt products run in f32
+            std::fprintf(stderr, "fnx: FNX_PF_F16ACC ignored on sm_%d (no native fast FP16): the dense prompt products run in f32\n", FNX_ARCH);
         p->f16acc = false;
 #endif
         const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;

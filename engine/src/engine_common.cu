@@ -4,6 +4,9 @@
 #include "p100_over.hpp"
 
 #include <cuda_runtime.h>
+#if CUDART_VERSION < 12000
+#define cudaGraphInstantiate(e, g, f) cudaGraphInstantiateWithFlags(e, g, f)
+#endif
 #include <cuda_profiler_api.h>
 
 #include <sched.h>
@@ -58,8 +61,14 @@ constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
 
 void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key) {
     if (s.exec) {
+#if CUDART_VERSION < 12000
+        cudaGraphNode_t err_node = nullptr;
+        cudaGraphExecUpdateResult res{};
+        if (cudaGraphExecUpdate(s.exec, g, &err_node, &res) == cudaSuccess && res == cudaGraphExecUpdateSuccess) {
+#else
         cudaGraphExecUpdateResultInfo info{};
         if (cudaGraphExecUpdate(s.exec, g, &info) == cudaSuccess) {
+#endif
             s.key = key;
             ck(cudaGraphDestroy(g), "graph destroy");
             return;
@@ -397,15 +406,26 @@ void Engine::warm_graphs() {
         for (LaneDev& D : b->lanes)
             if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
     }
-    std::fprintf(stderr, "fnx: warm: verify windows ...\n");
-    for (int T = 1; T <= MAXT; ++T) {
+    const int warm_max = (int) std::min<long long>(
+        MAXT, std::max<long long>(1, env_int("FNX_WARM_MAXT", FNX_ARCH < 50 ? 5 : MAXT)));
+    std::fprintf(stderr, "fnx: warm: verify windows (1..%d) ...\n", warm_max);
+    for (int T = 1; T <= warm_max; ++T) {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
-        if (T == 1 || T == MAXT) std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
+        if (T == 1 || T == warm_max) {
+#if FNX_ARCH < 50
+            size_t fr = 0, tot = 0;
+            cudaSetDevice(cb_[0]->dev);
+            cudaMemGetInfo(&fr, &tot);
+            std::fprintf(stderr, "fnx: warm: verify %d rows done (%zu MiB free on card 0)\n", T, fr >> 20);
+#else
+            std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
+#endif
+        }
     }
     vram_step("ogrevanje: okna");
     if (mtp_)
-        for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
+        for (int T = 1; T <= warm_max; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
     vram_step("ogrevanje: ugibanje");
     // one lane (--batch 1): its windows are verify()'s, warmed above; step() and the batched windows serve BGEN only, and their graphs held 166 MiB a card
     const bool batched = lanes.size() > 1;
@@ -1012,7 +1032,30 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         each(download);
     } else {
         const std::vector<int> key = graph_key({cur_});
+        static unsigned long long win_graph_tick = 0;
+        static unsigned long long win_graph_used[MAXT + 1] = {};
+        static const int win_graph_cap = (int) env_int("FNX_WIN_GRAPH_CAP", FNX_ARCH < 50 ? 6 : 0);
         if (cb_[0]->win_graphs[T].key != key || !cb_[0]->win_graphs[T].exec) {   // capturing queues no work
+            if (win_graph_cap > 0 && !cb_[0]->win_graphs[T].exec) {
+                for (;;) {
+                    int live = 0, victim = 0;
+                    unsigned long long oldest = ~0ull;
+                    for (int k = 1; k <= MAXT; ++k) {
+                        if (k == T || !cb_[0]->win_graphs[k].exec) continue;
+                        ++live;
+                        if (win_graph_used[k] < oldest) oldest = win_graph_used[k], victim = k;
+                    }
+                    if (live < win_graph_cap || !victim) break;
+                    each([&](int, CardBuf& b, const CardW&) {
+                        if (b.win_graphs[victim].exec) {
+                            ck(cudaGraphExecDestroy(b.win_graphs[victim].exec), "graph exec evict");
+                            b.win_graphs[victim].exec = nullptr;
+                            b.win_graphs[victim].key.clear();
+                        }
+                    });
+                    win_graph_used[victim] = 0;
+                }
+            }
             const auto tc = std::chrono::steady_clock::now();
             each([&](int, CardBuf& b, const CardW&) {
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
@@ -1026,6 +1069,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             ++cap_stat[2].n;
             cap_stat[2].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         }
+        win_graph_used[T] = ++win_graph_tick;
         // FNX_NVPROF_WIN=K: nvprof's trace (--profile-from-start off) of the process's windows K .. K + FNX_NVPROF_WINS - 1
         static const long nvw0 = env_int("FNX_NVPROF_WIN", 0), nvwn = env_int("FNX_NVPROF_WINS", 40);
         static long nvw_no = 0;

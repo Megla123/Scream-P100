@@ -194,6 +194,9 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
 // dimensions, so a tile's K and V stay in shared memory and nothing else does: an SM holds two blocks, not one. Lane l of a warp: row bit l >> 4,
 // position group (l >> 2) & 3, dimension part l & 3. The parts' sums meet by a shuffle, then the groups' softmax by another.
 constexpr size_t AP_SMEM60 = sizeof(__half) * (16 * AP_LD + APC * AP_LD);
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+template <bool F32_MATH = false>
+#endif
 __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict__ qg, const __half* __restrict__ kc,
                                                         const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
                                                         const int* __restrict__ cells, const int* __restrict__ n_cells, int card,
@@ -263,6 +266,34 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
         float sc = 0.f;
         if (live) {
             float s[8];
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+            if constexpr (F32_MATH) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s[i] = 0.f;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const uint4 q = qu[u];
+                    const float2 q0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
+                    const float2 q1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
+                    const float2 q2 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
+                    const float2 q3 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint4 k = *reinterpret_cast<const uint4*>(kv + (grp * 8 + i) * AP_LD + dp * 64 + u * 8);
+                        const float2 k0 = __half22float2(*reinterpret_cast<const half2*>(&k.x));
+                        const float2 k1 = __half22float2(*reinterpret_cast<const half2*>(&k.y));
+                        const float2 k2 = __half22float2(*reinterpret_cast<const half2*>(&k.z));
+                        const float2 k3 = __half22float2(*reinterpret_cast<const half2*>(&k.w));
+                        float acc = s[i];
+                        acc = fmaf(q0.x, k0.x, acc); acc = fmaf(q0.y, k0.y, acc);
+                        acc = fmaf(q1.x, k1.x, acc); acc = fmaf(q1.y, k1.y, acc);
+                        acc = fmaf(q2.x, k2.x, acc); acc = fmaf(q2.y, k2.y, acc);
+                        acc = fmaf(q3.x, k3.x, acc); acc = fmaf(q3.y, k3.y, acc);
+                        s[i] = acc;
+                    }
+                }
+            } else {
+#endif
             half2 h[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -291,6 +322,9 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
                     }
                 }
             }
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+            }
+#endif
             float mx = -INFINITY;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -319,6 +353,35 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
         __syncthreads();
         if (c0 + APC < ctx) gather(kc, c0 + APC, min(APC, ctx - c0 - APC), kr);
         if (live) {
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+            if constexpr (F32_MATH) {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    float ax0 = 0.f, ax1 = 0.f, ay0 = 0.f, ay1 = 0.f, az0 = 0.f, az1 = 0.f, aw0 = 0.f, aw1 = 0.f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float p = pr[i];
+                        const uint4 v = *reinterpret_cast<const uint4*>(kv + (grp * 8 + i) * AP_LD + dp * 64 + u * 8);
+                        const float2 vx = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+                        const float2 vy = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+                        const float2 vz = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+                        const float2 vw = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+                        ax0 = fmaf(p, vx.x, ax0); ax1 = fmaf(p, vx.y, ax1);
+                        ay0 = fmaf(p, vy.x, ay0); ay1 = fmaf(p, vy.y, ay1);
+                        az0 = fmaf(p, vz.x, az0); az1 = fmaf(p, vz.y, az1);
+                        aw0 = fmaf(p, vw.x, aw0); aw1 = fmaf(p, vw.y, aw1);
+                    }
+                    o[u * 8] = fmaf(o[u * 8], sc, ax0);
+                    o[u * 8 + 1] = fmaf(o[u * 8 + 1], sc, ax1);
+                    o[u * 8 + 2] = fmaf(o[u * 8 + 2], sc, ay0);
+                    o[u * 8 + 3] = fmaf(o[u * 8 + 3], sc, ay1);
+                    o[u * 8 + 4] = fmaf(o[u * 8 + 4], sc, az0);
+                    o[u * 8 + 5] = fmaf(o[u * 8 + 5], sc, az1);
+                    o[u * 8 + 6] = fmaf(o[u * 8 + 6], sc, aw0);
+                    o[u * 8 + 7] = fmaf(o[u * 8 + 7], sc, aw1);
+                }
+            } else {
+#endif
             half2 pd[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -347,6 +410,9 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
                 o[u * 8 + 6] = fmaf(o[u * 8 + 6], sc, fw.x);
                 o[u * 8 + 7] = fmaf(o[u * 8 + 7], sc, fw.y);
             }
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+            }
+#endif
         }
     }
     __syncthreads();

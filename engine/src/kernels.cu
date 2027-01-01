@@ -1758,6 +1758,22 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
     k_pf_attn<<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
                                                                          reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
                                                                          card, C, r0, part);
+#elif defined(FNX_ARCH) && FNX_ARCH < 50
+    static const bool k80_f32 = env_int("FNX_K80_PF_ATTN_F32", 0) != 0;
+    if (k80_f32) {
+        static bool traced = false;
+        if (!traced && env_int("FNX_K80_TRACE", 0)) {
+            traced = true;
+            std::fprintf(stderr, "[fnx-k80] pf_attn_f32: native FP32 prompt attention active\n");
+        }
+        k_pf_attn<true><<<dim3(T, NKVH), AP_THREADS, AP_SMEM60, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
+                                                                                     reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
+                                                                                     card, C, r0, part);
+    } else {
+        k_pf_attn<false><<<dim3(T, NKVH), AP_THREADS, AP_SMEM60, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
+                                                                                      reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
+                                                                                      card, C, r0, part);
+    }
 #else
     k_pf_attn<<<dim3(T, NKVH), AP_THREADS, AP_SMEM60, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
                                                                            reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,

@@ -653,7 +653,11 @@ void cpu_loop(CpuCard* c) {
             if (c->gcopy) {
                 ghd[0] = nr, ghd[1] = (int) s;
                 cudaMemcpyAsync(c->gstage_d, c->gstage_h, CPU_HDR + (size_t) nr * 2 * c->ffs * sizeof(float), cudaMemcpyHostToDevice, c->cs);
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+                cudaMemcpyAsync(&c->d->gflag, &ghd[1], sizeof(unsigned), cudaMemcpyHostToDevice, c->cs);
+#else
                 cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &c->d->gflag, s, 0);
+#endif
             } else {   // the card fetches them (k_cpu_gpull): the count and the rows' sum, then the list's number
                 unsigned gsum = 0;
                 const uint32_t* gw = reinterpret_cast<const uint32_t*>(c->gstage_h + CPU_HDR);
@@ -702,7 +706,11 @@ void cpu_loop(CpuCard* c) {
         const auto t1 = std::chrono::steady_clock::now();
         if (probe) c->st.dnp_cpu_ns[T].fetch_add((unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count(), std::memory_order_relaxed);
         cudaMemcpyAsync(c->stage_d, c->stage_h, CPU_HDR + (size_t) nr * N * sizeof(float), cudaMemcpyHostToDevice, c->cs);
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+        cudaMemcpyAsync(&c->d->flag, &hd[1], sizeof(unsigned), cudaMemcpyHostToDevice, c->cs);
+#else
         cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &c->d->flag, s, 0);
+#endif
         const auto t2 = std::chrono::steady_clock::now();
         const unsigned long long nw = (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
         CpuStat& st = c->st;

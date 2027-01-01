@@ -10,6 +10,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if CUDART_VERSION < 12000
+#define cudaGraphInstantiate(e, g, f) cudaGraphInstantiateWithFlags(e, g, f)
+#endif
 
 #include <algorithm>
 #include <chrono>

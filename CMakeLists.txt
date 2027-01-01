@@ -33,8 +33,8 @@ if(NOT STRATA_GGML_DIR OR NOT EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/vecd
   message(FATAL_ERROR "-DSTRATA_GGML_DIR=<llama.cpp checkout at 3cf03257f219afbe7334045ff7c6a06ac68c627d> is required "
                       "(build.sh fetches it); got '${STRATA_GGML_DIR}'")
 endif()
-if(NOT STRATA_SPLIT_ARCH STREQUAL "60" AND NOT STRATA_SPLIT_ARCH STREQUAL "61")
-  message(WARNING "STRATA_SPLIT_ARCH=${STRATA_SPLIT_ARCH}: this release has been built and run for sm_60 (Tesla P100) and sm_61 (Quadro P5000)")
+if(NOT STRATA_SPLIT_ARCH STREQUAL "60" AND NOT STRATA_SPLIT_ARCH STREQUAL "61" AND NOT STRATA_SPLIT_ARCH STREQUAL "37")
+  message(WARNING "STRATA_SPLIT_ARCH=${STRATA_SPLIT_ARCH}: this release has been built and run for sm_60 (Tesla P100), sm_61 (Quadro P5000), and sm_37 (Tesla K80)")
 endif()
 
 if(STRATA_BUILD_TESTS)
