@@ -158,6 +158,17 @@ void check_cards() {
         (void) FNX_ARCH;
 #else
         require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_ARCH);
+        if (env_int("FNX_K80_YIELD", 0) != 0) {
+            cudaSetDevice(dev);
+            const cudaError_t yerr = cudaSetDeviceFlags(cudaDeviceScheduleYield);
+            if (yerr != cudaSuccess) {
+                cudaGetLastError();
+                if (dev == 0 && env_int("FNX_K80_TRACE", 0))
+                    std::fprintf(stderr, "[fnx-k80] yield: cudaSetDeviceFlags failed (%s)\n", cudaGetErrorString(yerr));
+            } else if (dev == 0 && env_int("FNX_K80_TRACE", 0)) {
+                std::fprintf(stderr, "[fnx-k80] yield: cudaDeviceScheduleYield enabled\n");
+            }
+        }
 #endif
 #if FNX_HOSTRING
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
@@ -249,6 +260,16 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
     void* m = mmap(nullptr, t.nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) throw std::runtime_error("fnx: RAM for " + t.name + ": " + std::strerror(errno));
     madvise(m, t.nbytes, MADV_NOHUGEPAGE);   // loaded last, into RAM the pinned experts have fragmented: huge pages took 309 s of compaction instead of 55 s
+    if (const char* ple_node_s = std::getenv("FNX_NUMA_PLE"); ple_node_s && *ple_node_s) {
+        const int ple_node = std::atoi(ple_node_s);
+        if (ple_node >= 0 && ple_node < 63) {
+            unsigned long mask = 1ul << ple_node;
+            long rc = syscall(SYS_mbind, m, t.nbytes, 2 /* MPOL_BIND */, &mask, 8 * sizeof mask, 0);
+            if (rc != 0) rc = syscall(SYS_mbind, m, t.nbytes, 1 /* MPOL_PREFERRED */, &mask, 8 * sizeof mask, 0);
+            std::fprintf(stderr, "fnx: FNX_NUMA_PLE=%d: %s (%zu MiB) %s\n", ple_node, t.name.c_str(), (size_t) (t.nbytes >> 20),
+                         rc == 0 ? "bound to NUMA node" : std::strerror(errno));
+        }
+    }
     // the file's pages go as soon as they are copied: the copy and its page cache together filled RAM, and reclaim then sent the new copy to swap until swap was full
     const int fd = ::open(g.shard_path(t.shard).c_str(), O_RDONLY);
     const bool at_offset = g.shard_base(t.shard) + t.offset == t.data;

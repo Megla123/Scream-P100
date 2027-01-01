@@ -34,6 +34,8 @@ struct DmaCard {
     cudaStream_t cs2 = nullptr;
     DmaDev* d = nullptr;
     cudaStream_t cs = nullptr;
+    unsigned* h_seq = nullptr;   // Kepler (FNX_ARCH < 50): copy-engine flag staging (0 SMs)
+    unsigned h_seq_i = 0;
     std::thread th;
     std::atomic<bool> stop{false};
     // FNX_PF_REFILL=1: the prompt path's slots after a read, filled between the lists a few experts at a time, on a stream of their own
@@ -205,6 +207,15 @@ void dma_fill_step(DmaCard* c) {
         cudaMemcpyAsync(f.dst_dn, f.src_dn, f.dn_bytes, cudaMemcpyHostToDevice, c->fs);
     }
 }
+static inline void dma_write_flag(DmaCard* c, cudaStream_t s, unsigned* dst, unsigned val) {
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+    unsigned* slot = &c->h_seq[(c->h_seq_i++) & 4095];
+    *slot = val;
+    cudaMemcpyAsync(dst, slot, sizeof(unsigned), cudaMemcpyHostToDevice, s);
+#else
+    cuStreamWriteValue32((CUstream) s, (CUdeviceptr) dst, val, 0);
+#endif
+}
 // the card's copier: spins while lists come (decode), sleeps 100 us between looks after 20 ms without one
 void dma_loop(DmaCard* c) {
     cudaSetDevice(c->dev);
@@ -221,9 +232,13 @@ void dma_loop(DmaCard* c) {
                 DmaEnt e2[DMA_MAX];
                 for (int k = 0; k < n2; ++k) e2[k] = c->box2->ent[k];
                 for (int k = 0; k < n2; ++k) cudaMemcpyAsync(e2[k].dst_gu, e2[k].src_gu, gb2, cudaMemcpyHostToDevice, c->cs2);   // gate|up first
-                cuStreamWriteValue32((CUstream) c->cs2, (CUdeviceptr) &reinterpret_cast<DmaDev*>(c->d)->flag2_gu, s2, 0);
+                dma_write_flag(c, c->cs2, &reinterpret_cast<DmaDev*>(c->d)->flag2_gu, s2);
                 for (int k = 0; k < n2; ++k) cudaMemcpyAsync(e2[k].dst_dn, e2[k].src_dn, db2, cudaMemcpyHostToDevice, c->cs2);
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+                dma_write_flag(c, c->cs2, &reinterpret_cast<DmaDev*>(c->d)->flag2, s2);
+#else
                 cuStreamWriteValue32((CUstream) c->cs2, (CUdeviceptr) &reinterpret_cast<DmaDev*>(c->d)->flag2, s2, 0);
+#endif
                 last2 = s2;
                 idle_since = std::chrono::steady_clock::now();
                 continue;
@@ -244,14 +259,18 @@ void dma_loop(DmaCard* c) {
         DmaDev* dd = reinterpret_cast<DmaDev*>(c->d);
         for (int k = 0; k < n; ++k) {   // gate|up first, each part's landing in gu_done[k] (split 2)
             cudaMemcpyAsync(e[k].dst_gu, e[k].src_gu, gb, cudaMemcpyHostToDevice, c->cs);
-            cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &dd->gu_done[k], s, 0);
+            dma_write_flag(c, c->cs, &dd->gu_done[k], s);
         }
-        cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &dd->flag_gu, s, 0);
+        dma_write_flag(c, c->cs, &dd->flag_gu, s);
         for (int k = 0; k < n; ++k) {
             cudaMemcpyAsync(e[k].dst_dn, e[k].src_dn, db, cudaMemcpyHostToDevice, c->cs);
-            cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &dd->dn_done[k], s, 0);
+            dma_write_flag(c, c->cs, &dd->dn_done[k], s);
         }
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+        dma_write_flag(c, c->cs, &reinterpret_cast<DmaDev*>(c->d)->flag, s);
+#else
         cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &reinterpret_cast<DmaDev*>(c->d)->flag, s, 0);
+#endif
         last = s;
         idle_since = std::chrono::steady_clock::now();
     }
@@ -281,6 +300,12 @@ void* p100_dma_start(int dev) {
     std::memset((void*) c->box2, 0, sizeof(DmaBox));
     if (cudaStreamCreateWithFlags(&c->fs, cudaStreamNonBlocking) != cudaSuccess)
         throw std::runtime_error(std::string("FNX_PF_REFILL: ") + cudaGetErrorString(cudaGetLastError()));
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+    if (cudaHostAlloc((void**) &c->h_seq, 4096 * sizeof(unsigned), cudaHostAllocPortable) != cudaSuccess) {
+        cudaStreamDestroy(c->fs);
+        throw std::runtime_error(std::string("FNX_K80_DMA_SEQ: ") + cudaGetErrorString(cudaGetLastError()));
+    }
+#endif
     for (auto& l : c->landed) l.store(0);
     c->th = std::thread(dma_loop, c);
     return c;
@@ -298,6 +323,9 @@ void p100_dma_stop(void* h) {
     cudaStreamDestroy(c->fs);
     cudaStreamSynchronize(c->cs2);
     cudaStreamDestroy(c->cs2);
+#if defined(FNX_ARCH) && FNX_ARCH < 50
+    if (c->h_seq) cudaFreeHost((void*) c->h_seq);
+#endif
     cudaFreeHost((void*) c->box2);
     cudaFree(c->d);
     cudaFreeHost((void*) c->box);

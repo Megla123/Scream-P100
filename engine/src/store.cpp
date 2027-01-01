@@ -1,11 +1,15 @@
 #include "store.hpp"
 
-#if FNX_HIP
-// The lab's shared model memory is CUDA's virtual memory API with file descriptors; the HIP build has no holder process (the
-// launcher never uses one: the engine loads its own weights), so these refuse.
+#if FNX_HIP || (defined(CUDART_VERSION) && CUDART_VERSION < 12010)
+// The lab's shared model memory is CUDA 12.1+'s virtual memory API with file descriptors; HIP and CUDA 11.8 (Kepler)
+// have no holder process (the launcher never uses one: the engine loads its own weights), so these refuse.
 #include <stdexcept>
 namespace fnx {
+#if FNX_HIP
 static void no_store() { throw std::runtime_error("store: the shared model memory (holder / worker) is not built on HIP"); }
+#else
+static void no_store() { throw std::runtime_error("store: the shared model memory (holder / worker) requires CUDA 12.1+"); }
+#endif
 void Store::reserve(int, size_t) { no_store(); }
 void* Store::take(int, size_t) { no_store(); return nullptr; }
 void* Store::dev(int, size_t) { no_store(); return nullptr; }
