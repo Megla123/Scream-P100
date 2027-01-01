@@ -792,6 +792,7 @@ struct Card {
     int n_ctab = 0;
     SnapCopy *d_gtab = nullptr, *d_gtab1 = nullptr, *d_ctabl = nullptr;   // the same with the recurrence's log: k_gdn_replay's entries (S), k_commit's (the others)
     int n_gtab = 0, n_ctabl = 0;
+    bool compact_snaps = false;     // snapS holds S0 + log only (single-slot log-only GDN)
     unsigned long long* g_xw = nullptr;   // k_w_gdn_s's exchange words and its blocks' counts (nullptr: the card has too few SMs for it)
     unsigned* g_xn = nullptr;
     cudaGraphExec_t wexec = nullptr, wexec_t[TS + 1] = {};   // T <= TMAX; exactly T (1..TS)
@@ -1138,6 +1139,38 @@ __half* hmapped(size_t n) {
 
 std::string blk(int il, const char* name) { return "blk." + std::to_string(il) + "." + name; }
 
+// name in a comma-separated switch list (bare NAME, or NAME@A-B covering T)
+inline bool sw_has(const char* env, const char* what, int T) {
+    if (!env || !*env) return false;
+    const std::string v(env);
+    const size_t n = std::strlen(what);
+    for (size_t i = 0; i < v.size();) {
+        const size_t j = std::min(v.find(',', i), v.size());
+        if (j - i >= n && v.compare(i, n, what) == 0) {
+            int a = 0, b = 0;
+            if (j - i == n) return true;
+            if (v[i + n] == '@' && std::sscanf(v.c_str() + i + n + 1, "%d-%d", &a, &b) == 2 && T >= a && T <= b) return true;
+        }
+        i = j + 1;
+    }
+    return false;
+}
+// single-slot log-only GDN (Q4E_ON=gdns for every T = 1..TMAX, without Q4E_OFF=gdn/gdnlog): k_w_gdn_s<T, true> and k_w_rec
+// only use S0 + (TMAX - 1) * GS_LG in snapS (Q4E_COMPACT_SNAPS=0 keeps full per-token snapshots)
+inline bool compact_snaps_ok(int dev) {
+    if (TS < TMAX) return false;
+    if (const char* e = std::getenv("Q4E_COMPACT_SNAPS"); e && *e && std::atoi(e) == 0) return false;
+    if (KV_SLOTS > 1 || std::getenv("Q4E_MULTI") || std::getenv("Q4E_SWEEP")) return false;
+    int sms = 0;
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    if (sms < GS_BLOCKS) return false;
+    const char* on_e = std::getenv("Q4E_ON");
+    const char* off_e = std::getenv("Q4E_OFF");
+    for (int T = 1; T <= TMAX; ++T)
+        if (!sw_has(on_e, "gdns", T) || sw_has(off_e, "gdn", T) || sw_has(off_e, "gdnlog", T)) return false;
+    return true;
+}
+
 // one layer's weights for card k (il = NL: the MTP layer, blk.40)
 void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<int>& vh, const std::vector<int>& kh) {
     const int c = k.c;
@@ -1188,11 +1221,15 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         L.ssm_out = mat(so, take_cols(so, cr), 16 * HS);
         L.conv_st = dalloc((size_t) 3 * (2 * 8 * HS + 16 * HS));
         L.S = dalloc((size_t) 16 * HS * HS + (size_t) (TMAX - 1) * GS_LG);   // (Q4E_ON=rec: the state goes from one of S and snapS to the other, the log lies behind the one it starts from)
+        if (k.compact_snaps) {
+            L.snapS = dalloc((size_t) 16 * HS * HS + (size_t) (TMAX - 1) * GS_LG);
+        } else {
 #ifdef Q4E_TITAN
-        L.snapS = dalloc((size_t) (titan_snap_t() - 1) * 16 * HS * HS);   // Q4E_SNAP_T
+            L.snapS = dalloc((size_t) (titan_snap_t() - 1) * 16 * HS * HS);   // Q4E_SNAP_T
 #else
-        L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
+            L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
 #endif
+        }
         L.snapC = dalloc((size_t) (TMAX - 1) * 3 * 4096);
     } else {
         const GTensor& wq = g.t(blk(il, "attn_q.weight"));   // [q | gate] a head: 512 rows
@@ -1293,15 +1330,28 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
                 std::fprintf(stderr, "q4e: Q4E_ON=rbf: the router is not BF16 exactly, F32 kept\n");
         }
         const GTensor& sg = g.t(blk(il, "ffn_gate_shexp.weight"));
-        L.sh_gate = mat(sg, take_rows(sg, {{c * FFH, FFH}}), N);
         const GTensor& su = g.t(blk(il, "ffn_up_shexp.weight"));
-        L.sh_up = mat(su, take_rows(su, {{c * FFH, FFH}}), N);
         const GTensor& sd = g.t(blk(il, "ffn_down_shexp.weight"));
         L.sh_down = mat(sd, take_cols(sd, {{c * FFH, FFH}}), FFH);
         {
             std::vector<uint8_t> gu = take_rows(sg, {{c * FFH, FFH}}), ub = take_rows(su, {{c * FFH, FFH}});
             gu.insert(gu.end(), ub.begin(), ub.end());
             L.sh_gu = mat(sg, gu, N);
+        }
+        // sh_gate and sh_up are views into sh_gu (like idx_q / idx_k into idx_qk)
+        if (sg.type == su.type && sg.ne[0] == N && su.ne[0] == N && L.sh_gu.nrows == 2 * FFH) {
+            L.sh_gate = L.sh_gu;
+            L.sh_gate.nrows = FFH;
+            L.sh_up = L.sh_gu;
+            L.sh_up.nrows = FFH;
+            if (L.sh_gu.q8) {
+                L.sh_up.q8 = L.sh_gu.q8 + (size_t) FFH * N;
+                L.sh_up.q8d = L.sh_gu.q8d + (size_t) FFH * (N / 32);
+            }
+            if (L.sh_gu.d) L.sh_up.d = L.sh_gu.d + (size_t) FFH * L.sh_gu.rb;
+        } else {
+            L.sh_gate = mat(sg, take_rows(sg, {{c * FFH, FFH}}), N);
+            L.sh_up = mat(su, take_rows(su, {{c * FFH, FFH}}), N);
         }
         const GTensor& ge = g.t(blk(il, "ffn_gate_exps.weight"));
         const GTensor& ue = g.t(blk(il, "ffn_up_exps.weight"));
@@ -1441,6 +1491,7 @@ void load_card(Card& k, const GgufMin& g) {
     for (int j = 0; j < 8; ++j) vh.push_back(8 * c + j);
     for (int j = 0; j < 8; ++j) vh.push_back(16 + 8 * c + j);
     for (int j = 0; j < 8; ++j) kh.push_back(8 * c + j);
+    k.compact_snaps = compact_snaps_ok(k.dev);
     for (int il = 0; il < NL; ++il) {
         load_layer(k, g, k.L[il], il, vh, kh);
         if (k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
@@ -4487,6 +4538,8 @@ struct Engine {
     // n slots, extra slot s with K/V for slot_ctx_of(ctxs, s) positions (slot 0: the Layer fields, the two tiers' when K/V has them;
     // the others on the cards, or in two tiers when alloc_kv chose host memory for them with a card cache)
     void setup_slots(int n, const std::vector<int>& ctxs) {
+        if (n > 1 && (k[0].compact_snaps || k[1].compact_snaps))
+            throw std::runtime_error("q4e: multi-slot requires full GDN snapshots (set Q4E_COMPACT_SNAPS=0)");
         nslot = std::max(1, std::min(n, TMAX));
         sctx.assign((size_t) nslot, MAXPOS);
         for (int s = 1; s < nslot; ++s) sctx[(size_t) s] = std::min(slot_ctx_of(ctxs, s), MAXPOS) / 256 * 256;
