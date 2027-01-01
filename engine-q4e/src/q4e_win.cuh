@@ -1828,6 +1828,7 @@ struct KvTier {
 struct SPtr {
     float *S = nullptr, *conv = nullptr, *ple = nullptr;
     __half *Kc = nullptr, *Vc = nullptr, *Kraw = nullptr, *Kpool = nullptr;
+    float* KpoolS = nullptr;     // Q4E_KPOOL_Q8=1: per-block scale for int8 Kpool (nullptr: fp16 Kpool)
     KvTier kt;                   // the slot's K/V tier (bt null: Kc / Vc hold every position)
     const int* rtab = nullptr;   // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
 };
@@ -2045,8 +2046,12 @@ __global__ void __launch_bounds__(128) k_idx_prep(const float* __restrict__ iqr,
 // ik [t][128]: the indexer's k_raw a token, stored (f16) at Kraw; a token that completes a block (position % 4 == 3) makes its pooled
 // key: ((k0 + k1) + k2) + k3 of the f16 raw keys (the window's own from ik, earlier ones from Kraw), times 1/4, rms norm with kn, RoPE
 // at the block's first position, rounded to f16. Blocks (T) of 128. idx_kp_token: one token's block (ik's rows ld apart)
+__device__ __forceinline__ float4 i8x4f(uint32_t w) {
+    return make_float4((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu),
+                       (float) (int8_t) ((w >> 16) & 0xffu), (float) (int8_t) ((w >> 24) & 0xffu));
+}
 __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int ld, const float* __restrict__ kn, int pos0, int t, float base, float eps,
-                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* rt) {
+                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* rt, float* __restrict__ KpoolS = nullptr) {
     const int pos = pos0 + t, i = threadIdx.x;
     Kraw[(size_t) pos * IDX_D + i] = __float2half_rn(ik[(size_t) t * ld + i]);
     if ((pos & 3) != 3) return;
@@ -2070,12 +2075,29 @@ __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int l
         sincosf(th, &sn, &cs);
         r = i < 32 ? tt[i] * cs - tt[i + 32] * sn : tt[i - 32] * sn + tt[i] * cs;
     }
-    Kpool[(size_t) b * IDX_D + i] = __float2half_rn(r);
+    if (KpoolS) {
+        float am = fabsf(r);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        __shared__ float wm[4];
+        if ((i & 31) == 0) wm[i >> 5] = am;
+        __syncthreads();
+        am = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+        const float sc = am * (1.f / 127.f);
+        const float inv = am > 0.f ? (127.f / am) : 0.f;
+        int q = __float2int_rn(r * inv);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        ((int8_t*) Kpool)[(size_t) b * IDX_D + i] = (int8_t) q;
+        if (i == 0) KpoolS[b] = sc;
+    } else {
+        Kpool[(size_t) b * IDX_D + i] = __float2half_rn(r);
+    }
 }
 template <bool MS = false>
 __global__ void __launch_bounds__(128) k_idx_kp(const float* __restrict__ ik, const float* __restrict__ kn, const int* __restrict__ ppos, float base,
                                                 float eps, __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* __restrict__ pT,
-                                                const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr) {
+                                                const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr,
+                                                float* __restrict__ KpoolS = nullptr) {
     int t = blockIdx.x;
     if (t >= pT[0]) return;
     int pos0;
@@ -2083,24 +2105,24 @@ __global__ void __launch_bounds__(128) k_idx_kp(const float* __restrict__ ik, co
     if constexpr (MS) {   // row t of its entry's slot (t from here: its row there)
         const int e = mt->re[t], s = mt->slot[e];
         ik += (size_t) mt->o[e] * IDX_D, t -= mt->o[e], pos0 = mt->pos[e];
-        Kraw = sp[s].Kraw, Kpool = sp[s].Kpool;
+        Kraw = sp[s].Kraw, Kpool = sp[s].Kpool, KpoolS = sp[s].KpoolS;
         rt = sp[s].rtab;
     } else {
         pos0 = ppos[0];
         rt = rot_tab();
     }
-    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool, rt);
+    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool, rt, KpoolS);
 }
 // Q4E_OFF=i1 turns it off (7 Dec, I1): the windows' indexer q and keys from one projection (iqk [t][ld]: q 0..511, k 512..639) in one
 // launch: blocks (5, T) of 128, block h < 4 is k_idx_prep's q head h, block 4 k_idx_kp's token (the same code, the same values)
 __global__ void __launch_bounds__(128) k_idx_kpq(const float* __restrict__ iqk, int ld, const float* __restrict__ qn, const float* __restrict__ kn,
                                                  const int* __restrict__ ppos, float base, float eps, float* __restrict__ iq, __half* __restrict__ Kraw,
-                                                 __half* __restrict__ Kpool, const int* __restrict__ pT) {
+                                                 __half* __restrict__ Kpool, const int* __restrict__ pT, float* __restrict__ KpoolS = nullptr) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int pos0 = ppos[0];
     if (blockIdx.x < IDX_H) idx_prep_head(iqk + (size_t) t * ld, qn, pos0 + t, blockIdx.x, base, eps, iq + (size_t) t * IDX_H * IDX_D, rot_tab());
-    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool, rot_tab());
+    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool, rot_tab(), KpoolS);
 }
 // a block-wide exclusive scan of a flag (1024 threads): returns the flags before this thread, total: all of them
 __device__ __forceinline__ int scan1024(bool f, int* wsum, int& total) {
@@ -2126,7 +2148,7 @@ __device__ __forceinline__ int scan1024(bool f, int* wsum, int& total) {
 // it always had); the block's first thread adds the four in head order. Blocks (MAXPOS / 256, T) of 256: 64 blocks of keys each (the
 // ones past a token's visible blocks return); sc [t][scs]
 __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq, const __half* __restrict__ Kpool, const int* __restrict__ ppos,
-                                                   float* __restrict__ sc, int scs, const int* __restrict__ pT) {
+                                                   float* __restrict__ sc, int scs, const int* __restrict__ pT, const float* __restrict__ KpoolS = nullptr) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int r = ppos[0] + t, nv = (r + 1) >> 2;
@@ -2137,12 +2159,22 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
     const int j = blockIdx.x * 64 + (threadIdx.x >> 2), h = threadIdx.x & 3;
     float d = 0.f;
     if (j < nv) {
-        const __half* kp = Kpool + (size_t) j * IDX_D;
+        if (KpoolS) {
+            const uint32_t* kp = (const uint32_t*) (((const int8_t*) Kpool) + (size_t) j * IDX_D);
 #pragma unroll 8
-        for (int c = 0; c < IDX_D / 4; ++c) {
-            const float4 kk = ldh4(kp + 4 * c);
-            const float4 qq = *(const float4*) &qs[h * IDX_D + 4 * c];
-            d += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z + qq.w * kk.w;
+            for (int c = 0; c < IDX_D / 4; ++c) {
+                const float4 kk = i8x4f(__ldg(kp + c));
+                const float4 qq = *(const float4*) &qs[h * IDX_D + 4 * c];
+                d += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z + qq.w * kk.w;
+            }
+        } else {
+            const __half* kp = Kpool + (size_t) j * IDX_D;
+#pragma unroll 8
+            for (int c = 0; c < IDX_D / 4; ++c) {
+                const float4 kk = ldh4(kp + 4 * c);
+                const float4 qq = *(const float4*) &qs[h * IDX_D + 4 * c];
+                d += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z + qq.w * kk.w;
+            }
         }
     }
     const int l0 = (threadIdx.x & 31) & ~3;
@@ -2150,9 +2182,10 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
 #pragma unroll
     for (int i = 0; i < IDX_H; ++i) dh[i] = __shfl_sync(0xffffffffu, d, l0 + i);
     if (h == 0 && j < nv) {
+        const float mul = (KpoolS ? __ldg(KpoolS + j) : 1.f) * 0.08838834764831845f;
         float score = 0.f;
 #pragma unroll
-        for (int i = 0; i < IDX_H; ++i) score += fmaxf(dh[i], 0.f) * 0.08838834764831845f;
+        for (int i = 0; i < IDX_H; ++i) score += fmaxf(dh[i], 0.f) * mul;
         sc[(size_t) t * scs + j] = score;
     }
 }
@@ -2389,6 +2422,241 @@ inline bool idx_score_p(int T, const float* iq, const __half* Kpool, const int* 
         case 6: idx_score_p_t<6>(iq, Kpool, ppos, sc, scs, gm, maxtiles, st); return true;
         case 7: idx_score_p_t<7>(iq, Kpool, ppos, sc, scs, gm, maxtiles, st); return true;
         case 8: idx_score_p_t<8>(iq, Kpool, ppos, sc, scs, gm, maxtiles, st); return true;
+        default: return false;
+    }
+}
+// Q4E_KPOOL_Q8=1: int8 pooled keys (128 B/block + float scale) -> half VRAM & half bandwidth, whole 64x128 tile staged in one pass
+template <bool MS = false, bool LP = false>
+__global__ void __launch_bounds__(256) k_idx_score_w_q8(const float* __restrict__ iq, const __half* __restrict__ Kpool,
+                                                        const float* __restrict__ KpoolS, const int* __restrict__ ppos, float* __restrict__ sc,
+                                                        int scs, const int* __restrict__ pT, float* __restrict__ gm = nullptr,
+                                                        const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr) {
+    int T, r0;
+    if constexpr (MS) {
+        const int e = blockIdx.y;
+        if (e >= mt->n) return;
+        T = mt->r[e], r0 = mt->pos[e];
+        iq += (size_t) mt->o[e] * IDX_H * IDX_D, sc += (size_t) mt->o[e] * scs;
+        Kpool = sp[mt->slot[e]].Kpool;
+        KpoolS = sp[mt->slot[e]].KpoolS;
+    } else {
+        T = pT[0], r0 = ppos[0];
+    }
+    const int nvl = (r0 + T) >> 2;
+    if (nvl <= QSA_TOP || (int) blockIdx.x * 64 >= nvl) return;
+    extern __shared__ __align__(16) float qw[];
+    for (int e = threadIdx.x; e < T * IDX_H * IDX_D; e += blockDim.x) qw[e] = iq[e];
+    __syncthreads();
+    __shared__ __align__(16) int8_t ks[64][144];
+    __shared__ float ks_s[64];
+    const int jl = threadIdx.x >> 2, h = threadIdx.x & 3, q = (jl >> 2) & 3, l0 = (threadIdx.x & 31) & ~3;
+    const int8_t* const kp_base = (const int8_t*) Kpool;
+    for (int bx = blockIdx.x;; bx += gridDim.x) {
+        const int j = bx * 64 + jl;
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int e = threadIdx.x + 256 * u, row = e >> 3, part = e & 7, jr = bx * 64 + row;
+            const uint4 v = jr < nvl ? __ldg((const uint4*) (kp_base + (size_t) jr * IDX_D + 16 * part)) : make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*) &ks[row][16 * part] = v;
+        }
+        if (threadIdx.x < 64) {
+            const int jr = bx * 64 + threadIdx.x;
+            ks_s[threadIdx.x] = jr < nvl ? __ldg(KpoolS + jr) : 0.f;
+        }
+        __shared__ int gmx[TMAX][4];
+        if (gm) {
+            for (int e = threadIdx.x; e < TMAX * 4; e += blockDim.x) gmx[e >> 2][e & 3] = -1;
+        }
+        __syncthreads();
+        float d[TMAX];
+#pragma unroll
+        for (int t = 0; t < TMAX; ++t) d[t] = 0.f;
+        if (j < nvl) {
+            const uint32_t* kp = (const uint32_t*) &ks[jl][0];
+#pragma unroll 8
+            for (int c = 0; c < IDX_D / 4; ++c) {
+                const float4 kk = i8x4f(kp[c]);
+#pragma unroll
+                for (int t = 0; t < TMAX; ++t)
+                    if (t < T) {
+                        const float4 qq = *(const float4*) &qw[t * IDX_H * IDX_D + h * IDX_D + 4 * c];
+                        d[t] += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z + qq.w * kk.w;
+                    }
+            }
+        }
+        const float mul = ks_s[jl] * 0.08838834764831845f;
+#pragma unroll
+        for (int t = 0; t < TMAX; ++t) {
+            if (t >= T) break;
+            float dh[IDX_H];
+#pragma unroll
+            for (int i = 0; i < IDX_H; ++i) dh[i] = __shfl_sync(0xffffffffu, d[t], l0 + i);
+            const int nv = (r0 + t + 1) >> 2;
+            if (h == 0 && j < nv && nv > QSA_TOP) {
+                float score = 0.f;
+#pragma unroll
+                for (int i = 0; i < IDX_H; ++i) score += fmaxf(dh[i], 0.f) * mul;
+                sc[(size_t) t * scs + j] = score;
+                if (gm) atomicMax(&gmx[t][q], __float_as_int(score));
+            }
+        }
+        if (gm) {
+            __syncthreads();
+            const int gms = scs / SEL_G;
+            for (int e = threadIdx.x; e < T * 4; e += blockDim.x) {
+                const int v = gmx[e >> 2][e & 3];
+                gm[(size_t) (e >> 2) * gms + bx * 4 + (e & 3)] = v < 0 ? -1.f : __int_as_float(v);
+            }
+        }
+        if (!(MS || LP) || (bx + (int) gridDim.x) * 64 >= nvl) break;
+    }
+}
+template <int TT, bool MS = false>
+__global__ void __launch_bounds__(256) k_idx_score_p_q8(const float* __restrict__ iq, const __half* __restrict__ Kpool,
+                                                        const float* __restrict__ KpoolS, const int* __restrict__ ppos, float* __restrict__ sc,
+                                                        int scs, float* __restrict__ gm, const MTab* __restrict__ mt = nullptr,
+                                                        const SPtr* __restrict__ sp = nullptr) {
+    constexpr int QR = IDX_D + 4;
+    __shared__ __align__(16) int8_t ks[64][144];
+    __shared__ float ks_s[64];
+    __shared__ __align__(16) float qw[TT * IDX_H * QR];
+    __shared__ int gmx[TT][4];
+    int T = TT, r0;
+    if constexpr (MS) {
+        const int e = blockIdx.y;
+        if (e >= mt->n) return;
+        T = mt->r[e], r0 = mt->pos[e];
+        iq += (size_t) mt->o[e] * IDX_H * IDX_D, sc += (size_t) mt->o[e] * scs;
+        Kpool = sp[mt->slot[e]].Kpool;
+        KpoolS = sp[mt->slot[e]].KpoolS;
+    } else {
+        r0 = ppos[0];
+    }
+    const int nvl = (r0 + T) >> 2;
+    int bx = blockIdx.x;
+    if (nvl <= QSA_TOP || bx * 64 >= nvl) return;
+    for (int e = threadIdx.x; e < T * IDX_H * IDX_D; e += blockDim.x) qw[(e >> 7) * QR + (e & 127)] = iq[e];
+    const int8_t* const kp_base = (const int8_t*) Kpool;
+    uint4 pre[2];
+    float pre_s = 0.f;
+    auto load = [&](int b) {
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int e = threadIdx.x + 256 * u, jr = b * 64 + (e >> 3);
+            pre[u] = jr < nvl ? __ldg((const uint4*) (kp_base + (size_t) jr * IDX_D + 16 * (e & 7))) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (threadIdx.x < 64) {
+            const int jr = b * 64 + threadIdx.x;
+            pre_s = jr < nvl ? __ldg(KpoolS + jr) : 0.f;
+        }
+    };
+    load(bx);
+    const int jl = threadIdx.x >> 2, h = threadIdx.x & 3, q = (jl >> 2) & 3, l0 = (threadIdx.x & 31) & ~3;
+    for (;;) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int e = threadIdx.x + 256 * u;
+            *(uint4*) &ks[e >> 3][16 * (e & 7)] = pre[u];
+        }
+        if (threadIdx.x < 64) ks_s[threadIdx.x] = pre_s;
+        if (gm)
+            for (int e = threadIdx.x; e < TT * 4; e += blockDim.x) gmx[e >> 2][e & 3] = -1;
+        __syncthreads();
+        const int nb = bx + (int) gridDim.x;
+        if (nb * 64 < nvl) load(nb);
+        const int j = bx * 64 + jl;
+        float d[TT];
+#pragma unroll
+        for (int t = 0; t < TT; ++t) d[t] = 0.f;
+        if (j < nvl) {
+            const uint32_t* kp = (const uint32_t*) &ks[jl][0];
+#pragma unroll 8
+            for (int c = 0; c < IDX_D / 4; ++c) {
+                const float4 kk = i8x4f(kp[c]);
+#pragma unroll
+                for (int t = 0; t < TT; ++t) {
+                    const float4 qq = *(const float4*) &qw[(t * IDX_H + h) * QR + 4 * c];
+                    d[t] += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z + qq.w * kk.w;
+                }
+            }
+        }
+        const float mul = ks_s[jl] * 0.08838834764831845f;
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            float dh[IDX_H];
+#pragma unroll
+            for (int i = 0; i < IDX_H; ++i) dh[i] = __shfl_sync(0xffffffffu, d[t], l0 + i);
+            const int nv = (r0 + t + 1) >> 2;
+            if (h == 0 && t < T && j < nv && nv > QSA_TOP) {
+                float score = 0.f;
+#pragma unroll
+                for (int i = 0; i < IDX_H; ++i) score += fmaxf(dh[i], 0.f) * mul;
+                sc[(size_t) t * scs + j] = score;
+                if (gm) atomicMax(&gmx[t][q], __float_as_int(score));
+            }
+        }
+        if (gm) {
+            __syncthreads();
+            const int gms = scs / SEL_G;
+            for (int e = threadIdx.x; e < TT * 4; e += blockDim.x) {
+                const int v = gmx[e >> 2][e & 3];
+                gm[(size_t) (e >> 2) * gms + bx * 4 + (e & 3)] = v < 0 ? -1.f : __int_as_float(v);
+            }
+        }
+        if (nb * 64 >= nvl) break;
+        bx = nb;
+    }
+}
+template <int TT>
+inline void idx_score_p_q8_t(const float* iq, const __half* Kpool, const float* KpoolS, const int* ppos, float* sc, int scs, float* gm,
+                             int maxtiles, cudaStream_t st) {
+    static const int grid = [] {
+        if (const char* e = std::getenv("Q4E_SCOREP_GRID")) return std::atoi(e) > 0 ? std::atoi(e) : 1;
+        int dev = 0, sms = 0, per = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k_idx_score_p_q8<TT>, 256, 0);
+        return sms * (per > 0 ? per : 1);
+    }();
+    k_idx_score_p_q8<TT><<<grid < maxtiles ? grid : maxtiles, 256, 0, st>>>(iq, Kpool, KpoolS, ppos, sc, scs, gm);
+}
+template <int TT>
+inline void idx_score_pm_q8_t(const float* iq, float* sc, int scs, int nsl, const MTab* mt, const SPtr* sp, cudaStream_t st) {
+    static const int grid = [] {
+        int dev = 0, sms = 0, per = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k_idx_score_p_q8<TT, true>, 256, 0);
+        return sms * (per > 0 ? per : 1);
+    }();
+    k_idx_score_p_q8<TT, true><<<dim3(grid / nsl > 1 ? grid / nsl : 1, nsl), 256, 0, st>>>(iq, nullptr, nullptr, nullptr, sc, scs, nullptr, mt, sp);
+}
+inline bool idx_score_pm_q8(int T, const float* iq, float* sc, int scs, int nsl, const MTab* mt, const SPtr* sp, cudaStream_t st) {
+    switch (T) {
+        case 1: idx_score_pm_q8_t<1>(iq, sc, scs, nsl, mt, sp, st); return true;
+        case 2: idx_score_pm_q8_t<2>(iq, sc, scs, nsl, mt, sp, st); return true;
+        case 3: idx_score_pm_q8_t<3>(iq, sc, scs, nsl, mt, sp, st); return true;
+        case 4: idx_score_pm_q8_t<4>(iq, sc, scs, nsl, mt, sp, st); return true;
+        case 5: idx_score_pm_q8_t<5>(iq, sc, scs, nsl, mt, sp, st); return true;
+        case 6: idx_score_pm_q8_t<6>(iq, sc, scs, nsl, mt, sp, st); return true;
+        case 7: idx_score_pm_q8_t<7>(iq, sc, scs, nsl, mt, sp, st); return true;
+        case 8: idx_score_pm_q8_t<8>(iq, sc, scs, nsl, mt, sp, st); return true;
+        default: return false;
+    }
+}
+inline bool idx_score_p_q8(int T, const float* iq, const __half* Kpool, const float* KpoolS, const int* ppos, float* sc, int scs, float* gm,
+                           int maxtiles, cudaStream_t st) {
+    switch (T) {
+        case 1: idx_score_p_q8_t<1>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
+        case 2: idx_score_p_q8_t<2>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
+        case 3: idx_score_p_q8_t<3>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
+        case 4: idx_score_p_q8_t<4>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
+        case 5: idx_score_p_q8_t<5>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
+        case 6: idx_score_p_q8_t<6>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
+        case 7: idx_score_p_q8_t<7>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
+        case 8: idx_score_p_q8_t<8>(iq, Kpool, KpoolS, ppos, sc, scs, gm, maxtiles, st); return true;
         default: return false;
     }
 }

@@ -840,6 +840,11 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
     static const bool lp = [] { const char* v = std::getenv("Q4E_SERVE_PROF"); return v && std::string(v) == "1"; }();
     struct LoopProf {
         bool on;
+        struct Width {
+            int rounds = 0, accepted = 0;
+            double verify_ms = 0;
+        };
+        std::vector<Width> widths;
         double dr = 0, ver = 0, acc = 0, com = 0, put = 0;
         int n = 0;
         Clock::time_point t = Clock::now();
@@ -850,11 +855,17 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
             return d;
         }
         ~LoopProf() {
+            for (size_t t = 1; t < widths.size(); ++t) {
+                const auto& w = widths[t];
+                if (!w.rounds) continue;
+                std::fprintf(stderr, "q4e verify: T=%zu rounds=%d accepted=%d offered=%zu ms/round=%.3f ms/kept=%.3f\n",
+                             t, w.rounds, w.accepted, (t - 1) * w.rounds, w.verify_ms / w.rounds, w.verify_ms / (w.rounds + w.accepted));
+            }
             if (on && n)
                 std::fprintf(stderr, "q4e serve loop: %d rounds: drafts %.2f, verify %.2f, accept %.2f, commit %.2f, tokens out %.2f ms a round\n", n, dr / n,
                              ver / n, acc / n, com / n, put / n);
         }
-    } L{lp};
+    } L{lp, std::vector<LoopProf::Width>(lp ? W + 1 : 0)};
     // the drafts a window takes: Q4E_SERVE_DRAFTS0 (default 4) at first, twice as many after a window that took all it was offered
     // (up to the window: prompt lookup's long runs in edits), half as many after one that turned some down (fresh text)
     static const int dr0 = [] { const char* v = std::getenv("Q4E_SERVE_DRAFTS0"); return v ? std::max(1, std::atoi(v)) : 4; }();
@@ -885,7 +896,8 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         L.dr += L.lap();
         const int place = (int) e.tokens().size() + 1;   // of the token after win[0]
         e.verify(win.data(), n, next.data());
-        L.ver += L.lap();
+        const double verify_ms = L.lap();
+        L.ver += verify_ms;
         // a: the drafts accepted (each where the request's own pick equals it), nxt: the token after them
         int a = 0, nxt = -1;
         if (!full) {
@@ -909,6 +921,12 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         for (int j = 0; j < a && ends < 0; ++j)
             if (e.is_eos(d[(size_t) j])) ends = j;
         if (ends >= 0) a = ends + 1;
+        if (lp) {
+            auto& w = L.widths[n];
+            ++w.rounds;
+            w.accepted += a;
+            w.verify_ms += verify_ms;
+        }
         L.acc += L.lap();
         e.commit(a);
         L.com += L.lap();

@@ -18,7 +18,7 @@
 #include <type_traits>
 #ifdef Q4E_PF_CUBLAS
 #ifndef Q4E_TITAN
-#error "Q4E_PF_CUBLAS is for the f32 prompt path only (Q4E_TITAN: sm_52, sm_61 Titan Xp, sm_35); build with CUBLAS=1 and one of those ARCH"
+#error "Q4E_PF_CUBLAS is for the f32 prompt path only (Q4E_TITAN: sm_52, sm_61 Titan Xp, sm_35, sm_37); build with CUBLAS=1 and one of those ARCH"
 #endif
 #include <cublas_v2.h>
 #include <map>
@@ -331,17 +331,16 @@ __global__ void k_cb_h2f(const __half* __restrict__ x, float* __restrict__ y, si
     ((float4*) y)[2 * i] = make_float4(a.x, a.y, b.x, b.y);
     ((float4*) y)[2 * i + 1] = make_float4(c.x, c.y, d.x, d.y);
 }
-// a Q8_0 block of 32 (Mat.q8 / Mat.q8d) -> 32 f32 a thread
-__global__ void k_cb_q8f(const int8_t* __restrict__ q, const __half* __restrict__ d, float* __restrict__ w, size_t nb) {
-    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
-    if (i >= nb) return;
-    const float s = __half2float(d[i]);
-    const uint4 a = __ldg((const uint4*) q + 2 * i), b = __ldg((const uint4*) q + 2 * i + 1);
-    const uint32_t v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-#pragma unroll
-    for (int k = 0; k < 8; ++k)
-        ((float4*) w)[8 * i + k] = make_float4(s * (float) (int8_t) (v[k] & 0xFF), s * (float) (int8_t) ((v[k] >> 8) & 0xFF),
-                                               s * (float) (int8_t) ((v[k] >> 16) & 0xFF), s * (float) (int8_t) (v[k] >> 24));
+// a Q8_0 block of 32 (Mat.q8 / Mat.q8d) -> 32 f32: 8 threads per block (coalesced uint32 loads & float4 stores)
+__global__ void __launch_bounds__(256)
+k_cb_q8f(const int8_t* __restrict__ q, const __half* __restrict__ d, float* __restrict__ w, size_t nb) {
+    const size_t tid = (size_t) blockIdx.x * 256 + threadIdx.x;
+    const size_t blk = tid >> 3;
+    if (blk >= nb) return;
+    const float s = __half2float(__ldg(d + blk));
+    const uint32_t v = __ldg((const uint32_t*) q + tid);
+    ((float4*) w)[tid] = make_float4(s * (float) (int8_t) (v & 0xFF), s * (float) (int8_t) ((v >> 8) & 0xFF),
+                                     s * (float) (int8_t) ((v >> 16) & 0xFF), s * (float) (int8_t) (v >> 24));
 }
 // Y[t][r] *= sigmoid(gs[t gstride]), r < M: blocks (ceil(M / 256), T)
 __global__ void k_cb_gate(float* __restrict__ Y, int ldy, int M, const float* __restrict__ gs, int gstride) {
@@ -361,36 +360,54 @@ inline CbCard& cb_card(cudaStream_t st) {   // one a stream; std::map keeps the 
     std::lock_guard<std::mutex> lk(mu);
     return m[st];
 }
-// false: not taken (the caller goes on with k_gemm32)
+// false: not taken (the caller goes on with k_gemm32).
+// Chunked F32 scratch: caps c.W at 48 MiB per card so 12 GB Kepler cards stay within VRAM on large dense matrices.
 inline bool dense8_cublas(const Mat& m, int M, int K, const __half* X, int ldx, int T, float* Y, int ldy, float scale, int acc, const float* gs,
                           int gstride, cudaStream_t st) {
     if (m.ncols != K || ldx != K || (K & 31) || ldy < M || T < 64) return false;
+    static std::atomic<bool> k80_traced{false};
+    if (std::getenv("Q4E_K80_TRACE") && std::atoi(std::getenv("Q4E_K80_TRACE")) != 0 && !k80_traced.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "q4e[k80]: prefill: Q8_0->F32 coalesced vec + 48 MiB chunked cublasSgemm\n");
+    }
     CbCard& c = cb_card(st);
     if (!c.h) {
         if (cublasCreate(&c.h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("q4e-pf: cublasCreate");
         cublasSetStream(c.h, st);
     }
+    constexpr size_t MAX_WN = (size_t) 13 << 20;   // 13M floats = 52 MiB scratch per card (fits Qwen4 6176x2048 QKV in one shot)
     const size_t wn = (size_t) M * K, xn = (size_t) T * K;
-    if (wn > c.wn) {
+    const size_t want_w = std::min(wn, MAX_WN);
+    if (want_w > c.wn) {
         if (c.W) { CK(cudaStreamSynchronize(st)); CK(cudaFree(c.W)); }
-        const size_t n = std::max(wn, (size_t) 6176 * 2048);
-        CK(cudaMalloc(&c.W, n * 4));
-        c.wn = n, c.last = nullptr;
+        CK(cudaMalloc(&c.W, want_w * 4));
+        c.wn = want_w, c.last = nullptr;
     }
     if (xn > c.xn) {
         if (c.X) { CK(cudaStreamSynchronize(st)); CK(cudaFree(c.X)); }
         CK(cudaMalloc(&c.X, xn * 4));
         c.xn = xn;
     }
-    if (c.last != m.q8 || c.lastM < M) {
-        k_cb_q8f<<<(unsigned) cdiv((int) (wn / 32), 256), 256, 0, st>>>(m.q8, m.q8d, c.W, wn / 32);
-        c.last = m.q8, c.lastM = M;
-    }
     k_cb_h2f<<<(unsigned) cdiv((int) (xn / 8), 256), 256, 0, st>>>(X, c.X, xn / 8);
     const float alpha = scale, beta = acc ? 1.f : 0.f;
-    // W is [M][K] by rows = K x M by columns: op(A) = A^T; X [T][K] = K x T; Y [T][ldy] = ldy x T
-    if (cublasSgemm(c.h, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &alpha, c.W, K, c.X, K, &beta, Y, ldy) != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("q4e-pf: cublasSgemm");
+    if (wn <= c.wn) {
+        if (c.last != m.q8 || c.lastM < M) {
+            const size_t nb = wn / 32;
+            k_cb_q8f<<<(unsigned) ((nb * 8 + 255) / 256), 256, 0, st>>>(m.q8, m.q8d, c.W, nb);
+            c.last = m.q8, c.lastM = M;
+        }
+        if (cublasSgemm(c.h, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &alpha, c.W, K, c.X, K, &beta, Y, ldy) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("q4e-pf: cublasSgemm");
+    } else {
+        const int max_rows = std::max(1, (int) (c.wn / (size_t) K));
+        c.last = nullptr;
+        for (int r0 = 0; r0 < M; r0 += max_rows) {
+            const int ms = std::min(max_rows, M - r0);
+            const size_t nb = (size_t) ms * (size_t) K / 32;
+            k_cb_q8f<<<(unsigned) ((nb * 8 + 255) / 256), 256, 0, st>>>(m.q8 + (size_t) r0 * K, m.q8d + (size_t) r0 * (K / 32), c.W, nb);
+            if (cublasSgemm(c.h, CUBLAS_OP_T, CUBLAS_OP_N, ms, T, K, &alpha, c.W, K, c.X, K, &beta, Y + r0, ldy) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("q4e-pf: cublasSgemm");
+        }
+    }
     if (gs) {
         if (acc) throw std::runtime_error("q4e-pf: cuBLAS path with a gate and acc");
         k_cb_gate<<<dim3(cdiv(M, 256), T), 256, 0, st>>>(Y, ldy, M, gs, gstride);
@@ -756,7 +773,7 @@ struct Chunk {
     // QSA's keys for every token (k_idx_kp: raw f16 keys, a completed block's pooled key) from mixed (f32), at *ppos
     static void idx_keys(Bufs& b, const Layer& L, int T, const int* ppos) {
         sgemm(L.idx_k, IDX_D, N, b.mixed, N, T, b.ik, IDX_D, b.st);
-        k_idx_kp<<<T, IDX_D, 0, b.st>>>(b.ik, L.idx_kn, ppos, ROPE_BASE, EPS, L.Kraw, L.Kpool, b.dT);
+        k_idx_kp<<<T, IDX_D, 0, b.st>>>(b.ik, L.idx_kn, ppos, ROPE_BASE, EPS, L.Kraw, L.Kpool, b.dT, nullptr, nullptr, L.KpoolS);
     }
     // the tokens before QSA_LONG: causal over the cache and the chunk (k_pf_attn); from QSA_LONG on: the indexer's q, the block
     // scores, the selection (k_idx_sel's rules) and k_w_attn3 over the selected positions
@@ -793,13 +810,20 @@ struct Chunk {
             const int gms = ss / SEL_G;
             for (int t0 = 0; t0 < Tq; t0 += qd) {
                 const int tn = std::min(qd, Tq - t0);
+                if (L.KpoolS) {
+                    if (sc8_on())
+                        k_pf_idx_score_q8<8><<<dim3(cdiv((r0 + t0 + tn) / 4, 128), cdiv(tn, 64)), 256, 0, b.st>>>(
+                            b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool, L.KpoolS, r0 + t0, tn, b.isc, ss, gm, gms);
+                    else
+                        k_pf_idx_score_q8<4><<<dim3(cdiv((r0 + t0 + tn) / 4, 64), cdiv(tn, 64)), 256, 0, b.st>>>(
+                            b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool, L.KpoolS, r0 + t0, tn, b.isc, ss, gm, gms);
+                }
 #if Q4E_V100
-                if (v100_idx_on())
+                else if (v100_idx_on())
                     k_pf_idx_score_tc<<<dim3(cdiv((r0 + t0 + tn) / 4, 64), cdiv(tn, 64)), 256, 0, b.st>>>(b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool,
                                                                                                            r0 + t0, tn, b.isc, ss, gm, gms);
-                else
 #endif
-                if (sc8_on())
+                else if (sc8_on())
                     k_pf_idx_score<8><<<dim3(cdiv((r0 + t0 + tn) / 4, 128), cdiv(tn, 64)), 256, 0, b.st>>>(b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool,
                                                                                                            r0 + t0, tn, b.isc, ss, gm, gms);
                 else

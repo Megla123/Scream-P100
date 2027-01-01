@@ -1,7 +1,7 @@
 # toolchain.sh: sourced by build.sh, setup.sh and the other CUDA build scripts (build.sh and setup.sh define say and die). pick_toolchain sets NVCC, CUDA_VER and
 # HOSTCXX from the environment (CUDA=<toolkit root>, HOSTCXX=<compiler>) and stops with a plain message when the toolkit is
-# not CUDA 12.x (CUDA 13 dropped sm_60; 11.8 only for the ARCH=sm_35 Kepler build) or the host compiler is newer than that
-# toolkit accepts.
+# not CUDA 12.x (CUDA 13 dropped sm_60; 11.8 only for the ARCH=sm_35 / ARCH=sm_37 Kepler builds) or the host compiler is
+# newer than that toolkit accepts.
 pick_toolchain() {
   if [ -n "${CUDA:-}" ]; then
     NVCC=$CUDA/bin/nvcc
@@ -14,8 +14,11 @@ pick_toolchain() {
   case "$CUDA_VER" in
     12.*) ;;
     11.8)
-      # Kepler port: 11.8 is the last toolkit that compiles sm_35; accepted only for ARCH=sm_35.
-      [ "${ARCH:-}" = sm_35 ] || die "CUDA $CUDA_VER: a 12.x toolkit is needed (CUDA 13 has no sm_60); 11.8 is accepted only for the sm_35 Kepler build (ARCH=sm_35)"
+      # Kepler port: 11.8 is the last toolkit that compiles Kepler; accepted only for ARCH=sm_35 or ARCH=sm_37.
+      case "${ARCH:-}" in
+        sm_35|sm_37) ;;
+        *) die "CUDA $CUDA_VER: a 12.x toolkit is needed (CUDA 13 has no sm_60); 11.8 is accepted only for the Kepler builds (ARCH=sm_35 or ARCH=sm_37)" ;;
+      esac
       ;;
     *) die "CUDA $CUDA_VER: a 12.x toolkit is needed (CUDA 13 has no sm_60); ours is 12.4.131" ;;
   esac

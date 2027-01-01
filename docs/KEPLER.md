@@ -92,9 +92,10 @@ P2P stays on (the P2P self-check passes at 2.13 µs). With q3_k_xl (30.9 GB, ~10
 host-offloaded through the engine's RAM tier — by design), the engine loads in ~25 s and
 serves with ~794 MB free per card.
 
-Note: `Q4E_KV_KEEP_TIER_MIB` does **not** shrink the card-KV layout (it is sized by
-max-context × layers — identical layout at 700 and 1000). To free VRAM, lower
-`--max-context` or `Q4E_PF_CHUNK`, not the keep tier.
+In two-tier mode, `Q4E_KV_KEEP_TIER_MIB` reserves space on each GPU for the
+reader, graphs and other allocations. Raising it shrinks the GPU block cache.
+The pooled index keys still scale with `--max-context`. The current engine
+needs a cache of at least `4 * (1024 + Q4E_PF_CHUNK)` positions.
 
 ## Results — Qwen4-35B-A3B UD-Q3_K_XL, 2× K6000
 
@@ -156,6 +157,55 @@ Two environment gotchas on this hardware, learned the hard way:
   cap (400). It needs a larger context window than 2×12 GB comfortably fits; everything
   else in the suite passes.
 - `FOLD=0` costs a little generation speed versus the fold-enabled numbers.
-- The Tesla K40 (GK110, sm_35) should work identically, and the K80 (GK210, sm_37) should run
-  the sm_35 build — both untested on this port.
-  (theIvanR's llama.cpp legacy work field-tested K40c at ~35→55 tok/s with CUDA graphs.)
+- The Tesla K40 (GK110, sm_35) should work identically (theIvanR's llama.cpp legacy work
+  field-tested K40c at ~35→55 tok/s with CUDA graphs). For native Tesla K80 (`sm_37`, GK210)
+  builds across all seven engines, see the section below.
+
+---
+
+## Tesla K80 (`sm_37`, GK210) — Native Builds Across All Seven Engines
+
+Verified on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, R470 driver, CUDA 11.8,
+`g++-11`, P2P enabled, 130 W/GPU) with dual Xeon E5-2680 v3 (AVX2), temperature 0.
+
+### Building for `sm_37` (CUDA 11.8 + `g++-11`)
+
+```bash
+CUDA=/usr/local/cuda-11.8 HOSTCXX=g++-11 ARCH=sm_37 CUBLAS=1 bash engine-q4e/build.sh
+CUDA=/usr/local/cuda-11.8 HOSTCXX=g++-11 bash build.sh --k80
+CUDA=/usr/local/cuda-11.8 HOST_CXX=g++-11 bash engine-inkling2/build.sh --k80
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-mg/build.sh
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-m5n/build.sh
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 AVX2=1 bash engine-hy41/build.sh
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v41 VNNI=0 AVX2=1 bash engine-ds4/build.sh   # or MODEL=v4
+```
+
+### Results — 2× Tesla K80 12 GB (130 W/GPU)
+
+| Engine | Model & Quant | Context | Key K80 Switches | Reading (Prefill) | Writing (Fresh / After Long) |
+|---|---|---:|---|---:|---:|
+| **`engine-q4e`** | Qwen4-35B-A3B `UD-Q3_K_XL` + MTP | **1M** | `Q4E_KPOOL_Q8=1` (**lossy**), `Q4E_GRAPH_T=1`, `Q4E_GRAPH_SHORT_T=3` | **231.62 tok/s** *(38.8k)* | **54.23** / **45.38 tok/s** |
+| **`engine-m5n`** | Mistral 5 Nano 95B `MXFP4` + MTP | **1M** | `M5N_KI_Q8=1` (**lossy**), `M5N_CHUNK=4096` | **204.60 tok/s** *(35.4k)* | **43.03** / **28.97 tok/s** |
+| **`engine-inkling2`** | Inkling 2 Mini 26.4B `NVFP4` + DFlash 2 | **1M** | `INK2_KV_HOST=1`, `INK2_PF_TILE=1` (`KV8` from 65,536, **lossy**) | **160.02 tok/s** *(39.6k)* | **26.49** / **18.09 tok/s** |
+| **`strata-split-2`** | Qwen3.8-Flash-Next 125B `IQ3_S` + Q4_0 MTP | **256k–1M** | `FNX_WARM_MAXT=5`, `FNX_WIN_GRAPH_CAP=6`, `FNX_NUMA_PLE=0` | **156.94 tok/s** *(38.8k)* | **20.76** / **20.23 tok/s** |
+| **`engine-mg`** | Muse Glimmer 1.5 30B `INT4-Q4_K` | **384k–512k** | `MG_K80_PF=1`, `MG_LR=0`, `MG_FA=0` | **52.2 tok/s** | **10.4–10.7 tok/s** |
+| **`engine-hy41`** | Hy4.1 Flash 220B `INT4` + Engram + DFly 2.1 | **1M** | `HY41_KV_HOST=-1`, `HY41_KV_VRAM=65536`, `HY41_SEQ_LOAD=1` | **88.67 tok/s** *(35.6k)* | **17.99** / **15.75 tok/s** |
+| **`engine-ds4`** | DeepSeek V4.1 Flash 552B `IQ1_M` + Engram | **1M** | `DS4_KV_HOST=-1`, `DS4_KI_Q8=0` (FP16 indexer), `AVX2=1` | **89.7 / 138.0 tok/s** *(4k/16k)*; **43.5** *(1M)* | **12.76** *(fresh)* / **6.32** *(1.04M)* |
+
+### K80 `q4e` switches and accuracy cost
+
+- `Q4E_KPOOL_Q8=1` (default `0`, **lossy**): quantizes pooled QSA index keys to symmetric per-block int8 + f32 scale, halving 1M Kpool VRAM (~2.6 GiB/card saved). The 1M K80 numbers above were measured with `Q4E_KPOOL_Q8=1`; `6/6` passed on 50k multi-needle, but top-k passage selection can differ slightly from exact fp16 keys.
+- `Q4E_KPOOL_HOST=0|1|mtp|N` (default `0`, **exact**): keeps pooled index keys in mapped host RAM (`mtp` = MTP layer only, `1`/`all` = all QSA layers, `N` = last `N` layers) with zero quantization loss.
+- `Q4E_GRAPH_SHORT_T=N` (default `Q4E_GRAPH_T`, **exact**): captures short-context (`pos < QSA_LONG`) verification graphs up to `N` tokens while keeping long-context graphs capped at `Q4E_GRAPH_T`, fitting 2×12 GB VRAM.
+- `Q4E_K80_HUGEPAGE=1` (default `0`, **exact**): aligns `>= 2 MiB` host allocations to 2 MiB with `MADV_HUGEPAGE`.
+
+See [SWITCHES.md](SWITCHES.md#tesla-k80-sm_37-switches) for the full list across all seven engines.
+
+### Attribution & License
+
+The native `sm_37` / Tesla K80 port across all seven engines is contributed by `@SocketSmith` under the repository's MIT license. Where ideas were adapted from earlier MIT-licensed `llama.cpp` Kepler experiments (`llama-exp3.5`), the upstream sources are:
+
+- **[`dogkeeper886/ollama37`](https://github.com/dogkeeper886/ollama37)** (MIT): Kepler `vmad` `dp4a` single-block fallback (`5d53ba8`, `#522`), FP32-decode Kepler `Q4_K` mat-vec design (`mmvq-k80.cu`), and chunked quantized F32 cuBLAS scratch concept (`257c4ab`, `#684`).
+- **[`leloch/llama.cpp`](https://github.com/leloch/llama.cpp)** (MIT): opt-in 2 MiB `posix_memalign` + `MADV_HUGEPAGE` on Linux (`87f6085`, `thp-alloc`).
+- **`llama.cpp` PR #35018** (MIT, Oliver Heard): inspired the host-wait yield check (implemented here only as an opt-in `cudaSetDeviceFlags(cudaDeviceScheduleYield)` toggle).
+- **Personal patches by `@SocketSmith`** (MIT): vectorized `Q8_0`/`Q4_K` → F32 dequantizers (`__byte_perm`), narrow subwarp `Q4_K` decode tuning, one-shot `*_K80_TRACE` logging, and all Scream-P100-specific 12 GB / 1M tiering, AVX2 CPU expert, and Strata web UI integrations.
