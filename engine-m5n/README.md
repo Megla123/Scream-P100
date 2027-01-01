@@ -519,7 +519,7 @@ g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump eng
 ### Other cards
 
 We build and test on the P100 (sm_60) only. Since 31 Dec two of a window's joined launches (`M5N_GDPS=2`, `M5N_SJ`) want 56 SMs a card, because their 56 blocks wait for each other; the third (`M5N_GWR`) goes with them, or with the processors' experts. The engine looks at the cards at the start and keeps to the
-launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work does not depend on it: a window's attention at once runs everywhere, the processors' experts where the processor has AVX-512 or AVX2, with or without P2P. Four reports from other machines, the first two of that build too:
+launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work does not depend on it: a window's attention at once runs everywhere, the processors' experts where the processor has AVX-512 or AVX2, with or without P2P. Five reports from other machines, the first two of that build too:
 
 - **Two Titan Xp 12 GB** (sm_61; dexmac221, [#81](https://github.com/Megla123/Scream-P100/issues/81)): `ARCH=sm_61 bash engine-m5n/build.sh`,
   which also makes FP32 the default read. (A GP102 or GP104 runs FP16 at 1/64 of its FP32 rate: on these cards the default sm_60 build,
@@ -546,6 +546,16 @@ launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work d
 - **Two P100 without P2P** (Dell R740; propane865, [#78](https://github.com/Megla123/Scream-P100/pull/78)): the engine finds that a test store between
   the cards does not arrive and exchanges through mapped host memory. A 4,198-token prompt read in chunks at 773 tok/s, and
   its 128 greedy tokens were the same as with the prompt read one token at a time (83 tok/s).
+- **Two P100 on one processor, at three power limits** (HP Z440, a Xeon E5-2680 v4 with 14 cores, 128 GB of RAM, PCIe 3.0 x16; km4gkd, [#124](https://github.com/Megla123/Scream-P100/issues/124)):
+  the build of 28 Dec (`5d92a63`) with `-c 512k`, `bench.py`, one run a limit, in tok/s. Above 150 W only reading still gains.
+
+  | | 125 W | 150 W | 175 W |
+  |---|---:|---:|---:|
+  | fresh text | 134.9 | 139.0 | 139.7 |
+  | edits (py / md) | 181.5 / 143.2 | 187.2 / 147.6 | 187.8 / 147.7 |
+  | reading a 35,415-token prompt | 1,715 | 1,838 | 1,942 |
+
+  Seven cores a card, so `M5N_CPU=auto` leaves the missing experts to PCIe there; `M5N_CPU=5` has not been tried on it.
 
 ## Run
 
