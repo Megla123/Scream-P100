@@ -304,9 +304,10 @@ with ggml-org's current upload (Q8_0 dense weights) and the host CPU at its full
   measuring.
 - **A window's missing experts are computed by the processors, beside the bus** (`M5N_CPU`, 31 Dec; `src/m5n_cpu.cpp`, `src/m5n_cpuk.cuh`; ours, the same bits). About half of the expert halves lie in VRAM. One that a window needs and that is
   not there came over PCIe: ~140 us of copying and a place in the queue, ~180 us after the router's picks, and the block's other work hid only ~45 of them. The cards stood still for 12 % of a window at 1,500 tokens, and for 21 % of the first windows
-  after a long read. Now five threads a card compute such a half from the RAM it lies in, in 52-62 us, while the bus brings others. They use AVX-512 in 256-bit steps (a Xeon Bronze 3106 falls to 0.8 GHz under 512-bit products and holds 1.3 under
-  these), the card's own chains of products and tree of sums, and a table of its tanh that the card fills at the start, so a row has the same bits whoever made it. Every start compares 30,720 numbers of both; if one differed, or on a processor
-  without AVX-512, the experts would go over PCIe as before. The half follows into its VRAM slot later. In the timeline of a window at 1,500 tokens the wait for missing experts went from 728 to 56 us, the time in which no kernel runs from 1,656 to 838.
+  after a long read. Now five threads a card (nine when built with `AVX2=1`) compute such a half from the RAM it lies in, in 52-62 us on AVX-512, while the bus brings others. They use AVX-512, or AVX2 with FMA and BMI2 when
+  `build.sh` is given `AVX2=1` (the default build is AVX-512), in 256-bit steps (a Xeon Bronze 3106 falls to 0.8 GHz under 512-bit products and holds 1.3 under these), the card's own chains of products and tree of sums, and a table of its
+  tanh that the card fills at the start, so a row has the same bits whoever made it. Every start compares 30,720 numbers of both; if one differed, or on a processor without what it was built for (AVX-512, or AVX2 with FMA and BMI2 when
+  built with `AVX2=1`), the experts would go over PCIe as before. The half follows into its VRAM slot later. In the timeline of a window at 1,500 tokens the wait for missing experts went from 728 to 56 us, the time in which no kernel runs from 1,656 to 838.
   Three things made it work:
   - **The picks earlier.** One launch at the start of a MoE block has the router, the experts' input and the mixer's input product (`k_gwr`, `M5N_GWR`), so the host knows the missing halves ~35 us after the block's start instead of 87.
   - **Pages that stay where they are** (`M5N_HEXP_OWN`, `bench/mb_abit.cpp`, `bench/mb_reg.cu`). After some loads a processor was three times as slow, and neither its clock nor the RAM nor page faults said why. When RAM is short, Linux clears the
@@ -425,7 +426,7 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 
 ## Requirements
 
-- Two Tesla P100 16 GB (or two Quadro P5000 16 GB with `--p5000`, see below), CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), for the full writing speed a processor with AVX-512 and eight cores a card
+- Two Tesla P100 16 GB (or two Quadro P5000 16 GB with `--p5000`, see below), CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), for the full writing speed a processor with AVX-512, or AVX2 with FMA and BMI2 when built with `AVX2=1`, and eight cores a card
   (`M5N_CPU`; without them the missing experts go over PCIe, as before 31 Dec), about **52 GB of free RAM** for the pinned experts
   (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB. Conversations that wait take up to 8 GB more, as long as 6 GB stay free
   (`M5N_PARK_MIB=0`: none), pictures 1.8 GB from the first one on.
@@ -500,6 +501,7 @@ llama.cpp on the CPU (a current build that knows NemoChonk):
 
 ```bash
 bash engine-m5n/build.sh                       # -> engine-m5n/m5n (~1 minute; waits while free RAM is low)
+AVX2=1 bash engine-m5n/build.sh                # the processors' experts in AVX2 (FMA, BMI2), for a processor without AVX-512
 bash engine-m5n/build.sh --p5000               # -> engine-m5n/build-p5000/m5n (sm_61, M5N_P5000=1)
 ARCH=sm_61 bash engine-m5n/build.sh            # Titan Xp and other GP102 / GP104 cards ("Other cards" below)
 L=/path/to/llama.cpp
@@ -514,7 +516,7 @@ g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump eng
 ### Other cards
 
 We build and test on the P100 (sm_60) only. Since 31 Dec a window's joined launches (`M5N_GDPS=2`, `M5N_SJ`, `M5N_GWR`) want 56 SMs a card, because their 56 blocks wait for each other. The engine looks at the cards at the start and keeps to the
-launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work does not depend on it: a window's attention at once runs everywhere, the processors' experts where the processor has AVX-512. Three reports from other machines, the first two of that build too:
+launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work does not depend on it: a window's attention at once runs everywhere, the processors' experts where the processor has AVX-512 (or AVX2 with `AVX2=1` at build). Three reports from other machines, the first two of that build too:
 
 - **Two Titan Xp 12 GB** (sm_61; dexmac221, [#81](https://github.com/Megla123/Scream-P100/issues/81)): `ARCH=sm_61 bash engine-m5n/build.sh`,
   which also makes FP32 the default read. (A GP102 or GP104 runs FP16 at 1/64 of its FP32 rate: on these cards the default sm_60 build,
@@ -654,7 +656,8 @@ To test writing deep in a conversation without reading it every time, `M5N_STATE
 | `M5N_MTP_SURE`, `M5N_MTP_TAIL` | 1, 64 | the server: the head's drafts offered by its own certainty (0: by how the last ones fared); so many of the prompt's last tokens in the head's memory (0: it starts with the reply, at most 256). The same replies |
 | `M5N_MTP_TOKENS` | `serve/mtp_tokens.bin` | the tokens the head may draft, a bit each (`tools/mtp_tokens.py` makes the file from your own texts); 0: the whole vocabulary. The same replies |
 | `M5N_MTP_HIT`, `M5N_TOPW`, `M5N_KEEP1` | 1 | 0: a draft waits for all its experts; a sampled token's candidates row by row; the states back in 64 copies a card. The same replies |
-| `M5N_CPU` | auto (`run_server.sh`), 0 (test program) | writing: threads a card that compute the experts missing in VRAM from the RAM they lie in, [beside the bus](#how-it-works). auto: 5 where every card has eight cores of its own (of those a container or `taskset` leaves to the engine) and they know AVX-512, else none; 0: the missing experts go over PCIe. The same bits |
+| `M5N_CPU` | auto (`run_server.sh`), 0 (test program) | writing: threads a card that compute the experts missing in VRAM from the RAM they lie in, [beside the bus](#how-it-works). auto: 5 on AVX-512 (9 on an `AVX2=1` build, up to one less than the cores a card has) where every card has eight cores of its own (of those a container or `taskset` leaves to the engine) and the processor has what the build needs (AVX-512, or AVX2 with FMA and BMI2 in an `AVX2=1` build), else none; 0: the missing experts go over PCIe. The same bits |
+| `AVX2` (build) | 0 | 1: the processors' experts in AVX2 (FMA, BMI2), for a processor without AVX-512; 0: in AVX-512 (F, BW, DQ, VL). The engine checks the processor at the start and uses PCIe when it lacks what the build needs. The same bits |
 | `M5N_CPU_BUS`, `M5N_CPU_LATE`, `M5N_CPU_GAP`, `M5N_CPU_END`, `M5N_CPU_FIRST`, `M5N_CPU_SLOW` | 2, 2, 250, 8, 1, 110 | how the processor and the bus share the RAM. The bus helps with long batches only (1: by estimate, 0: never); pieces a half on its way into its slot; us worth of copies in a gap; halves at a window's end; a batch is handed out before the lists for the card; us a half from which a batch counts as disturbed (when most are, 64 blocks go over the bus). The same bits |
 | `M5N_HEXP_OWN`, `M5N_NUMA_BALANCE` | 1, 0 | the experts' RAM in private pages of the engine's own (0: `cudaHostAlloc`, also when the driver does not take them or too little RAM is free for them all); 1: Linux's NUMA balancing may move the engine's pages, as before |
 | `M5N_GWR`, `M5N_SJ`, `M5N_ATW`, `M5N_ATS`, `M5N_ATS_MIN` | 1, 1, 1, 1, 128 | writing in windows: the joined launches at a MoE block's start and end, the attention of all tokens at once past 2,048 positions and, from `ATS_MIN` positions on, below that (0: the launches before). The first two only on cards with 56 SMs or more. The same bits; `bench/mb_gwr.cu`, `mb_sdj.cu`, `mb_atw.cu`, `mb_ats.cu` |

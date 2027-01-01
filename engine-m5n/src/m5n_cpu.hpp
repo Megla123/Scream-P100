@@ -1,7 +1,7 @@
 // m5n_cpu.hpp (29 Dec 2026): a written window's experts that are not in VRAM, computed by the processor next to the card that owns their half,
 // straight from the RAM they wait in: the card's own bits (the same FMA chains, the same tree of sums, the same tanh), so nobody can tell where an
 // expert ran. Before, their weights went over PCIe first: ~120 us an expert, and a window of three tokens waited a quarter of its time for them.
-// AVX-512 (F, BW, DQ, VL), in 256-bit steps: a Xeon Bronze 3106 falls to 0.8 GHz under 512-bit products and holds 1.3 GHz under 256-bit ones
+// AVX-512 (F, BW, DQ, VL) or AVX2 (with FMA and BMI2), in 256-bit steps: a Xeon Bronze 3106 falls to 0.8 GHz under 512-bit products and holds 1.3 GHz under 256-bit ones
 #pragma once
 #include <atomic>
 #include <condition_variable>

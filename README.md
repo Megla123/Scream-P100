@@ -126,7 +126,7 @@ the reasoning's wording with the same final answer; the first 16 tokens matched 
 switches are separate: `FNX_P5000_PF` is the prompt path, `FNX_P5000_ROWS` the decode path. Details in
 [docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).<br>
 ⁶ On its own prompts at 125 W, not the shared tests above: new code through its server, with the model's MTP head drafting and the host CPU at its full clock, on
-the current upload (31 Dec, with the processors computing the experts the cards miss, `M5N_CPU`, which wants AVX-512; 153 the day before; every greedy reply the same; prose 136-149; a powersave governor costs more: [why](engine-m5n/README.md#host-cpu-clock)), and a
+the current upload (31 Dec, with the processors computing the experts the cards miss, `M5N_CPU`, which wants AVX-512, or AVX2 with FMA and BMI2 when built with `AVX2=1`; 153 the day before; every greedy reply the same; prose 136-149; a powersave governor costs more: [why](engine-m5n/README.md#host-cpu-clock)), and a
 33,577-token prompt read layer by layer from a cold expert cache in FP16 with short sums (a 4,198-token one 1,160). `M5N_PF_HALF=0` reads in
 FP32 (990 and 810). The edit: a Python file rewritten with docstrings, drafts from the conversation. ([Mistral 5 Nano](#-mistral-5-nano-an-engine-of-its-own))<br>
 ⁷ These builds read the prompt with f32 products where the P100 rounds f16 ones, so their answers are the P100's at rounding

@@ -3,6 +3,9 @@
 #   bash engine-m5n/build.sh                # sm_60, engine-m5n/m5n (the P100 build, unchanged)
 #   ARCH=sm_61 bash engine-m5n/build.sh     # Titan Xp and other GP102 / GP104 cards (README.md, "Other cards")
 #   bash engine-m5n/build.sh --p5000        # sm_61 (M5N_ARCH=61, M5N_P5000=1), engine-m5n/build-p5000/m5n
+#   AVX2=1 bash engine-m5n/build.sh         # the processors' experts in AVX2 + FMA + BMI2, for a processor without AVX-512
+# M5N_CPU (the processor's experts) is built for AVX-512 by default; AVX2=1 builds it for AVX2 + FMA + BMI2 instead.
+# The engine still checks the processor at the start and sends the missing experts over PCIe when it lacks what was built for.
 # The engine knows what it was built for: only an sm_60 build reads prompts in FP16 by default (serve/run_server.sh).
 # The m5n kernels already compute in f32 throughout (f16 only for K/V storage, cublasSgemm for the dense prompt GEMMs); the
 # P5000 build adds the target arch, the output directory and the explicit -DM5N_P5000=1 guard for its opt-in DP4A path.
@@ -24,6 +27,9 @@ avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
 [ "$(avail)" -lt 30 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
 CXX=${CXX:-g++-13}; PY=${PY:-python3}
 ARCH=${ARCH:-sm_60}
+AVX2=${AVX2:-0}
+CPU_DEF=; [ "$AVX2" = 1 ] && CPU_DEF=-DM5N_CPU_AVX2=1
+CPU_NOTE=; [ "$AVX2" = 1 ] && CPU_NOTE="; M5N_CPU AVX2"
 [[ "$ARCH" =~ ^sm_[0-9]+$ ]] || { echo "build: ARCH=$ARCH: sm_60 (the default) or sm_61"; exit 1; }
 FIX=${SASSFIX:-$D/../engine-mg/tools/sassfix.py}
 if [ "$ARCH" != sm_60 ] || [ "${M5N_SASSFIX:-1}" = 0 ] || [ ! -f "$FIX" ] || ! command -v "$PY" > /dev/null; then FIX=; fi
@@ -101,10 +107,10 @@ rm -f -- "$probe_src" "$probe_obj" "$probe_log"
 steps() {
   set -e
   if [ -z "$FIX" ]; then
-    "${NVC[@]}" -c -o "$W/m5n.o" "$D/src/m5n.cu"
+    "${NVC[@]}" $CPU_DEF -c -o "$W/m5n.o" "$D/src/m5n.cu"
   else   # nvcc's own steps with one more behind ptxas
     mkdir -p "$W/k"; cd "$W/k"
-    "${NVC[@]}" --keep --keep-dir "$W/k" --dryrun -c -o "$W/m5n.o" "$D/src/m5n.cu" 2>&1 | sed -n 's/^#\$ //p' > "$W/steps.sh"
+    "${NVC[@]}" $CPU_DEF --keep --keep-dir "$W/k" --dryrun -c -o "$W/m5n.o" "$D/src/m5n.cu" 2>&1 | sed -n 's/^#\$ //p' > "$W/steps.sh"
     awk -v py="$PY" -v fix="$FIX" -v perm="$(dirname "$FIX")/sassperm.py" -v pnames="${M5N_SASSPERM_KERNELS:-k_hg3,k_moe_up64,k_moe_half2}" -v rnames="${M5N_REUSE_KERNELS:-k_hg3,k_moe_up64,k_moe_half2,k_moe_dns}" -v names="${M5N_SASSFIX_KERNELS:-k_hgc,k_hg3,k_moe_up64,k_moe_half2,k_hgs,k_up_few,k_dn_few}" '
       /^[A-Za-z_][A-Za-z_0-9]*=/ { p = index($0, "="); v = substr($0, p + 1); gsub(/"/, "\\\"", v); print "export " substr($0, 1, p) "\"" v "\""; next }
       { print $0 " || exit 1" }
@@ -115,7 +121,7 @@ steps() {
   fi
   "${NV[@]}" -c -o "$W/gguf_min.o" "$D/src/gguf_min.cpp"
   "${NV[@]}" -c -o "$W/q4e_serve.o" "$D/src/q4e_serve.cpp"
-  "$CXX" -O3 -std=c++17 -Wall -c -o "$W/m5n_cpu.o" "$D/src/m5n_cpu.cpp"   # (M5N_CPU: the file asks for AVX-512 itself, and the engine looks at the processor before it uses it)
+  "$CXX" -O3 -std=c++17 -Wall $CPU_DEF -c -o "$W/m5n_cpu.o" "$D/src/m5n_cpu.cpp"   # (M5N_CPU: AVX-512, or AVX2 with AVX2=1; the engine checks the processor at start)
   nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/m5n.o" "$W/gguf_min.o" "$W/q4e_serve.o" "$W/m5n_cpu.o" -lcublas
 }
 rm -f "$OUT.new"
@@ -128,4 +134,4 @@ done
 wait $P || echo "build: failed, see $OUT.log"
 grep -iE "error|warning|CHECK" "$OUT.log" | head -30
 grep "^sassfix.*HFMA2" "$OUT.log" | awk '{a += $(NF-2); b += $NF; n++} END {if (n) print "sassfix: " n " kernels, bank conflicts " a " -> " b}'
-[ -x "$OUT.new" ] && mv "$OUT.new" "$OUT" && echo "build: $OUT ($ARCH)"
+[ -x "$OUT.new" ] && mv "$OUT.new" "$OUT" && echo "build: $OUT ($ARCH$CPU_NOTE)"
