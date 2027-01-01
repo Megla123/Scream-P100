@@ -1,6 +1,7 @@
 // q4e's serving side (q4e_serve.hpp): Strata's engine line protocol over ServeEngine. Plain C++17, no GPU
 #include "q4e_serve.hpp"
 #include "q4e_noise.hpp"
+#include "q4e_sam.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -28,8 +29,11 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 
 constexpr int TOPK_N = 64;      // a sampled token's candidates, as Strata's sampled path keeps them
 constexpr int PEN_CAP = 4096;   // penalty_last_n at most
-constexpr int LOOKUP_SCAN = 1 << 16;   // prompt lookup looks this far back (a scan of 768k tokens a window costs ~10 ms)
+constexpr int LOOKUP_SCAN = 1 << 16;   // linear prompt lookup ceiling when Q4E_LOOKUP_SAM=0 (a scan of 768k tokens a window costs ~10 ms)
 constexpr double PP_EVERY_MS = 200;    // PP lines at most this often (the last chunk's always)
+thread_local bool g_in_generate = false;
+thread_local uint64_t g_gen_epoch = 0;
+thread_local uint64_t g_gen_epoch_seq = 0;
 
 bool whole(const std::string& v, long long& out) {
     if (v.empty()) return false;
@@ -731,9 +735,23 @@ DraftHook default_drafts(ServeEngine& e, const ServeArgs& a) {
     // (Q4E_LOOKUP_AGREE=1, 1 Jan 2027, off: a short match whose first token is also the draft layer's is copied from, its chain not asked: more drafts, fewer of them right, code -2 %)
     const char* av = std::getenv("Q4E_LOOKUP_AGREE");
     const bool agree = av && std::string(av) == "1";
-    return [&e, K, KM, nmin_mtp, weak, nmax, agree](const std::vector<int>& ctx, int most, int cap) {
+    const bool use_sam = K > 0 && lookup_sam_on();
+    const int sam_horizon = lookup_sam_horizon();
+    auto sam = use_sam ? std::make_shared<IncrementalSAM>() : std::shared_ptr<IncrementalSAM>{};
+    auto sam_epoch = std::make_shared<uint64_t>(0);
+    return [&e, K, KM, nmin_mtp, weak, nmax, agree, sam, sam_epoch, sam_horizon](const std::vector<int>& ctx, int most, int cap) {
         int m = 0;
-        std::vector<int> d = K > 0 ? lookup_drafts(ctx, std::min({K, most, cap}), 3, nmax, &m) : std::vector<int>{};
+        std::vector<int> d;
+        if (K > 0) {
+            const int lroom = std::min({K, most, cap});
+            if (sam) {
+                const bool trust_app = g_in_generate && *sam_epoch == g_gen_epoch;
+                *sam_epoch = g_in_generate ? g_gen_epoch : 0;
+                d = lookup_drafts_sam(*sam, ctx, lroom, 3, nmax, sam_horizon, &m, trust_app);
+            } else {
+                d = lookup_drafts(ctx, lroom, 3, nmax, &m);
+            }
+        }
         e.copied = !d.empty();
         const int room = e.plans_drafts() ? most : std::min(most, cap);
         if (KM > 0 && (d.empty() || (m < nmin_mtp && !(agree && d[0] == e.first_draft(ctx.back()))))) {
@@ -839,6 +857,18 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
     // (up to the window: prompt lookup's long runs in edits), half as many after one that turned some down (fresh text)
     static const int dr0 = [] { const char* v = std::getenv("Q4E_SERVE_DRAFTS0"); return v ? std::max(1, std::atoi(v)) : 4; }();
     int dcap = std::min(W - 1, dr0);
+    struct SamEpochGuard {
+        const bool prev_in;
+        const uint64_t prev_epoch;
+        SamEpochGuard() : prev_in(g_in_generate), prev_epoch(g_gen_epoch) {
+            g_in_generate = true;
+            g_gen_epoch = ++g_gen_epoch_seq;
+        }
+        ~SamEpochGuard() {
+            g_in_generate = prev_in;
+            g_gen_epoch = prev_epoch;
+        }
+    } sam_guard;
     for (;;) {
         if (stopped()) return Finish::cancel;
         L.lap();
@@ -922,6 +952,8 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         std::vector<int> recent;
         Clock::time_point t0;
         std::vector<int> ctx;   // with drafts: the conversation (prompt lookup's), cur last
+        IncrementalSAM sam;     // per-slot incremental SAM (Q4E_LOOKUP_SAM=1, default)
+        bool sam_synced = false;
         long offered = 0, accepted = 0;
         double tried[2][16] = {}, stood[2][16] = {};   // per draft position, decayed: [0] the draft layer's, [1] lookups'
         bool full = false;      // its engine slot is full and no larger one is free yet: held (no windows) until one is
@@ -956,6 +988,8 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                       x.rounds);
         o.say(buf);
         x.decoding = false, x.full = false;
+        x.sam.release();
+        x.sam_synced = false;
         x.pk.reset();
         e.batch_end(i);
         std::fprintf(stderr, "q4e serve: slot %d done: %d tokens in %.0f ms (%s), %d windows, drafts %ld of %ld%s\n", i, x.produced, ms_since(x.t0),
@@ -1022,7 +1056,14 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             if ((x.pk && !sampled_drafts) || room <= 0) continue;
             if (i == 0) room0 = room;
             int m = 0;
-            if (a.lookup > 0) lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, a.lookup), 3, lookup_long(), &m);
+            if (a.lookup > 0) {
+                if (lookup_sam_on()) {
+                    lk[(size_t) i] = lookup_drafts_sam(x.sam, x.ctx, std::min(room, a.lookup), 3, lookup_long(), lookup_sam_horizon(), &m, x.sam_synced);
+                    x.sam_synced = true;
+                } else {
+                    lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, a.lookup), 3, lookup_long(), &m);
+                }
+            }
             if (!lk[(size_t) i].empty() && (m >= lk_min || a.spec <= 0)) src[(size_t) i] = 1, avail[(size_t) i] = (int) lk[(size_t) i].size();
             else if (a.spec > 0) src[(size_t) i] = 0, avail[(size_t) i] = std::min(room, a.spec);
         }
@@ -1354,6 +1395,8 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         if (bdrafts) {
             x.ctx = r.ids;
             x.ctx.push_back(tok);
+            x.sam.release();
+            x.sam_synced = false;
         }
         int busy = 0;
         for (const BSlot& y : bs) busy += y.decoding;
