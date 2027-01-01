@@ -131,6 +131,165 @@ inline void to_il32(const uint8_t* src, int nrows, int nb, uint8_t* dst) {
                 for (int p = 0; p < 9; ++p) std::memcpy(dst + ((((size_t) g * nb + b) * 9 + p) * 32 + l) * 16, row + (size_t) b * QB + 16 * p, 16);
         }
 }
+// MG_Q4C=1 (default): uniform Q4_K compaction inside IL32. When all 8 sub-blocks of every superblock share one scale and min,
+// pack each 32-row superblock group to 4352 B (136 B/block: 32 x float2(d*sc, dm*m) + 8 x 32 x uint4 nibbles) instead of 4608 B (144 B/block).
+// Non-uniform matrices fall back to stock 144 B IL32. MG_Q4C=0: off.
+constexpr int QBC = 136;
+inline int g_q4c = std::getenv("MG_Q4C") ? std::atoi(std::getenv("MG_Q4C")) : 1;
+inline float h2f_host(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    uint32_t f;
+    if (e == 0) {
+        if (m == 0) f = s << 31;
+        else {
+            int ee = -1;
+            uint32_t mm = m;
+            do ++ee, mm <<= 1; while (!(mm & 1024u));
+            f = (s << 31) | ((uint32_t) (127 - 15 - ee) << 23) | ((mm & 1023u) << 13);
+        }
+    } else if (e == 31) f = (s << 31) | 0x7f800000u | (m << 13);
+    else f = (s << 31) | ((e - 15 + 127) << 23) | (m << 13);
+    float r;
+    std::memcpy(&r, &f, 4);
+    return r;
+}
+inline bool is_uniform_q4k(const uint8_t* src, int nrows, int nb) {
+    const size_t nblk = (size_t) nrows * nb;
+    for (size_t i = 0; i < nblk; ++i) {
+        const uint8_t* b = src + i * QB;
+        const uint8_t* sc = b + 4;
+        const int d0 = sc[0] & 63, m0 = sc[4] & 63;
+        for (int j = 1; j < 8; ++j) {
+            const int dj = j < 4 ? (sc[j] & 63) : ((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4));
+            const int mj = j < 4 ? (sc[j + 4] & 63) : ((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4));
+            if (dj != d0 || mj != m0) return false;
+        }
+        uint16_t dh, mh;
+        std::memcpy(&dh, b, 2), std::memcpy(&mh, b + 2, 2);
+        const float d = h2f_host(dh), dm = h2f_host(mh);
+        const float ds = d * (float) d0, mm = dm * (float) m0;
+        if (!std::isfinite(ds) || !std::isfinite(mm)) return false;
+        if (ds != 0.f && d * 0.0625f * (float) d0 != ds * 0.0625f) return false;
+    }
+    return true;
+}
+inline void to_il32_c(const uint8_t* src, int nrows, int nb, uint8_t* dst) {
+    constexpr size_t GB = 32 * QBC, HO = 256;
+    for (int g = 0; g < nrows / 32; ++g)
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t* row = src + (size_t) (32 * g + l) * nb * QB;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + (size_t) b * QB;
+                uint8_t* grp = dst + ((size_t) g * nb + b) * GB;
+                uint16_t dh, mh;
+                std::memcpy(&dh, blk, 2), std::memcpy(&mh, blk + 2, 2);
+                const float ff[2] = {h2f_host(dh) * (float) (blk[4] & 63), h2f_host(mh) * (float) (blk[8] & 63)};
+                std::memcpy(grp + (size_t) l * 8, ff, 8);
+                for (int p = 0; p < 8; ++p) std::memcpy(grp + HO + ((size_t) p * 32 + l) * 16, blk + 16 + 16 * p, 16);
+            }
+        }
+}
+// compact IL32 k_lr (MG_Q4C=1, 136 B/block float2 headers): bit-exact to k_lr
+template <int TT, int RL, int WPB, int TS>
+__global__ void __launch_bounds__(WPB * 32) k_lr_c(const uint8_t* __restrict__ W, int nrows, int nb, const uint4* __restrict__ xh,
+                                                   const float* __restrict__ ssn, const float* __restrict__ un, float* __restrict__ y, int ldy,
+                                                   size_t segstride) {
+    constexpr int NT = WPB * 32;
+    constexpr size_t GB = 32 * QBC, HO = 256;
+    __shared__ __align__(16) uint4 xs[TS * TT * 32];   // [superblock][quarter word 8 q + wi][token]
+    __shared__ __align__(16) float2 s2[TS * TT * 4];   // [superblock][quarter][token]
+    const int tid = threadIdx.x, lane = tid & 31, g0 = (blockIdx.x * WPB + (tid >> 5)) * RL, ng = nrows >> 5;
+    const int seg = blockIdx.y, SEG = gridDim.y, bb = (nb * seg) / SEG, be = (nb * (seg + 1)) / SEG;
+    float s[RL][TT];
+#pragma unroll
+    for (int r = 0; r < RL; ++r)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) s[r][t] = 0.f;
+    const bool live = g0 < ng;
+    for (int bt = bb; bt < be; bt += TS) {
+        const int nt = min(TS, be - bt);
+        __syncthreads();
+        for (int i = tid; i < nt * TT * 32; i += NT) {
+            const int t = i % TT, j = i / TT;   // j: 32 superblock + 8 q + wi
+            xs[i] = __ldg(xh + ((size_t) t * nb + bt) * 32 + j);
+        }
+        for (int i = tid; i < nt * TT * 4; i += NT) {
+            const int t = i % TT, j = i / TT;
+            s2[i] = __ldg((const float2*) ssn + ((size_t) t * nb + bt) * 4 + j);
+        }
+        __syncthreads();
+        if (!live) continue;
+        for (int ib = 0; ib < nt; ++ib) {
+            const uint4* np[RL];
+            float D0[RL], D1[RL], E0[RL];
+#pragma unroll
+            for (int r = 0; r < RL; ++r) {
+                const uint8_t* gp = W + ((size_t) min(g0 + r, ng - 1) * nb + bt + ib) * GB;
+                const float2 df = __ldg(((const float2*) gp) + lane);
+                D0[r] = df.x;
+                D1[r] = df.x * 0.0625f;
+                E0[r] = -df.y;
+                np[r] = (const uint4*) (gp + HO) + lane;
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uint32_t w[RL][8];
+#pragma unroll
+                for (int r = 0; r < RL; ++r) {
+                    *(uint4*) &w[r][0] = __ldg(np[r] + (2 * q) * 32);
+                    *(uint4*) &w[r][4] = __ldg(np[r] + (2 * q + 1) * 32);
+                }
+                half2 h[RL][TT][4];
+#pragma unroll
+                for (int r = 0; r < RL; ++r)
+#pragma unroll
+                    for (int t = 0; t < TT; ++t)
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) h[r][t][k] = as_h2(0u);
+                const uint4* xq = xs + (ib * 32 + 8 * q) * TT;
+#pragma unroll
+                for (int wi = 0; wi < 8; ++wi) {
+                    uint4 xv[TT];
+#pragma unroll
+                    for (int t = 0; t < TT; ++t) xv[t] = xq[wi * TT + t];
+#pragma unroll
+                    for (int r = 0; r < RL; ++r) {
+                        const uint32_t v = w[r][wi], u = v >> 8;
+                        const half2 v0 = as_h2(v & 0x000F000Fu), v1 = as_h2(u & 0x000F000Fu), v2 = as_h2(v & 0x00F000F0u), v3 = as_h2(u & 0x00F000F0u);
+#pragma unroll
+                        for (int t = 0; t < TT; ++t) {
+                            h[r][t][0] = __hfma2(v0, as_h2(xv[t].x), h[r][t][0]);
+                            h[r][t][1] = __hfma2(v1, as_h2(xv[t].y), h[r][t][1]);
+                            h[r][t][2] = __hfma2(v2, as_h2(xv[t].z), h[r][t][2]);
+                            h[r][t][3] = __hfma2(v3, as_h2(xv[t].w), h[r][t][3]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < RL; ++r) {
+#pragma unroll
+                    for (int t = 0; t < TT; ++t) {
+                        const float2 f0 = __half22float2(__hadd2(h[r][t][0], h[r][t][1])), f1 = __half22float2(__hadd2(h[r][t][2], h[r][t][3]));
+                        const float2 sv = s2[(ib * 4 + q) * TT + t];
+                        float a = s[r][t];
+                        a = fmaf(D0[r], f0.x + f0.y, a);
+                        a = fmaf(D1[r], f1.x + f1.y, a);
+                        a = fmaf(E0[r], sv.x, a);
+                        s[r][t] = fmaf(E0[r], sv.y, a);
+                    }
+                }
+            }
+        }
+    }
+    if (!live) return;
+#pragma unroll
+    for (int r = 0; r < RL; ++r) {
+        const int row = (g0 + r) * 32 + lane;
+        if (g0 + r < ng)
+#pragma unroll
+            for (int t = 0; t < TT; ++t) y[seg * segstride + (size_t) t * ldy + row] = s[r][t] * un[t];
+    }
+}
 
 // k_lr's vectors: as k_mv16 scales and rounds them (S = 14 - the exponent of max |x|), laid out 8 q + wi within a superblock; ssn the
 // 32-value sums times 2^(S - 24), un = 2^(24 - S). STG 1: silu(gate) up of the FFN. One block of 1024 a token

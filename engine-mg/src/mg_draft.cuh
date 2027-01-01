@@ -225,7 +225,7 @@ struct Drafter {
     void kv_of(Card& K, Dev& d, int pos0, int n) {   // n rows into every layer's rings: from the vector in K.lx (a window's), or a read's piece in K.xa16
         const dim3 g(D2KV, n, D2L);
         if (n > WMAX) {
-            gemm_q4k(d.kv.d, d.kv.rows, d.kv.nb, K.xa16, n, d.kvb, KV5, K.st);
+            gemm_q4k(d.kv.d, d.kv.rows, d.kv.nb, K.xa16, n, d.kvb, KV5, K.st, d.kv.compact);
             k_d2_heads<1><<<g, HD, 0, K.st>>>(d.kvb, KV5, 0, nullptr, d.kns, pos0, THETA, d.Ks, d.Vs);
         } else if (nw) {
             E.lw_T(K, Engine::QKV, d.kv, K.lx, n, d.kvb, KV5);
@@ -270,7 +270,7 @@ struct Drafter {
             const int step = std::min(d2_piece, (int) tbuf);
             for (int a = r0; a < T; a += step) {
                 const int n = std::min(step, T - a);
-                gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st);
+                gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st, d.fc.compact);
                 const unsigned dk = d2_jk[c]++;
                 const size_t off = (size_t) (dk % XSLOTS) * tbuf * N;
                 CK(cudaMemcpyPeerAsync(O.dinbox + off, 1 - c, d.half, c, (size_t) n * (N / 2) * 4, K.st));
@@ -286,7 +286,7 @@ struct Drafter {
             const int step = std::min(d2_piece, (int) M.tmax);
             for (int a = r0; a < T; a += step) {
                 const int n = std::min(step, T - a);
-                gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st);
+                gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st, d.fc.compact);
                 k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part);
                 k_d2_join<<<n, 1024, 0, K.st>>>(K.part, K.X, K.jk++, c, nullptr, nullptr, d.x, d.encn, d.xn);
                 if (n > WMAX) k_rms_t<<<n, 1024, 0, K.st>>>(d.x, d.encn, nullptr, K.xa16, N, EPS);
