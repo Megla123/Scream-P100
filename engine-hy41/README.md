@@ -136,7 +136,8 @@ gap in the reference). The P100 (sm_60) build is unchanged.
 ### Another machine
 **RTX 4070 12 GB + RTX 3060 12 GB** (dexmac221): `ARCH=sm_86 bash build.sh`. A Xeon E5-2673 v3 (12 cores, AVX2 but no AVX-512), 128 GB of DDR3, PCIe 3.0 x16 without P2P. With 16k of
 context, chunks of 4,096 and no drafts it wrote at **31.8 tok/s** (median of twelve replies of 250 tokens) and at 29.2 after a prompt of 3,733 tokens, which it read at **517 tok/s**.
-3,536 expert halves fit in VRAM there (17 %), and the processor needs 37 us for one from RAM.
+3,536 expert halves fit in VRAM there (17 %), and the processor needs 37 us for one from RAM. The build of 31 December writes at **35.2 tok/s** there, that of 27 December at 31.5 on the same day
+(median of twelve greedy replies of 250 tokens, no drafts).
 
 ### A longer context
 `-c` sets the limit when the server starts (`64k` is the default). The limit itself costs nothing: the rows take their VRAM from the expert slots only as the

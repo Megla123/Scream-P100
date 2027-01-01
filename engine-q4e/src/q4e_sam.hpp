@@ -79,6 +79,11 @@ public:
 
     int size() const { return (int) indexed_.size(); }
     int num_states() const { return (int) st_.size(); }
+    // the tokens it lacks of ctx: the new ones, or all of them when ctx is another text
+    size_t missing(const std::vector<int>& ctx) const {
+        const size_t h = indexed_.size();
+        return h && h <= ctx.size() && std::memcmp(indexed_.data(), ctx.data(), h * sizeof(int)) == 0 ? ctx.size() - h : ctx.size();
+    }
 
     // O(1) amortized append of one token at position pos = indexed_.size().
     void append(int tok) {
@@ -334,5 +339,21 @@ inline std::vector<int> lookup_drafts_sam(IncrementalSAM& sam, const std::vector
                                           int* matched = nullptr, bool trust_append = false) {
     return sam.query(ctx, k, nmin, nmax, horizon, matched, trust_append);
 }
+
+// When a reply goes over from the scan to the automaton. On a Xeon Bronze 3106 a scan costs about 1.2 ns a token it passes and an append about 340 ns, so
+// building it for a new prompt costs as much as ~280 windows' scans (13 ms against 49 us at 41,000 tokens): a reply begins with the scans and goes over once
+// they have cost as much as the missing tokens would. A conversation that only grew is missing its new tokens alone, and goes over after a few windows. In one
+// longer than the scan reaches the automaton finds more than the scan: there a window pays for 8,192 tokens, about a quarter of its own time
+struct SamTurn {
+    size_t looks = 0, missing = 0, n0 = 0;
+    bool on = false;
+    void begin() { looks = 0, on = false; }
+    bool pays(const IncrementalSAM& sam, const std::vector<int>& ctx, int scan) {
+        if (on) return true;
+        if (!looks++) missing = sam.missing(ctx), n0 = ctx.size();
+        const size_t n = ctx.size(), add = missing + n - n0;
+        return on = n > (size_t) scan ? looks * 8192 >= add : looks * n >= 280 * add;
+    }
+};
 
 }  // namespace q4e

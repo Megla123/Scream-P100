@@ -155,6 +155,31 @@ class Text(unittest.TestCase):
                   "The zoom keeps the centre, so the labels do not move against the borders."]
         self.assertIsNotNone(self.first("think", "".join(f"{i}. {points[i % 5]}\n" for i in range(16, 90))))
 
+    def test_thinking_in_a_changing_order(self):
+        """#145: the same few lines again and again, never in the same order, so that no block stands back to back"""
+        lines = ["Let me write the tool call.", "OK, writing it now.", "I have everything I need.", "The file is src/main.c.", "Actually, let me just do it.",
+                 "I will call edit with the new text.", "Let me do it now.", "The old text must match exactly.", "Right.", "Now the call."]
+        for glue in ("\n\n", "\n", " "):
+            r, t = random.Random(3), "w " * 3000
+            while len(t) < 30000:
+                r.shuffle(lines)
+                t += glue.join(lines) + glue
+            self.assertIsNone(loops.periodic_tail(t, loops.MIN_P, loops.MAX_P, loops.THINK_SPAN, loops.THINK_COPIES))
+            at, hit = self.first("think", t)
+            self.assertLess(at, 12000)
+            self.assertGreaterEqual(hit[1], loops.MIXED_COPIES)
+            for part in ("text", "call"):
+                self.assertIsNone(self.first(part, t[:16000]))
+
+    def test_a_draft_that_repeats_a_line_is_work(self):
+        r = random.Random(4)
+        draw = "".join(f"ctx.save();\nctx.translate({r.randrange(900)}, {r.randrange(900)});\nctx.fillStyle = '{r.choice('abc')}{r.randrange(9999)}';\n"
+                       f"draw{r.randrange(999)}(ctx, {r.randrange(99)}, state.p{r.randrange(999)});\nctx.restore();\n" for _ in range(400))
+        self.assertGreater(draw[-8000:].count("ctx.restore();"), 20)
+        self.assertIsNone(self.first("think", draw))
+        rows = [".....####.......", "..####....####..", "................", "##............##"]      # a map drawn in characters
+        self.assertIsNone(loops.mixed_tail("\n".join(r.choice(rows) for _ in range(900))))
+
     def test_counting_is_not_a_loop(self):
         self.assertIsNone(self.first("think", " ".join(str(i * i) for i in range(20000))))
         self.assertIsNone(self.first("think", "".join(f"i={i}, j={j}: x[{j}]={i * j % 11} is not above x[{j + 1}]={i + j}, no swap.\n"

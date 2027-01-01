@@ -297,6 +297,9 @@ inline PleCtx3 ple_make_ctx3(int tok, int prev1, int prev2, int ple_eos, int ple
     return out;
 }
 
+// Rows from which the pool is asked: waking its threads takes longer than a short window's rows. On two Xeon Bronze 3106, one thread and the pool of 8: 5 rows
+// 74 and 177 us, 12 rows 253 and 253, 16 rows 333 and 259, 4,096 rows 40.7 and 8.5 ms (the loops before: 106, 337 and 442 us, 52.3 ms)
+constexpr int PLE_POOL_MIN = 16;
 // Persistent host worker pool (lazily started on first parallel_for call with nt > 1; cleanly joined on exit).
 class PleHostPool {
 public:

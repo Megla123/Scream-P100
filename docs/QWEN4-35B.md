@@ -206,6 +206,7 @@ seldom leaves by itself (QwenLM/Qwen4 #16 and #34, other engines too). The serve
 | a cycle of 2-5 steps, the same calls and results | 2 rounds (4 when numbers in the results differ) | the same note |
 | the same results again after the note | 1 or 2 more | the model sees only the first copy and the note; the repeats are left out of its prompt |
 | the same block of the thinking | 3 times over 2,000 characters | the thinking is closed and the model answers |
+| the same few sentences of the thinking in a changing order | one of them 8 times in the last 8,000 characters, and at least half of these are sentences that stand there 3 times or more | the same |
 | the same block of the answer, or of a call's arguments | 8 times over 16,000 or 40,000 characters | the reply ends with `finish_reason: length` |
 
 - The guard is on for `"family": "qwen4"`. `"loop_guard": false` in the config turns it off.
@@ -232,6 +233,12 @@ long. The table counts the replies that ran the looped call once more, half of t
   answer was right. An answer that wrote one line without end was stopped after 3,876 tokens.
 - In six replies to three hard questions and in three greedy agent steps, all without a loop, the guard did nothing.
 - A search over about 4,000 steps of real agent work with Qwen4 found one conversation with a loop and no false alarm.
+- (1 Jan 2027) A loop whose sentences come in a changing order has no block that stands back to back, or only a long one, so the guard saw
+  it late or not at all ([#145](https://github.com/Megla123/Scream-P100/issues/145), with a line count that sees it sooner). It now also
+  counts sentences. The count alone would have closed a good thinking of 148,000 characters, a program's draft with `ctx.restore();` 20 times
+  in 8,000 characters, so the repeated sentences must also be half of the text. Over 1,071 saved thinkings (16.9 million characters) the
+  guard closes none, and where one of their sentences stands 5 times or more, all that repeats is less than 2,000 of the 8,000 characters.
+  Of 80 loops that we made up it sees 78, half of them within 6,400 characters. It has not met a real one yet.
 
 The guard breaks a loop, it does not keep the model from starting one.
 

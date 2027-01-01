@@ -471,7 +471,7 @@ bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # or one
 `setup.sh --model qwen4_35b` writes two configs. `profile.json` serves four conversations at once; `profile-one.json`
 (`profile/qwen4-35b-q4e-768k-one.template.json`, `fill_profile.py --one-chat`) serves one at a time (others wait their turn):
 no extra slots, and the memory they took goes to the read's buffers, so prompts are read in chunks of 4,096 instead of 2,048
-(`Q4E_PF_CHUNK=4096`, `Q4E_KV_KEEP_TIER_MIB=1500`: a cache of ~85k positions on the cards, 0.34 GB free when serving). For one chat that
+(`Q4E_PF_CHUNK=4096`, `Q4E_KV_KEEP_TIER_MIB=1500`: a cache of ~145k positions on the cards, 85k until the afternoon of 1 Jan 2027; 0.33 GB free when serving). For one chat that
 is a long conversation it also writes a little faster ([the depth table](#the-writing-kernels-of-404-engine-30-dec-2026)).
 
 ```bash
@@ -740,6 +740,12 @@ the P100's kernels and bits.
 | `Q4E_BATCH_RATE` | 0 (four chats: 1) | (1 Jan) 1: a window of several conversations is planned with the prices of the kernels of 30 Dec and 1 Jan, and a row whose draft falls out goes to another conversation |
 | `Q4E_BATCH_CHAIN_MS` | 1.5 (four chats: 0.7) | the plan's price of an MTP chain step |
 | `Q4E_LOOKUP_LONG`, `Q4E_LOOKUP_AGREE`, `Q4E_GUESS_CUT` | off | (1 Jan) three ideas that [did not pay](#faster-again-reading-and-writing-1-jan-2027) |
+| `Q4E_LOOKUP_SAM` | 1 | (1 Jan, SetEveToZero's [#154](https://github.com/Megla123/Scream-P100/pull/154)) a long reply looks for its words in the whole conversation, through a suffix automaton (host RAM: ~0.1 MB a thousand tokens). It is built once that pays: after about 280 windows in a new conversation, after 8 to 93 in one of 66,000 to 768,000 tokens, where it finds more than the scan, and after a few in one that has only grown. 0: always a scan of the last 65,536 tokens |
+| `Q4E_LOOKUP_SAM_HORIZON` | 0 (no limit) | with it: so many tokens back at most |
+| `Q4E_PLE_HOST` | 1 | (1 Jan, SetEveToZero's [#153](https://github.com/Megla123/Scream-P100/pull/153)) the token table's and the n-gram table's rows with SSE2, and from 16 tokens at once on several threads: 4,096 tokens in 8.5 ms instead of 52 on two Xeon Bronze 3106. The same bits. 0: as before |
+| `Q4E_PLE_THREADS` | 8, or the machine's if fewer | with it: how many threads |
+| `Q4E_COMPACT_SNAPS` | 1 | (1 Jan, SetEveToZero's [#151](https://github.com/Megla123/Scream-P100/pull/151)) with one conversation the recurrence's second state takes only what its log needs: 415 MiB a card for more K/V. 0: the full size |
+| `Q4E_ROUTER_BF16` | 1 | (1 Jan, SetEveToZero's [#152](https://github.com/Megla123/Scream-P100/pull/152)) the routers only in BF16 where that is exact: 82 MiB a card, the same bits. 0: in F32, too |
 | `Q4E_PICK_CHECK` | 0 | (1 Jan, a test) 1: every sampled pick from `qtop`'s lists is made again from the whole row; a difference ends the engine |
 | `Q4E_BATCH_PROF` | 0 | 1: each window of several conversations, its plan and ms, on stderr |
 | `Q4E_CTX` | `--max-context` | positions of K/V (a multiple of 256) |
@@ -1118,7 +1124,9 @@ An assistant on our server changed its prompt 6 tokens before the end, so each o
 Now a prompt finds more places to go on from:
 
 - **Before the opening of the reply.** The states are saved in front of `<|im_start|>assistant` (within the prompt's last 16 tokens), not before
-  the last token, and the rest is read in one window. `Q4E_REPLY_HEAD=0`: as before.
+  the last token, and the rest is read in one window. `Q4E_REPLY_HEAD=0`: as before. The two read a prompt's last tokens in different pieces,
+  so the last bits differ and a greedy text may part where two words are about equally likely. On 96 greedy answers
+  [23 did](https://github.com/Megla123/Scream-P100/issues/145). Compare two builds with the same setting: each repeats itself word for word.
 - **Points along a read.** A read in chunks saves the states every 4,096 tokens near the prompt's end and less often farther back: each time the
   distance to the end doubles, so does the gap. A prompt that parts from this one close to its end reads up to ~5,000 tokens again, one that
   parts *d* tokens before it up to about 3 *d*. A point shares its conversation's pieces in the pool and costs its states only, ~38 MB a card.
@@ -1126,7 +1134,9 @@ Now a prompt finds more places to go on from:
 - **At the last question** (1 Jan 2027). A chunked read also saves the states where the prompt's last message begins, when that is a question: the chunk
   that would cross the place ends there. A chat app that puts the time or its notes into the last question only takes them out of it a turn later, so
   its next prompt goes on from this place and reads that question, its reply and the new question. There is none before a tool's result, nor within 64
-  tokens of where the read starts (a turn that only adds to the conversation). The chunk more costs 0.1 s on two Titan Xp.
+  tokens of where the read starts (a turn that only adds to the conversation). The chunk more costs 0.1 s on two Titan Xp
+  and 0.1-0.2 s on two P100, once. There, in conversations of 4,900, 7,600 and 11,400 tokens whose notes had changed, 169 tokens were read in 0.16 s, not
+  3,272, 1,913 and 1,588 in 1.5, 0.9 and 0.8 s, with the same answers.
   `Q4E_ASK_POINT=0`: none.
 - **A program's instructions.** With `"auto_pin": true` the server marks the system prompt and its tools as a
   [shared prefix](#a-shared-prefix-kept-parked-pin-stein3s-54), so a new conversation reads only what follows them. The instructions of several
@@ -1394,8 +1404,8 @@ runner, and they are the first `bench/coding` numbers we have seen for q4e.
 **404 Engine's writing kernels without peer access** (spamferkel, 30 Dec 2026, [#131](https://github.com/Megla123/Scream-P100/issues/131)): `Q4E_ON=joint,kdense,khead,moetg,rt1` writes 5 % faster at every depth, 113.0 → 118.7 tok/s in a short
 conversation and 100.9 → 105.8 after 29,693 tokens, with the same bits. (`joint` needs cards that reach each other and stays off here.) `leap`, which the Titan Xp's line above has as well, cost 17 % on this pair. It brings
 one launch for the experts' three matrices (`leapmoe`), and that one took the offset off Q6_K's weights with an f16 addition for each of them, which GP102 does at 1/64 of the f32 rate. This profile keeps Q6_K
-(`Q4E_KEEP_Q6K=1`); the Titan Xp's makes Q5_K of it, which has no such addition. Since 31 Dec these builds add in f32, to the same bits. **Nobody has measured that on a card yet**, so leave `leap` out, or try it and tell
-us. `Q4E_OFF=leapmoe` now takes that one launch out of `leap`.
+(`Q4E_KEEP_Q6K=1`); the Titan Xp's makes Q5_K of it, which has no such addition. Since 31 Dec these builds add in f32, to the same bits. On two Titan Xp that keep Q6_K, dexmac221 measured 104.9 tok/s with `leapmoe` before and **124.9** after (124.1 without that launch), so there `leap` can stay whole. It has
+not been measured on a P40 yet: try it and tell us. `Q4E_OFF=leapmoe` takes that one launch out of `leap`.
 
 Two things worth knowing before running one for a week:
 

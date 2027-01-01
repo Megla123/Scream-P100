@@ -4,7 +4,8 @@ engine-q35/serve_qwen4.py copies this file into Strata's serve/ and the server c
 is a function of the text alone, no engine and no model.
 
   Watch        looks at a reply while it is written: a block of text that comes back to back, in the thinking (digits and white
-               space may differ), in the answer, or in a tool call's arguments
+               space may differ), in the answer, or in a tool call's arguments; in the thinking also the same few sentences in
+               a changing order
   guarded      looks at the conversation: the steps an agent took since the user's last message.  Where the same calls came back with
                the same results the model gets a note; when it goes on all the same, it sees only the first of the copies and the
                note (the copies are what pulls it back).  A function of the messages alone: the conversation's next request has
@@ -20,6 +21,7 @@ THINK_SPAN, THINK_COPIES = 2000, 3      # thinking: a block at least 3 times ove
 TEXT_SPAN, CALL_SPAN, COPIES = 16000, 40000, 8   # an answer, a call's arguments: a table, a file or a wish may repeat a line for long
 MIN_P, MAX_P = 32, 8000                 # the block's length in characters
 MASKED_P = 300                          # ... of one that comes back under other numbers: a trace or a table has shorter rows
+MIXED_SPAN, MIXED_COPIES, MIXED_SHARE = 8000, 8, 0.5   # thinking: a sentence 8 times in the last 8,000 characters, half of which is such
 EVERY, KEEP = 256, 80000                # characters between two looks; the part's last characters looked at
 
 
@@ -59,6 +61,23 @@ def masked_tail(t):
     return None if (block + block).find(block, 1) < MASKED_P else (len(m) - start, p)
 
 
+_PIECE, _WORD = re.compile(r"\n|(?<=[.!?:;]) +"), re.compile(r"[^\W\d_]{3}")
+
+
+def mixed_tail(t):
+    """(times, length) of the sentence or line that comes back most when the thinking goes round among the same few in a changing
+    order, so that no long block stands back to back (#145): over 12 characters, MIXED_COPIES times in the last MIXED_SPAN, and what
+    stands there three times or more is MIXED_SHARE of the text.  The count alone is not enough: a draft of a program has a line such
+    as "ctx.restore();" 20 times, between new ones.  A row without a word (a table, a map drawn in characters) does not count."""
+    said = [" ".join(x.split()) for x in _PIECE.split(t[-MIXED_SPAN:])[1:]]
+    n = collections.Counter(said)
+    times, piece = max(((c, x) for x, c in n.items() if len(x) > 12 and _WORD.search(x)), default=(0, ""))
+    if times < MIXED_COPIES:
+        return None
+    again = sum(c * len(x) for x, c in n.items() if c >= 3 and _WORD.search(x))
+    return (times, len(piece)) if again >= max(THINK_SPAN, MIXED_SHARE * sum(map(len, said))) else None
+
+
 class Watch:
     """feed(part, text): part "think", "text" or "call"; gives (part, copies, block length) once the part's tail is a loop."""
 
@@ -83,6 +102,9 @@ class Watch:
                 hit = masked_tail(t)
                 if hit is not None:
                     return part, hit[0] / hit[1], hit[1]
+                hit = mixed_tail(t)
+                if hit is not None:
+                    return part, *hit
         return None if hit is None else (part, (len(t) - hit[0]) / hit[1], hit[1])
 
 

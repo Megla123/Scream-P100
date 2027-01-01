@@ -320,7 +320,9 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
 - **Reply:**
   - `to=self` messages stream as `reasoning_content`;
   - `to=commentary` and `to=user` messages stream as `content`;
-  - any other recipient is a tool call: an `<atem:function_calls>` block, its parameters typed by the tool's schema.
+  - any other recipient is a tool call: an `<atem:function_calls>` block, its parameters typed by the tool's schema. The model sometimes writes
+    `read.read` or `functions.read` for the tool `read`. The server takes that as `read` when no tool of the longer name was offered
+    ([#150](https://github.com/Megla123/Scream-P100/issues/150)) and says so in its log: `the model called read.read: taken as the offered tool read`.
 - **Sampling:** the GGUF's defaults (temperature 1.0, top_p 0.95, top_k 64) unless the request sets its own.
 - **Conversations:** a new prompt goes on from the longest prefix it shares with the last one, from a snapshot when the window layers'
   ring no longer holds that point, or from a parked conversation in RAM.
@@ -482,14 +484,19 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_NW` | 1 (cards with fewer than 56 SMs: 0) | the [writing kernels of 30 Dec](#writing-after-404-engines-ideas-30-dec-2026). 0: those of 22 Dec with their exchange and their drafter's block, and the model's bits of then |
 | `MG_JQ` | 1 | the windows' exchange as 15-bit integers. 0: the floats as they are. Counts only with `MG_NW=1` |
 | `MG_D2_NW` | 1 | 0: the drafter's block with the kernels of 22 Dec, the model with the new ones |
+| `MG_D2_INJ` | 1 | (1 Jan, SetEveToZero's [#155](https://github.com/Megla123/Scream-P100/pull/155)) a read's rows for the drafter go over as halves through the copy engine, and only the chunks it keeps are taken: reading +2 to +4 % at a fixed clock of 1,328 MHz (at 125 W the power limit sets the pace: 32,000 tokens as fast as before), the same bits. 0: as before |
+| `MG_D2_PIECE` | 256 | with it: rows at a time, up to 512 (~21 MiB a card more) |
 | `MG_TOPS` | 1 | a sampled reply's best logits come with every window. 0: a trip to the cards for every pick. The same replies |
 | `Q4E_COUPLE` | 1 | a sampled reply shares its noise with its drafts (404 Engine's idea). 0: the random numbers of before 30 Dec. The probabilities are the same |
 | `MG_D2_ROWS` | 0 | the drafter's block. 0: 4 or 8 rows as the text goes; 2-8: always this many (the last token and one draft less) |
 | `MG_D2_HOLD` | 48 | tokens of the first pause when drafts do not pay (0: drafts always). The replies are the same |
 | `MG_D2_QMIN` | 0 | 0: the planned number of drafts; above 0: drafts up to the first one with a confidence under it |
 | `MG_LR` | 1 | the interleaved rows and the windows' kernels. 0: the 20 Dec kernels (ggml's row order, one token at a time, no drafter, no snapshots) |
+| `MG_Q4C` | 1 (sm_60) | (1 Jan, SetEveToZero's [#156](https://github.com/Megla123/Scream-P100/pull/156)) a matrix whose blocks each have one scale is packed, 136 bytes a block instead of 144: 0.43 GiB a card less, the same bits. 0: as in the file |
 | `MG_WATTN` | 1 | with `MG_NW=0`: the windows' f16 attention (0: `k_attn_part`) |
 | `MG_XW` | 2 | with `MG_JQ=0`: floats a store of the windows' exchange (1: a count and a float) |
+| `MG_XDMA_WIN` | 0 | (1 Jan, SetEveToZero's [#157](https://github.com/Megla123/Scream-P100/pull/157)) 1: the windows' exchange through the cards' copy engines, the floats as they are (the same bits at every window size; the last ones are other than with 0 or `MG_JQ=0`). For machines whose cards write into each other slowly: on one under Windows 102 -> 146 tok/s. Two P100 under Linux that write fast: 99 -> 95. Needs P2P |
+| `MG_XDMA_MIN_T` | 2 | with it: windows from so many tokens on, shorter ones as before |
 | `MG_HALVES` | 1 | reading: a chunk in two halves on two streams, the same bits, +5 % |
 | `MG_PF3` | 4 | reading's product (sm_60; with `MG_PF_F16=1` on sm_61): 4 `k_gemm3`, 3 the same with the plain decoder everywhere, 0 `k_gemm` |
 | `MG_FA` | sm_60: 3; sm_61: 0 | reading's attention: 3 `k_fa2`, 2 the same without the one-head blocks, 1 `k_fa`, 0 the f32 kernels (`k_attn_part<2>` + `k_attn_comb`, the sm_61 default) |

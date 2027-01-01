@@ -132,6 +132,14 @@ def _tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False
     return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
 
+def _encoded(obj):
+    """JSON for the wire. A lone surrogate (a tool call with "\\ud800" in its arguments) has no UTF-8 bytes: it stays an escape."""
+    try:
+        return json.dumps(obj, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return json.dumps(obj).encode()
+
+
 def _raise(msg):
     raise jinja2.exceptions.TemplateError(msg)
 
@@ -294,6 +302,28 @@ class Engine:
         except queue.Empty:
             return None
 
+    def drain(self):
+        """The rest of an answer nobody reads any more, up to its DONE or ERR: left in the queue, it would be the next request's.
+        It returns in step or not at all: an engine that does not get there in 600 s is killed, and the server ends with it (_read)."""
+        def late():
+            try:
+                print("ds4_server: no end of an answer 600 s after its STOP", file=sys.stderr, flush=True)
+            finally:
+                self.p.kill()
+        t = threading.Timer(600, late)
+        t.daemon = True
+        try:
+            t.start()
+        except RuntimeError:   # no thread left for it
+            self.p.kill()
+        try:
+            self.send("STOP")
+        except OSError:   # the engine is gone, and the server is about to be
+            pass
+        while not (self.line(1.0) or "").startswith(("DONE ", "ERR ")):
+            pass
+        t.cancel()
+
 
 ENGINE = None
 
@@ -344,7 +374,7 @@ def parse_calls(text):
                 except ValueError:
                     pass
             args[k] = v
-        out.append(("tool", {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}))
+        out.append(("tool", {"name": name, "arguments": _encoded(args).decode()}))
     return out
 
 
@@ -456,7 +486,7 @@ class ChatStream:
         self.last = time.monotonic()
 
     def data(self, obj):
-        self.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
+        self.write(b"data: " + _encoded(obj) + b"\n\n")
 
     def event(self, delta, finish=None, **extra):
         self.data({**self.chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra})
@@ -481,7 +511,7 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, obj, ctype="application/json"):
-        b = obj.encode() if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False).encode()
+        b = obj.encode() if isinstance(obj, str) else _encoded(obj)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
@@ -593,6 +623,7 @@ class H(BaseHTTPRequestHandler):
 
         acquired = False
         done = None
+        owed = False   # the engine still owes the end of this answer
         try:
             if stream:
                 stream.start()
@@ -606,34 +637,24 @@ class H(BaseHTTPRequestHandler):
                 acquired = LOCK.acquire(timeout=1)
             STATE.update(busy=True, n_total=len(ids), n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
-            ENGINE.send(gen_line(ids, mx, body))
+            line = gen_line(ids, mx, body)
+            owed = True
+            ENGINE.send(line)
             pp = Parts(bool(effort))
             think, content, calls = [], [], []
             out = []
-            stopped = False
             while done is None:
                 line = ENGINE.line(1.0)
                 if line is None:
-                    try:
-                        service()
-                    except ClientDisconnected:
-                        if not stopped:
-                            ENGINE.send("STOP")
-                            stopped = True
-                        if not stream:
-                            raise
+                    service()
                     continue
                 if line.startswith("T "):
                     tok = int(line[2:])
                     out.append(tok)
                     STATE["n_decoded"] = len(out)
                     for kind, val in pp.feed(tok):
-                        if stream and not stopped:
-                            try:
-                                stream.part(kind, val)
-                            except ClientDisconnected:
-                                ENGINE.send("STOP")
-                                stopped = True
+                        if stream:
+                            stream.part(kind, val)
                         if kind == "tool":
                             calls.append(val)
                         else:
@@ -643,28 +664,23 @@ class H(BaseHTTPRequestHandler):
                 elif line.startswith("PP "):
                     p = line.split()
                     STATE["n_done"] = int(p[1]) - STATE["n_cache"]
-                    if stream and not stopped:
-                        try:
-                            stream.keepalive()
-                        except ClientDisconnected:
-                            ENGINE.send("STOP")
-                            stopped = True
-                    elif not stopped and self._gone(False):
-                        ENGINE.send("STOP")
-                        stopped = True
+                    if stream:
+                        stream.keepalive()
+                    elif self._gone(False):
+                        raise ClientDisconnected
                 elif line.startswith("DONE "):
+                    owed = False
                     done = line.split()
                 elif line.startswith("ERR "):
+                    owed = False
                     raise RuntimeError("engine: " + line[4:])
             for kind, val in pp.finish():
-                if stream and not stopped:
+                if stream:
                     stream.part(kind, val)
                 if kind == "tool":
                     calls.append(val)
                 else:
                     (think if kind == "r" else content).append(val)
-            if stopped:
-                raise ClientDisconnected
             # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <acc> <off> <reused>
             n, prompt_ms, decode_ms, fin, reused = int(done[1]), float(done[3]), float(done[4]), done[5], int(done[8])
             finish = "length" if fin == "length" else "tool_calls" if calls else "stop"
@@ -696,12 +712,6 @@ class H(BaseHTTPRequestHandler):
         except ClientDisconnected:
             self.close_connection = True
             print("ds4_server: the client left", file=sys.stderr, flush=True)
-            if acquired and done is None:   # the engine's reply to the STOP, so the next request starts clean
-                t_end = time.monotonic() + 600
-                while time.monotonic() < t_end:
-                    line = ENGINE.line(1.0)
-                    if line and (line.startswith("DONE ") or line.startswith("ERR ")):
-                        break
         except Exception as ex:
             print(f"ds4_server: failed: {ex}", file=sys.stderr, flush=True)
             if stream:
@@ -713,6 +723,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(500, {"error": {"message": str(ex)}})
         finally:
             if acquired:
+                if owed:
+                    ENGINE.drain()   # so the next request starts clean, whatever went wrong here
                 STATE.update(busy=False)
                 LOCK.release()
 

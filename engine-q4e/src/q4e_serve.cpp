@@ -738,13 +738,15 @@ DraftHook default_drafts(ServeEngine& e, const ServeArgs& a) {
     const bool use_sam = K > 0 && lookup_sam_on();
     const int sam_horizon = lookup_sam_horizon();
     auto sam = use_sam ? std::make_shared<IncrementalSAM>() : std::shared_ptr<IncrementalSAM>{};
-    auto sam_epoch = std::make_shared<uint64_t>(0);
-    return [&e, K, KM, nmin_mtp, weak, nmax, agree, sam, sam_epoch, sam_horizon](const std::vector<int>& ctx, int most, int cap) {
+    auto sam_epoch = std::make_shared<uint64_t>(0);   // the reply whose text it holds
+    auto turn = std::make_shared<std::pair<uint64_t, SamTurn>>();
+    return [&e, K, KM, nmin_mtp, weak, nmax, agree, sam, sam_epoch, turn, sam_horizon](const std::vector<int>& ctx, int most, int cap) {
         int m = 0;
         std::vector<int> d;
         if (K > 0) {
             const int lroom = std::min({K, most, cap});
-            if (sam) {
+            if (!g_in_generate || turn->first != g_gen_epoch) turn->first = g_gen_epoch, turn->second.begin();
+            if (sam && turn->second.pays(*sam, ctx, LOOKUP_SCAN)) {
                 const bool trust_app = g_in_generate && *sam_epoch == g_gen_epoch;
                 *sam_epoch = g_in_generate ? g_gen_epoch : 0;
                 d = lookup_drafts_sam(*sam, ctx, lroom, 3, nmax, sam_horizon, &m, trust_app);
@@ -952,8 +954,9 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         std::vector<int> recent;
         Clock::time_point t0;
         std::vector<int> ctx;   // with drafts: the conversation (prompt lookup's), cur last
-        IncrementalSAM sam;     // per-slot incremental SAM (Q4E_LOOKUP_SAM=1, default)
+        IncrementalSAM sam;     // per-slot incremental SAM (Q4E_LOOKUP_SAM=1, default); kept between requests: a conversation that only grew adds its new tokens
         bool sam_synced = false;
+        SamTurn sam_turn;
         long offered = 0, accepted = 0;
         double tried[2][16] = {}, stood[2][16] = {};   // per draft position, decayed: [0] the draft layer's, [1] lookups'
         bool full = false;      // its engine slot is full and no larger one is free yet: held (no windows) until one is
@@ -988,8 +991,6 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                       x.rounds);
         o.say(buf);
         x.decoding = false, x.full = false;
-        x.sam.release();
-        x.sam_synced = false;
         x.pk.reset();
         e.batch_end(i);
         std::fprintf(stderr, "q4e serve: slot %d done: %d tokens in %.0f ms (%s), %d windows, drafts %ld of %ld%s\n", i, x.produced, ms_since(x.t0),
@@ -1057,7 +1058,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             if (i == 0) room0 = room;
             int m = 0;
             if (a.lookup > 0) {
-                if (lookup_sam_on()) {
+                if (lookup_sam_on() && x.sam_turn.pays(x.sam, x.ctx, LOOKUP_SCAN)) {
                     lk[(size_t) i] = lookup_drafts_sam(x.sam, x.ctx, std::min(room, a.lookup), 3, lookup_long(), lookup_sam_horizon(), &m, x.sam_synced);
                     x.sam_synced = true;
                 } else {
@@ -1395,8 +1396,8 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         if (bdrafts) {
             x.ctx = r.ids;
             x.ctx.push_back(tok);
-            x.sam.release();
             x.sam_synced = false;
+            x.sam_turn.begin();
         }
         int busy = 0;
         for (const BSlot& y : bs) busy += y.decoding;

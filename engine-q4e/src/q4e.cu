@@ -5664,7 +5664,7 @@ struct Engine {
         std::vector<int> pos((size_t) n, 0), mpos((size_t) n, 0);
         int total_rows = 0;
         for (int s = 0; s < n; ++s) total_rows += lay[s];
-        if (ple_host_on() && PleHostPool::instance().threads() > 1 && total_rows >= 4 && total_rows <= TMAX) {
+        if (ple_host_on() && PleHostPool::instance().threads() > 1 && total_rows >= PLE_POOL_MIN && total_rows <= TMAX) {
             struct Job { int tok, cell, slot; PleCtx3 ctx; };
             Job jobs[TMAX];
             for (int s = 0, row = 0; s < n; ++s) {
@@ -5930,7 +5930,7 @@ struct Engine {
         const auto wt0 = std::chrono::steady_clock::now();
         if (T < 1 || T > TMAX) throw std::runtime_error("q4e: window size");
         ple_ask(toks, T, hist);
-        if (ple_host_on() && PleHostPool::instance().threads() > 1 && T >= 4) {
+        if (ple_host_on() && PleHostPool::instance().threads() > 1 && T >= PLE_POOL_MIN) {
             PleCtx3 ctxs[TMAX];
             const int h0 = (int) hist.size();
             for (int t = 0; t < T; ++t) {
@@ -6799,7 +6799,9 @@ class Served : public ServeEngine {
             }
             start = head;
         }
-        // windows of TMAX up to the opening of the reply, a checkpoint, then the rest in one (the same bits as any split). The last token
+        // windows of TMAX up to the opening of the reply, a checkpoint, then the rest in one. Another split gives the same numbers but for
+        // their last bits (a chunk, a window and a single token add in different orders), so with Q4E_REPLY_HEAD=0 a greedy text may part
+        // where two words are about equally likely (#145); the same split gives the same text every time. The last token
         // read alone (the rest kept: a parked prompt back, the same prompt again) checkpoints too when there is none just before it:
         // Strata's server cuts a reply at its thinking budget and sends the prompt again with the thinking, which goes back there
         // (11 Dec: without it a parked prompt that came back read all 15,845 tokens again, 9 s, instead of the thinking's 1,007)
