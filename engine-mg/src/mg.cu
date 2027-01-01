@@ -1226,8 +1226,19 @@ struct MgServe : q4e::ServeEngine {
         while (k < (int) a.size() && k < n && a[(size_t) k] == b[k]) ++k;
         return k;
     }
+    // the snapshot to go on from when a prompt shares p tokens with a conversation, -1: none (rewind's rule)
+    int snap_for(const std::vector<Snap>& v, int p) const {
+        const int slack = std::min(M.ctx, M.swa_window + M.tmax) - M.swa_window;
+        int b = -1, kept = 0;
+        for (int i = 0; i < (int) v.size(); ++i) {
+            const int s = v[(size_t) i].pos, k = s >= p ? (v[(size_t) i].hi - p <= slack ? p : 0) : s;
+            if (k > kept) b = i, kept = k;
+        }
+        return b;
+    }
     // a request's ids: the conversation in RAM that shares more with them comes onto the cards; one that the request would write over goes
-    // to RAM first (mg_park.cuh)
+    // to RAM first (mg_park.cuh). When they share only its beginning (30 Dec: the same instructions, another conversation) it stays in RAM and
+    // the cards get a copy up to one of its snapshots
     void batch_adopt(const int* ids, int n) override {
         if (pk.budget == 0 || !g_il) return;
         const int here = snaps.empty() ? 0 : snaps.back().pos;   // what can go to RAM (a read that was cancelled leaves toks short of its prompt)
@@ -1241,7 +1252,7 @@ struct MgServe : q4e::ServeEngine {
             const int s = common(pk.disk[(size_t) i].toks, ids, n - 1);
             if (s > bs) d = i, b = -1, bs = s;
         }
-        if (here >= 1024 && same < here / 2) {
+        if (here >= 1024 && (same < here / 2 || here - same >= park_lost)) {
             if (b >= 0) pk.parked[(size_t) b].used = ++pk.clock_;
             if (d >= 0) pk.disk[(size_t) d].used = Parker::wall();   // (not the one the disk's limit lets go of)
             const std::vector<int> want = b >= 0 ? pk.parked[(size_t) b].toks : d >= 0 ? pk.disk[(size_t) d].toks : std::vector<int>();
@@ -1256,6 +1267,9 @@ struct MgServe : q4e::ServeEngine {
                 for (int i = 0; i < (int) pk.disk.size(); ++i)
                     if (pk.disk[(size_t) i].toks == want) d = i;
             }
+            if (b < 0 && d < 0 && same >= 1024)   // nothing shares more than the one just parked: its beginning
+                for (int i = 0; i < (int) pk.parked.size(); ++i)
+                    if (pk.parked[(size_t) i].nprompt == here && common(pk.parked[(size_t) i].toks, ids, n - 1) >= std::min(same, here)) b = i, bs = same;
         }
         if (d >= 0) {
             const double t0 = now_s();
@@ -1271,6 +1285,20 @@ struct MgServe : q4e::ServeEngine {
         }
         if (b < 0) return;
         const double t0 = now_s();
+        if (Conv& o = pk.parked[(size_t) b]; bs < o.nprompt / 2 || o.nprompt - bs >= park_lost) {
+            const int j = snap_for(o.snaps, bs);
+            if (j < 0) return;   // nothing to go on from: read from 0, and it stays
+            Snap& s = o.snaps[(size_t) j];
+            const int at = s.pos;
+            for (auto& x : snaps) pk.drop(x);
+            snaps.clear(), nprompt = 0;
+            pk.global_kv(o, at, false, o.nprompt);
+            toks.assign(o.toks.begin(), o.toks.begin() + at);
+            pk.restore(s), hi = s.hi, o.used = ++pk.clock_;
+            pk.take(snaps, at, hi);
+            std::fprintf(stderr, "mg serve: the first %d tokens of a conversation of %d from RAM in %.0f ms (%d shared)\n", at, o.nprompt, (now_s() - t0) * 1e3, bs);
+            return;
+        }
         Conv v = std::move(pk.parked[(size_t) b]);
         pk.parked.erase(pk.parked.begin() + b);
         for (auto& s : snaps) pk.drop(s);
@@ -1294,6 +1322,7 @@ struct MgServe : q4e::ServeEngine {
     std::string vram(long mib, int gpu) override { return vram_lend(M, mib, gpu, (int) std::max(toks.size(), (size_t) hi) + 4096); }
     bool vram_lent() const override { return g_lent; }
     int nprompt = 0;
+    int park_lost = env("MG_PARK_LOST") ? std::max(1, std::atoi(env("MG_PARK_LOST"))) : 16384;   // a conversation is parked before a request writes over this much of it
     // MG_LOG_TOKS=FILE (21 Dec, for the drafter's offline judge): every conversation as int32 n_prompt, n, ids
     void log_toks() {
         static const char* f = env("MG_LOG_TOKS");
@@ -1331,8 +1360,11 @@ struct MgServe : q4e::ServeEngine {
     int prefill(const int* ids, int n, const std::function<bool(int)>& chunk_done) override {
         ReadPower::Hold power_hold(n);   // MG_READ_POWER: the higher limit while a long read runs (q4e's)
         int next = -1;
+        const int start = g_il ? first_message(ids, n) : 0;
         for (int i = 0; i < n;) {
-            const int pos = (int) toks.size(), T = g_il && n - i <= short_read ? std::min(WMAX, n - i) : std::min(M.tmax, n - i);
+            const int pos = (int) toks.size();
+            int T = g_il && n - i <= short_read ? std::min(WMAX, n - i) : std::min(M.tmax, n - i);
+            if (i < start) T = std::min(T, start - i);
             if (pos + T > M.ctx) throw std::runtime_error("the prompt is longer than the context");
             const int end = pos + n - i;
             row0 = 0;
@@ -1349,12 +1381,24 @@ struct MgServe : q4e::ServeEngine {
             }
             toks.insert(toks.end(), ids + i, ids + i + T);
             i += T;
+            if (i == start) pk.take(snaps, pos + T, hi);
             if (!chunk_done(i)) return -1;
         }
         nprompt = (int) toks.size();
         if (dr) dr->new_reply();
         if (g_il) pk.take(snaps, nprompt, hi);
         return next;
+    }
+    // MG_SNAP_START (30 Dec): where the conversation's first message ends (the instructions and the tools), as a count of ids, when it is read
+    // now and is MG_SNAP_START tokens or longer; else 0. A snapshot there lets another conversation with the same instructions go on from it
+    int snap_start = env("MG_SNAP_START") ? std::max(0, std::atoi(env("MG_SNAP_START"))) : 2048;
+    int first_message(const int* ids, int n) const {
+        if (snap_start <= 0) return 0;
+        for (int t : toks)
+            if (t == 200008) return 0;
+        for (int i = 0; i < n; ++i)
+            if (ids[i] == 200008) return (int) toks.size() + i + 1 >= snap_start && n - i - 1 > short_read ? i + 1 : 0;
+        return 0;
     }
     int row0 = 0;   // the logits row of the prompt's last token (a read through windows)
     int short_read = env("MG_SHORT") ? std::atoi(env("MG_SHORT")) : 2 * WMAX;
