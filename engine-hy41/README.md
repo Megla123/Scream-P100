@@ -284,7 +284,7 @@ Build with CUDA 11.8 (`CXX` defaults to `g++-11` for `sm_35`/`sm_37`, `-DHY41_K8
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 AVX2=1 bash engine-hy41/build.sh
 ```
 
-Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU) + dual Xeon E5-2680 v3 (AVX2), Hy4.1 Flash 220B INT4 + 33.2 GiB Engram + DFly 2.1 + Host-RAM Vision at **1M context** (`HY41_KV_HOST=-1`, `HY41_KV_VRAM=65536`, `HY41_SEQ_LOAD=1`):
+Measured on **one Tesla K80** (dual GK210, 2× 12 GB / `11,441 MiB` per die exposed as 2 CUDA devices, `sm_37`, 130 W/die) + dual Xeon E5-2680 v3 (AVX2), Hy4.1 Flash 220B INT4 + 33.2 GiB Engram + DFly 2.1 + Host-RAM Vision at **1M host-RAM-tiered context** (`HY41_KV_HOST=-1`, `HY41_KV_VRAM=65536`: 64k sparse KV in VRAM, overflow FP16 KV in Node-1 host RAM, `HY41_SEQ_LOAD=1`):
 - `938/3,328` GPU slots at full 1M (`2,390` expert slots free), 2.0× faster cold load (`658.9 s`), ~140 GB host RAM (+25.3 GiB host FP16 KV).
 - 35.6k read / write (130 W): **88.67 tok/s** read, **15.75 tok/s** after-long / **17.99 tok/s** fresh (`6/6` needle at 21.3k, Host-RAM Vision PNG verified).
 

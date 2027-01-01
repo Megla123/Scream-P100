@@ -1664,8 +1664,8 @@ Build with CUDA 11.8 and `g++-11` (standalone; `INK2_SKIP_LLAMA=1` builds only t
 CUDA=/usr/local/cuda-11.8 HOST_CXX=g++-11 bash engine-inkling2/build.sh --k80
 ```
 
-Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU), Inkling 2 Mini 26.4B `NVFP4` + DFlash 2 + CPU
-Vision at 1M context (`INK2_KV_HOST=1 INK2_PF_TILE=1`, `KV8` **lossy** past row 65,536, `bench/bench.py`):
+Measured on **one Tesla K80** (dual GK210, 2× 12 GB / `11,441 MiB` per die exposed as 2 CUDA devices, `sm_37`, 130 W/die), Inkling 2 Mini 26.4B `NVFP4` + DFlash 2 + CPU
+Vision at 1M host-RAM-tiered context (`INK2_KV_HOST=1 INK2_PF_TILE=1`: first 65,536 rows in VRAM, overflow KV8 **lossy** in host RAM ~16 GiB, `bench/bench.py`):
 
 | Metric | 130 W (1M + DFlash 2 + CPU Vision) |
 |---|---:|

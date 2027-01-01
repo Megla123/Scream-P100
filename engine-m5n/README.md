@@ -509,8 +509,8 @@ Build with CUDA 11.8 (`CXX` defaults to `g++-11` for `sm_35`/`sm_37`, and `sassf
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-m5n/build.sh
 ```
 
-Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU), Mistral 5 Nano 95B `MXFP4` + MTP at 1M context
-(`M5N_KI_Q8=1 M5N_CHUNK=4096 M5N_KVRAM_ON=16384 M5N_KVRING=16384`, CPU Vision `m5n_vis`, `bench/bench.py`):
+Measured on **one Tesla K80** (dual GK210, 2× 12 GB / `11,441 MiB` per die exposed as 2 CUDA devices, `sm_37`, 130 W/die), Mistral 5 Nano 95B `MXFP4` + MTP at 1M host-RAM-tiered context
+(`M5N_KI_Q8=1 M5N_CHUNK=4096 M5N_KVRAM_ON=16384 M5N_KVRING=16384`, KV tiered to host RAM ~8.6 GB, CPU Vision `m5n_vis`, `bench/bench.py`):
 
 | Metric | 130 W (1M + MTP + CPU Vision, `M5N_KI_Q8=1` lossy) |
 |---|---:|

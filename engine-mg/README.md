@@ -572,7 +572,7 @@ Build with CUDA 11.8 (`CXX` defaults to `g++-11` for `sm_35`/`sm_37`, and `sassf
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-mg/build.sh
 ```
 
-Measured on 2× Tesla K80 12 GB (`sm_37`, 130 W/GPU, Muse Glimmer 1.5 30B `INT4-Q4_K`, 384k–512k context, `MG_LR=0 MG_FA=0 MG_K80_PF=1`):
+Measured on one Tesla K80 (dual GK210, 2× 12 GB / `11,441 MiB` per die exposed as 2 CUDA devices, `sm_37`, 130 W/die, Muse Glimmer 1.5 30B `INT4-Q4_K`, 384k–512k context in VRAM, `MG_LR=0 MG_FA=0 MG_K80_PF=1`):
 - **Reading (prefill):** **52.2 tok/s** (up from ~8–11 tok/s on emulated FP16).
 - **Writing (decode):** **10.4–10.7 tok/s**.
 

@@ -172,8 +172,9 @@ Two environment gotchas on this hardware, learned the hard way:
 > We have no K80: we check that the builds compile and that the P100's kernels stay what they were, not how a K80 runs. If something is wrong
 > on yours, open an issue and mention SocketSmith there.
 
-Verified on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, R470 driver, CUDA 11.8,
-`g++-11`, P2P enabled, 130 W/GPU) with dual Xeon E5-2680 v3 (AVX2), temperature 0.
+Verified on **one Tesla K80** (a single dual-GPU card with **2× 12 GB GK210 dies**, `sm_37`, `11,441 MiB` usable per die, exposed as two CUDA devices with P2P over the internal PLX bridge, R470 driver, CUDA 11.8, `g++-11`, 130 W per die / 260 W card) with dual Xeon E5-2680 v3 (AVX2), temperature 0.
+
+> **1M context is host-RAM-tiered / host-RAM-bound:** The 24 GB total VRAM across both K80 dies does not hold 1M tokens of KV cache by itself. Each 1M-capable engine keeps the recent/active KV tier (and/or pooled index) in VRAM and spills the remaining KV cache into mapped host RAM (requiring ~24 GB host RAM for `ink2`, ~64 GB for `m5n`, ~96 GB for `q4e`, and ~140–147 GB for `hy41`/`ds4` V4.1), so capacity and long-context attention past the VRAM tier are host-RAM-bound.
 
 ### Building for `sm_37` (CUDA 11.8 + `g++-11`)
 
@@ -189,7 +190,7 @@ CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v41 VNNI=0 AVX2=1 bash engine-ds4/bui
 Give it time: the optimizer of CUDA 11.8 works on one core. On our old Xeon E5-1620, beside other builds, `q4e` took 54 minutes and Muse Glimmer more than
 half an hour, the others 3 to 10 minutes each.
 
-### Results — 2× Tesla K80 12 GB (130 W/GPU)
+### Results — 1× Tesla K80 (2× 12 GB GK210 dies, 130 W/die)
 
 | Engine | Model & Quant | Context | Key K80 Switches | Reading (Prefill) | Writing (Fresh / After Long) |
 |---|---|---:|---|---:|---:|
@@ -222,7 +223,7 @@ The index keys that stay exact but lie in RAM (`Q4E_KPOOL_HOST`, `M5N_KI_HOST`) 
 
 - `Q4E_KPOOL_Q8=1` (default `0`, **lossy**): quantizes pooled QSA index keys to symmetric per-block int8 + f32 scale, halving 1M Kpool VRAM (~2.6 GiB/card saved). The 1M K80 numbers above were measured with `Q4E_KPOOL_Q8=1`; `6/6` passed on 50k multi-needle, but top-k passage selection can differ slightly from exact fp16 keys.
 - `Q4E_KPOOL_HOST=0|1|mtp|N` (default `0`, **exact**): keeps pooled index keys in mapped host RAM (`mtp` = MTP layer only, `1`/`all` = all QSA layers, `N` = last `N` layers) with zero quantization loss.
-- `Q4E_GRAPH_SHORT_T=N` (default `Q4E_GRAPH_T`, **exact**): captures short-context (`pos < QSA_LONG`) verification graphs up to `N` tokens while keeping long-context graphs capped at `Q4E_GRAPH_T`, fitting 2×12 GB VRAM. With `3` instead of `1` on two K80, a window of two tokens takes 29.07 ms (was 32.05) and one of three 37.69 ms (was 40.16); the other widths stay within 0.8 %. The first token's logits and 64 greedy tokens of four prompts came out the same.
+- `Q4E_GRAPH_SHORT_T=N` (default `Q4E_GRAPH_T`, **exact**): captures short-context (`pos < QSA_LONG`) verification graphs up to `N` tokens while keeping long-context graphs capped at `Q4E_GRAPH_T`, fitting 2×12 GB VRAM. With `3` instead of `1` on a K80 (2× GK210), a window of two tokens takes 29.07 ms (was 32.05) and one of three 37.69 ms (was 40.16); the other widths stay within 0.8 %. The first token's logits and 64 greedy tokens of four prompts came out the same.
 - `Q4E_K80_HUGEPAGE=1` (default `0`, **exact**): aligns `>= 2 MiB` host allocations to 2 MiB with `MADV_HUGEPAGE`.
 
 See [SWITCHES.md](SWITCHES.md#tesla-k80-sm_37-switches) for the full list, and each engine's own section:
