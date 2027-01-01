@@ -28,6 +28,12 @@ struct Drafter {
     } D[NC];
     // 30 Dec: the block through the windows' kernels (Engine::nw; MG_D2_NW=0: its launches of 21-22 Dec)
     const bool nw = E.nw && !(env("MG_D2_NW") && std::atoi(env("MG_D2_NW")) == 0);
+    // fast read-chunk injection (MG_D2_INJ=1, default): half-width peer DMA + fused k_d2_cat_rms + skip early rfeat; MG_D2_INJ=0: off
+    // MG_D2_PIECE (default 256, 0 B extra VRAM; up to 512): rows of a read chunk's features injected at a time
+    int d2_inj = env("MG_D2_INJ") ? std::atoi(env("MG_D2_INJ")) : 1;
+    int d2_piece = env("MG_D2_PIECE") ? std::max(128, std::min(512, std::atoi(env("MG_D2_PIECE")))) : PIECE;
+    std::atomic<unsigned> d2_rec[NC] = {};
+    unsigned d2_jk[NC] = {};
     int R = env("MG_D2_ROWS") ? std::atoi(env("MG_D2_ROWS")) : 0;     // the block's rows (a guess less); 0: 4 or 8 as the text goes (rows())
     bool own_rows = false;
     float qmin = env("MG_D2_QMIN") ? (float) std::atof(env("MG_D2_QMIN")) : 0.f;   // > 0: drafts up to the first with q under it (no plan)
@@ -176,7 +182,7 @@ struct Drafter {
         deq_q4k_row(M.embd + (size_t) D2MASK * NBN * QB, NBN, m.data());
         CK(cudaMemcpy(d.maskrow, m.data(), N * 4, cudaMemcpyHostToDevice));
         d.lx.xh = (uint4*) dalloc(K, (size_t) WMAX * d.fc.nb * 32 * 16), d.lx.ssn = falloc(K, (size_t) WMAX * d.fc.nb * 8), d.lx.un = falloc(K, LWP * WMAX);
-        const size_t P = PIECE, W = WMAX;
+        const size_t P = (size_t) d2_piece, W = WMAX;
         d.x = falloc(K, P * N), d.xn = falloc(K, P * N), d.cx = falloc(K, W * N), d.dyn = falloc(K, W * D2DYN), d.dynp = falloc(K, W * D2DYN * D2SEG);
         d.qkv = falloc(K, 6 * W * D2QKV), d.o = falloc(K, W * QC), d.gu = falloc(K, 6 * W * 2 * FFC), d.logits = falloc(K, W * VH);
         d.half = falloc(K, P * N / 2), d.kvb = falloc(K, P * KV5);
@@ -258,14 +264,35 @@ struct Drafter {
         Card& K = M.cards[c];
         Dev& d = D[c];
         CK(cudaSetDevice(c));
-        for (int a = r0; a < T; a += PIECE) {
-            const int n = std::min(PIECE, T - a);
-            gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st);
-            k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part);
-            k_d2_join<<<n, 1024, 0, K.st>>>(K.part, K.X, K.jk++, c, nullptr, nullptr, d.x, d.encn, d.xn);
-            if (n > WMAX) k_rms_t<<<n, 1024, 0, K.st>>>(d.x, d.encn, nullptr, K.xa16, N, EPS);
-            else k_lrprep<0><<<n, 1024, 0, K.st>>>(d.xn, N, NBN, K.lx);
-            kv_of(K, d, pos0 + a, n);
+        const size_t tbuf = std::max((size_t) M.tmax, (size_t) WMAX * 6);
+        if (d2_inj && E.xdma) {
+            Card& O = M.cards[1 - c];
+            const int step = std::min(d2_piece, (int) tbuf);
+            for (int a = r0; a < T; a += step) {
+                const int n = std::min(step, T - a);
+                gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st);
+                const unsigned dk = d2_jk[c]++;
+                const size_t off = (size_t) (dk % XSLOTS) * tbuf * N;
+                CK(cudaMemcpyPeerAsync(O.dinbox + off, 1 - c, d.half, c, (size_t) n * (N / 2) * 4, K.st));
+                CK(cudaEventRecord(K.evx[dk % XSLOTS], K.st));
+                d2_rec[c].store(dk + 1, std::memory_order_release);
+                while (d2_rec[1 - c].load(std::memory_order_acquire) < dk + 1) std::this_thread::yield();
+                CK(cudaStreamWaitEvent(K.st, O.evx[dk % XSLOTS], 0));
+                k_d2_cat_rms<<<n, 1024, 0, K.st>>>(d.half, K.dinbox + off, c, nullptr, d.encn, n <= WMAX ? d.xn : nullptr, n > WMAX ? K.xa16 : nullptr);
+                if (n <= WMAX) k_lrprep<0><<<n, 1024, 0, K.st>>>(d.xn, N, NBN, K.lx);
+                kv_of(K, d, pos0 + a, n);
+            }
+        } else {
+            const int step = std::min(d2_piece, (int) M.tmax);
+            for (int a = r0; a < T; a += step) {
+                const int n = std::min(step, T - a);
+                gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st);
+                k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part);
+                k_d2_join<<<n, 1024, 0, K.st>>>(K.part, K.X, K.jk++, c, nullptr, nullptr, d.x, d.encn, d.xn);
+                if (n > WMAX) k_rms_t<<<n, 1024, 0, K.st>>>(d.x, d.encn, nullptr, K.xa16, N, EPS);
+                else k_lrprep<0><<<n, 1024, 0, K.st>>>(d.xn, N, NBN, K.lx);
+                kv_of(K, d, pos0 + a, n);
+            }
         }
         CK(cudaStreamSynchronize(K.st));
     }
