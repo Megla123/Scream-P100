@@ -233,6 +233,26 @@ expert, attention, band and mat-vec paths. This host's page-lock limit is 200 Gi
 model at a time (`ds4`'s ~115 GB or `hy41`'s 77 GB), not both together. See
 [engine-ds4/README.md](../engine-ds4/README.md) and [engine-hy41/README.md](../engine-hy41/README.md).
 
+## Tesla K80 (`sm_37`) switches
+
+Native `ARCH=sm_37` (CUDA 11.8 + `g++-11`) builds and 2×12 GB / 1M-context tiering switches ([KEPLER.md](KEPLER.md#tesla-k80-sm_37-gk210--native-builds-across-all-seven-engines)):
+
+| Switch | Default | Output effect | What it does |
+|---|---|---|---|
+| `Q4E_KPOOL_Q8` | 0 | **lossy** (int8 index keys) | `engine-q4e`: stores pooled QSA index keys as symmetric int8 + f32 scale, halving 1M Kpool VRAM (~2.6 GiB/card saved) |
+| `Q4E_KPOOL_HOST` | 0 | exact | `engine-q4e`: places slot 0 pooled index keys in mapped host RAM (`mtp`, `1`/`all`, or last `N` layers) |
+| `Q4E_GRAPH_SHORT_T` | `Q4E_GRAPH_T` | exact | `engine-q4e`: caps short-context (`< QSA_LONG`) verification graphs separately from long-context `Q4E_GRAPH_T` |
+| `Q4E_K80_HUGEPAGE` | 0 | exact | `engine-q4e`: 2 MiB-aligned `MADV_HUGEPAGE` host allocations |
+| `FNX_WARM_MAXT`, `FNX_WIN_GRAPH_CAP` | `sm_37`: 5 / 6; others: `MAXT` / 0 | exact | `strata-split-2`: bounds warmed/cached window CUDA graphs to fit 12 GB VRAM |
+| `FNX_K80_PF_ATTN_F32`, `FNX_K80_YIELD`, `FNX_NUMA_PLE` | 0 / 0 / unset | exact (f32 attn differs slightly from f16) | `strata-split-2`: opt-in FP32 prompt attention (`FNX_ARCH < 53`), `cudaDeviceScheduleYield`, NUMA binding for PLE table |
+| `MG_K80_PF`, `MG_K80_MV`, `MG_K80_TRACE` | `sm_37`: 1/0/0; others: 0/0/0 | exact (f32) | `engine-mg`: vectorized Q4_K→F32 + chunked `cublasSgemm` prefill (`MG_K80_PF`), FP32 decode mat-vec (`MG_K80_MV`, requires `MG_LR=0`), dispatch trace |
+| `M5N_KI_Q8` | 0 | **lossy** (int8 index keys) | `engine-m5n`: stores MQA indexer keys as int8 + f32 scale (132 B/pos vs 256 B/pos; uses versioned state magic `0x6d356e32`) |
+| `M5N_KI_HOST` | 0 | exact | `engine-m5n`: keeps fp16 MQA indexer keys in NUMA-local mapped host RAM |
+| `M5N_K80_YIELD` | 0 | exact | `engine-m5n`: opt-in `cudaDeviceScheduleYield` before context creation |
+| `INK2_KV_HOST`, `INK2_PF_TILE`, `INK2_MAX_PARTS`, `INK2_K80_YIELD` | K80 auto / 0 | `KV8` **lossy** past `INK2_KV8_F16` | `engine-inkling2`: two-tier host KV8, tiled online-softmax prefill, bounded decode attention splits, yield schedule |
+| `HY41_KV_HOST`, `HY41_KV_VRAM`, `HY41_KV_NODE`, `HY41_SEQ_LOAD` | `HY41_K80`: -1 / 65536 / auto / auto; others: 0 | exact | `engine-hy41`: two-tier sparse KV in mapped host RAM past `HY41_KV_VRAM`, NUMA node hint, sequential tensor loader |
+| `DS4_KV_HOST`, `DS4_KV_VRAM`, `DS4_KV_NODE`, `DS4_KI_Q8`, `DS4_SEQ_LOAD` | `DS4_ARCH < 53`: -1 / 65536 / auto / -1 / 1; others: 0 | `DS4_KI_Q8=1` **lossy**; others exact | `engine-ds4`: V4.1 two-tier host KV, NUMA node hint, int8 indexer keys, sequential expert loader |
+
 ## Pictures on a card (`--vram-elastic`)
 
 Off unless the profile has `"vram_elastic": true` (`setup.sh --pictures-gpu` writes it, with the vision block's

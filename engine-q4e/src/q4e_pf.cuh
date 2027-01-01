@@ -624,19 +624,56 @@ __device__ __forceinline__ void q8_dec32(const Raw& r, float* o) {
             o[16 + 4 * k + b] = (t32_byte(wb[k], b) - 128.f) * d1;
         }
 }
+__device__ __forceinline__ float t32_sbyte(uint32_t w, int k) {   // signed byte k of (w ^ 0x80808080u) as exact float
+    return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7540u | (uint32_t) k)) - 8388736.f;
+}
 template <int TY>
 __device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float* o) {
     const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
-    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // the f16 units as floats (exact)
-        uint4 u[4];
-        iq_dec<TY>(r, (k0 >> 6) & 3, h, u);
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // K80/Titan direct FP32 decode (avoids emulated half2 shims on sm_37)
+        const int j = (k0 >> 6) & 3;
+        if constexpr (TY == T_IQ4_XS) {
+            const float d = t32_h(r.c.x);
+            const uint32_t sh = r.c.x >> 16;
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const uint32_t uw[4] = {u[q].x, u[q].y, u[q].z, u[q].w};
+            for (int i = 0; i < 2; ++i) {
+                const int ib = 2 * j + i;
+                const int ls = (int) (((r.c.y >> (8 * (ib >> 1) + 4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
+                const float dd = d * (float) (ls - 32);
+                const uint4 w = i ? r.b : r.a;
+                const uint32_t wa4[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float2 f = __half22float2(u2h(uw[k]));
-                o[8 * q + 2 * k] = f.x, o[8 * q + 2 * k + 1] = f.y;
+                for (int k = 0; k < 4; ++k) {
+                    uint32_t lo, hi;
+                    iq4_lut8(wa4[k], lo, hi);
+                    const uint32_t v = (h ? hi : lo) ^ 0x80808080u;
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) o[16 * i + 4 * k + b] = t32_sbyte(v, b) * dd;
+                }
+            }
+        } else {   // IQ3_S
+            const uint32_t scb = (r.b.z >> (8 * j)) & 0xFFu, fl = (r.b.w >> 7) & 512u;
+            const float d = t32_h(r.b.w) * (fl ? 0.25f : 1.f);
+            const uint32_t qhw = j < 2 ? r.b.x : r.b.y;
+            const uint32_t qsw[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float dd = d * (float) (1 + 2 * (int) ((scb >> (4 * i)) & 0xFu));
+                const uint32_t qh = (qhw >> (8 * (2 * (j & 1) + i))) & 0xFFu;
+                const uint32_t w = qsw[2 * i + h], sw = i ? r.c.y : r.c.x;
+#pragma unroll
+                for (int lp = 0; lp < 2; ++lp) {
+                    const int l = 2 * h + lp;
+                    const uint32_t g1 = iq3_grid(((w >> (16 * lp)) & 0xFFu) | ((qh << (8 - 2 * l)) & 256u) | fl);
+                    const uint32_t g2 = iq3_grid(((w >> (16 * lp + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u) | fl);
+                    const uint32_t sb = (sw >> (8 * l)) & 0xFFu;
+                    const uint32_t v1 = iq3_signed(g1, sb) ^ 0x80808080u, v2 = iq3_signed(g2, sb >> 4) ^ 0x80808080u;
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        o[16 * i + 8 * lp + b] = t32_sbyte(v1, b) * dd;
+                        o[16 * i + 8 * lp + 4 + b] = t32_sbyte(v2, b) * dd;
+                    }
+                }
             }
         }
     } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
@@ -1879,6 +1916,95 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
             }
         }
         if (gm) {   // the four threads of a quarter (tj ^ 1, tj ^ 2: the same ti, the same warp)
+#pragma unroll
+            for (int h = 0; h < JB / 4; ++h) {
+                float v = gmax[h];
+                v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+                v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+                if (t < T && (tj & 3) == 0 && (j0 / 64 + h) * 4 < gms) gm[(size_t) t * gms + (j0 / 64 + h) * 4 + (tj >> 2)] = v;
+            }
+        }
+    }
+}
+template <int JB>
+__global__ void __launch_bounds__(256) k_pf_idx_score_q8(const float* __restrict__ iq, const __half* __restrict__ Kpool,
+                                                         const float* __restrict__ KpoolS, int r0, int T, float* __restrict__ sc, int scs,
+                                                         float* __restrict__ gm = nullptr, int gms = 0) {
+    constexpr int NB = 16 * JB;
+    __shared__ float4 qs[64][9], ks[NB][9];
+    const int j0 = blockIdx.x * NB, t0 = blockIdx.y * 64, tid = threadIdx.x;
+    const int tn = min(64, T - t0);
+    const int nvt = (r0 + t0 + tn) >> 2;
+    if (j0 >= nvt) return;
+    const int tj = tid & 15, ti = tid >> 4;
+    const int8_t* const kp_base = (const int8_t*) Kpool;
+    float score[4][JB];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < JB; ++j) score[i][j] = 0.f;
+    for (int h = 0; h < IDX_H; ++h) {
+        float acc[4][JB];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < JB; ++j) acc[i][j] = 0.f;
+        for (int d0 = 0; d0 < IDX_D; d0 += 32) {
+            __syncthreads();
+            for (int e = tid; e < 64 * 8; e += 256) {
+                const int row = e >> 3, c4 = e & 7;
+                const int t = min(t0 + row, T - 1);
+                qs[row][c4] = *(const float4*) (iq + (size_t) t * IDX_H * IDX_D + h * IDX_D + d0 + 4 * c4);
+            }
+            for (int e = tid; e < NB * 8; e += 256) {
+                const int row = e >> 3, c4 = e & 7;
+                const int j = min(j0 + row, nvt - 1);
+                const uint32_t w = __ldg((const uint32_t*) (kp_base + (size_t) j * IDX_D + d0 + 4 * c4));
+                const float4 v = i8x4f(w);
+                ks[row][c4] = make_float4(v.y, v.z, v.w, v.x);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int c4 = 0; c4 < 8; ++c4) {
+                float4 qq[4], kk[JB];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) qq[i] = qs[ti + 16 * i][c4];
+#pragma unroll
+                for (int j = 0; j < JB; ++j) kk[j] = ks[tj + 16 * j][c4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < JB; ++j) acc[i][j] += qq[i].x * kk[j].w + qq[i].y * kk[j].x + qq[i].z * kk[j].y + qq[i].w * kk[j].z;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < JB; ++j) score[i][j] += fmaxf(acc[i][j], 0.f) * 0.08838834764831845f;
+    }
+    float ksc[JB];
+#pragma unroll
+    for (int j = 0; j < JB; ++j) {
+        const int jj = j0 + tj + 16 * j;
+        ksc[j] = jj < nvt ? __ldg(KpoolS + jj) : 0.f;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int t = t0 + ti + 16 * i;
+        const int nv = (r0 + t + 1) >> 2;
+        float gmax[JB / 4];
+#pragma unroll
+        for (int h = 0; h < JB / 4; ++h) gmax[h] = -1.f;
+#pragma unroll
+        for (int j = 0; j < JB; ++j) {
+            const int jj = j0 + tj + 16 * j;
+            if (t < T && jj < nv) {
+                const float sv = score[i][j] * ksc[j];
+                sc[(size_t) t * scs + jj] = sv;
+                gmax[j >> 2] = fmaxf(gmax[j >> 2], sv);
+            }
+        }
+        if (gm) {
 #pragma unroll
             for (int h = 0; h < JB / 4; ++h) {
                 float v = gmax[h];

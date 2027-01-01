@@ -130,6 +130,25 @@ def long_reply(n=300):
 
 
 @test
+def verify_profile_counts():
+    log = TMP / "engine.err"
+    start = log.stat().st_size if log.exists() else 0
+    e = Engine(["--spec", "2"], Q4E_SERVE_PROF=1)
+    toks, done, _, _ = e.gen([1, 2, 3], max_new=24)
+    assert e.close() == 0
+    assert toks == FALLBACK, toks
+    lines = log.read_bytes()[start:].decode().splitlines()
+    rows = [dict(item.split("=") for item in line.split()[2:]) for line in lines if line.startswith("q4e verify: ")]
+    assert any(int(row["T"]) > 1 for row in rows), rows
+    for row in rows:
+        assert int(row["offered"]) == (int(row["T"]) - 1) * int(row["rounds"]), row
+        assert 0 <= int(row["accepted"]) <= int(row["offered"]), row
+    assert sum(int(row["accepted"]) for row in rows) == int(done[5]), rows
+    assert sum(int(row["offered"]) for row in rows) == int(done[6]), rows
+    assert sum(int(row["rounds"]) for row in rows) + int(done[5]) == len(toks) - 1, rows
+
+
+@test
 def drafts_leave_the_reply_unchanged():
     s = script(TMP / "s2.txt", [([5, 6], long_reply())])
     plain = Engine(Q4E_MOCK_SCRIPT=s)

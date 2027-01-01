@@ -11,6 +11,7 @@
 #   F16=1 bash engine-q4e/build.sh --p5000            # comparison build: the P100's f16 prompt path on sm_61, build-f16/
 #   ARCH=sm_52 CUBLAS=1 bash engine-q4e/build.sh      # f32 builds only: the read's dense products through cuBLAS when
 #                                                     # Q4E_PF_CUBLAS=1 is set (not the same bits; docs/Q4E.md, M40 section)
+#   CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-q4e/build.sh   # two Tesla K80 (Kepler sm_37; CUDA 11.8)
 #
 # --p5000: the same sources for two Quadro P5000 (sm_61, docs/Q4E.md#two-quadro-p5000-16-gb) into build-p5000/. GP104's FP16
 # arithmetic runs at 1/64 of f32, so the prompt path's tiles and products are f32 there (k_gemm32); the decode windows were f32
@@ -71,9 +72,10 @@ mkdir -p "$B"
 TITAN=()
 if [ "$ARCH" = sm_61 ] && [ "$P5000" = 0 ]; then TITAN=(-DQ4E_TITAN); fi
 if [ "$ARCH" = sm_52 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
-# ARCH=sm_35: Quadro K6000 (Kepler): the same f32 prompt path as sm_52 (Q4E_TITAN);
-# CUDA 11.8 emulates no f16 arithmetic on sm_35, so src/q4e_sm52.cuh supplies all four ops.
-if [ "$ARCH" = sm_35 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
+# ARCH=sm_35 / sm_37: Quadro K6000 (Kepler sm_35) / Tesla K80 (Kepler sm_37): the same f32 prompt path as sm_52
+# (Q4E_TITAN); CUDA 11.8 emulates no f16 arithmetic on Kepler, so src/q4e_sm52.cuh supplies all four ops.
+if [ "$ARCH" = sm_35 ] || [ "$ARCH" = sm_37 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
+if [ "$ARCH" = sm_37 ]; then TITAN+=(-DQ4E_K80); fi
 NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}")
 # explicit P5000 / V100 guards for card-specific code paths
 [ "$P5000" = 1 ] && NV+=(-DQ4E_P5000=1)
@@ -81,7 +83,7 @@ NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag
 # CUBLAS=1 (off unless set): src/q4e_pf_read.cuh's Q4E_PF_CUBLAS path, linked with cuBLAS; the Q4E_TITAN f32 builds only
 LIBS=()
 if [ "${CUBLAS:-0}" = 1 ]; then
-  [ ${#TITAN[@]} -gt 0 ] || die "CUBLAS=1 is for the f32 prompt path only (ARCH=sm_52, sm_35, or sm_61 without --p5000)"
+  [ ${#TITAN[@]} -gt 0 ] || die "CUBLAS=1 is for the f32 prompt path only (ARCH=sm_52, sm_35, sm_37, or sm_61 without --p5000)"
   NV+=(-DQ4E_PF_CUBLAS)
   LIBS=(-lcublas)
   say "CUBLAS=1: the read's dense products through cuBLAS when Q4E_PF_CUBLAS=1 is set at run time"
