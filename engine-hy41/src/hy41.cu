@@ -15,9 +15,6 @@
 #include "hy41_av.cuh"
 #include "hy41_band.cuh"
 #include "hy41_learn.cuh"
-#ifndef HY41_K80
-#define HY41_K80 0
-#endif
 #if !HY41_P5000 && !HY41_K80
 #include "hy41_chain_run.cuh"
 #endif
@@ -782,7 +779,7 @@ struct Engine {
         if (table) pin.emplace_back([&] {   // behind the experts, on HY41_ENGRAM_NODE (or non-GPU NUMA node when both GPUs share a socket)
             while (there[lim - 1].load() < NC) { if (bad) return; std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
             int eg_node = engram_node;
-#ifdef HY41_K80
+#if HY41_K80
             if (eg_node < 0 && !access("/sys/devices/system/node/node1", F_OK) && card_node(K[0].dev) == card_node(K[1].dev))
                 eg_node = card_node(K[0].dev) == 0 ? 1 : 0;   // both GPUs share one socket: keep Engram on the other socket so GPU-local RAM stays free for experts
 #endif
@@ -821,7 +818,7 @@ struct Engine {
         });
         std::atomic<long> waited{0};
         const int load_th = env_i("HY41_LOAD_THREADS", 12);
-#ifdef HY41_K80
+#if HY41_K80
         const bool seq_load = env_i("HY41_SEQ_LOAD", load_th <= 4 ? 1 : 0) != 0;
 #else
         const bool seq_load = env_i("HY41_SEQ_LOAD", 0) != 0;
@@ -990,7 +987,7 @@ struct Engine {
             C.ns = (int) (ns_card[C.c] = ns);
         }
         // HY41_KV_HOST: 1 = force sparse l.cache in NUMA-local mapped host RAM; 0 = VRAM only; -1 (auto) = enable when full ctx won't fit in VRAM slots
-#ifdef HY41_K80
+#if HY41_K80
         const int kvh_env = env_i("HY41_KV_HOST", -1);
 #else
         const int kvh_env = env_i("HY41_KV_HOST", 0);
@@ -1004,7 +1001,7 @@ struct Engine {
             if (std::min(ns_card[0], ns_card[1]) < need_min) kv_host = true;
         }
         if (kv_host) {
-#ifndef HY41_K80
+#if !HY41_K80
             throw std::runtime_error("hy41: HY41_KV_HOST requires a Kepler (HY41_K80 / ARCH=sm_37) build");
 #endif
             kv_vram = std::min(a.ctx, std::max(0, env_i("HY41_KV_VRAM", 65536)) / KV_STEP * KV_STEP);
@@ -1743,7 +1740,7 @@ struct Engine {
         mv(C, b, T); lap(C, 2);
         if (a.virt) cudaStreamQuery(C.s);
         dbg(C, il, "qr", C.qr, T * QLR * 4), dbg(C, il, "kvr", C.kvr, T * KROW * 4), dbg(C, il, "gt", C.gt, T * H * HD * 4);
-        k_mla_prep<<<dim3(T, sp ? 3 : 2), 256, 0, C.s>>>(C.qr, l.qn, C.kvr, l.cn, l.cache, sp ? 0 : RING, C.ik, l.ikn, C.pos, base, sp ? l.cache_h : nullptr, sp ? kv_vram : 0); lap(C, 3);
+        k_mla_prep<<<dim3(T, sp ? 3 : 2), 256, 0, C.s>>>(C.qr, l.qn, C.kvr, l.cn, l.cache, sp ? 0 : RING, C.ik, l.ikn, C.pos, base HY41_KVH_ARG(sp ? l.cache_h : nullptr, sp ? kv_vram : 0)); lap(C, 3);
         b.add(l.qb, C.qr, QLR, C.q, H * HD);
         if (pick) b.add(l.iqb, C.qr, QLR, C.iq, IXH * IXD);
         mv(C, b, T); lap(C, 4);
@@ -1755,7 +1752,7 @@ struct Engine {
         const int most = sp ? std::min(p0 + T, MAXSEL) : std::min(p0 + T, SWA), subs = (most + MSUB - 1) / MSUB;
         const int nr = std::max(1, std::min(subs, 224 * MHG / (H * T))), per = (subs + nr - 1) / nr;
         dbg(C, il, "qa", C.qa, T * H * KVL * 4);
-        k_mla_part<<<dim3(nr, H / MHG, T), 256, 0, C.s>>>(C.qa, C.q, base, l.cache, C.pos, sp ? 0 : 1, pick ? sel : nullptr, pick ? nsel : nullptr, H, per, -1, C.opart, C.ml, sp ? l.cache_h : nullptr, sp ? kv_vram : 0); lap(C, 7);
+        k_mla_part<<<dim3(nr, H / MHG, T), 256, 0, C.s>>>(C.qa, C.q, base, l.cache, C.pos, sp ? 0 : 1, pick ? sel : nullptr, pick ? nsel : nullptr, H, per, -1, C.opart, C.ml HY41_KVH_ARG(sp ? l.cache_h : nullptr, sp ? kv_vram : 0)); lap(C, 7);
         k_mla_comb<<<dim3(H, T, 4), 128, 0, C.s>>>(C.opart, C.ml, l.sink, nr, C.oc, H); lap(C, 8);
         dbg(C, il, "oc", C.oc, T * H * KVL * 4);
         b.add(l.vb, C.oc, H * KVL, C.ao, H * HD, 0, HD, KVL, step ? C.gt : nullptr);

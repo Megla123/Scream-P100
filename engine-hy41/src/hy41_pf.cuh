@@ -480,10 +480,12 @@ struct Keys {
     const __half* rows;
     int base, window;
     const int *list, *n;              // [t][TOPPOOL], [t]
-    const __half* rows_h = nullptr;   // HY41_KV_HOST two-tier: sparse rows >= vram_n in Node-1 host RAM
+#if HY41_K80
+    const __half* rows_h = nullptr;   // HY41_KV_HOST: the sparse layers' rows from position vram_n on, in RAM
     int vram_n = 0;
+#endif
     __device__ __forceinline__ const __half* row_at(int pos) const {
-#ifdef HY41_K80
+#if HY41_K80
         if (rows_h && !window && pos >= vram_n) return rows_h + (size_t) (pos - vram_n) * KROW;
 #endif
         return rows + (size_t) (pos - base) * KROW;
@@ -542,22 +544,27 @@ __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict
 #pragma unroll
     for (int i = 0; i < LU; ++i) {
         const int u = tid + TH * i, k = min(k0 + (u >> 2), nk - 1), at = li ? list_at(K.list + (size_t) t * TOPPOOL, p, k) : p - nk + 1 + k;
+#if HY41_K80
         r[i] = (const uint4*) K.row_at(at) + (u & 3);
+#else
+        r[i] = (const uint4*) (K.rows + (size_t) (at - K.base) * KROW) + (u & 3);
+#endif
     }
     const uint4* qt = (const uint4*) (q + (size_t) t * H * KROW);
+#if HY41_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)   // (the same question as below, where acc is used: the host pass of an sm_37 build has no __CUDA_ARCH__ and needs it)
     float sum[8][LK];
-#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
-    __half2 acc[8][LK];
-#endif
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
-        for (int j = 0; j < LK; ++j) {
-            sum[h][j] = 0.f;
-#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
-            acc[h][j] = as_h2(0u);
+        for (int j = 0; j < LK; ++j) sum[h][j] = 0.f;
+#else
+    __half2 acc[8][LK];
+    float sum[8][LK];
+#pragma unroll
+    for (int h = 0; h < 8; ++h)
+#pragma unroll
+        for (int j = 0; j < LK; ++j) acc[h][j] = as_h2(0u), sum[h][j] = 0.f;
 #endif
-        }
     const int kc = (wk * 32 + lane) * LK;
     uint4 v[LU], qw = make_uint4(0, 0, 0, 0);
     auto fetch = [&](int s) {
@@ -690,19 +697,20 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
     for (int i = 0; i < nm; ++i) mx = fmaxf(mx, M[((size_t) t * MS + i) * H + hd]);
     const bool on = kp < KP;   // (steps of 16 keys: half of the threads have none of the softmax)
     float es = kp ? 0.f : __expf(sk - mx);
+#if HY41_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)   // (the same question as below, where acc is used: the host pass of an sm_37 build has no __CUDA_ARCH__ and needs it)
     float sum[8][4];
-#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
-    __half2 acc[8][4];
-#endif
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            sum[h][j] = 0.f;
-#if !HY41_P5000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
-            acc[h][j] = as_h2(0u);
+        for (int j = 0; j < 4; ++j) sum[h][j] = 0.f;
+#else
+    __half2 acc[8][4];
+    float sum[8][4];
+#pragma unroll
+    for (int h = 0; h < 8; ++h)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[h][j] = 0.f, acc[h][j] = as_h2(0u);
 #endif
-        }
     const int pr = tid / UP, d8 = (tid % UP) * 8, PS = TH / UP;   // this thread's first pair of keys (the next one PS further), its 8 dimensions
     uint4 a[UT], b[UT];
     int l0[UT], l1[UT];
@@ -721,8 +729,13 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
         const uint4 z = make_uint4(0, 0, 0, 0);
 #pragma unroll
         for (int i = 0; i < UT; ++i) {
+#if HY41_K80
             a[i] = l0[i] >= 0 ? __ldg((const uint4*) (K.row_at(l0[i]) + d8)) : z;
             b[i] = l1[i] >= 0 ? __ldg((const uint4*) (K.row_at(l1[i]) + d8)) : z;
+#else
+            a[i] = l0[i] >= 0 ? __ldg((const uint4*) (K.rows + (size_t) (l0[i] - K.base) * KROW + d8)) : z;
+            b[i] = l1[i] >= 0 ? __ldg((const uint4*) (K.rows + (size_t) (l1[i] - K.base) * KROW + d8)) : z;
+#endif
         }
         const int j = k0 + 2 * kp;
         sc = on && j < nk ? __ldg((const float2*) (st + j)) : make_float2(-INFINITY, -INFINITY);
@@ -840,8 +853,8 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
 
 // ------------------------------------------------------------------ the front of a chunk's tokens
 // block (t, 0): the query latent / its rms * w, in place; (t, 1): the row [rms(c) w | k_pe roped] into row t of `rows`. As k_mla_prep. Grid (n, 2)
-__global__ void __launch_bounds__(256) k_prep_pf(float* qr, const float* qw, const float* kvr, const float* kw, __half* rows, int p0, float base,
-                                                 __half* rows_h = nullptr, int kv_vram = 0) {
+__global__ void __launch_bounds__(256) k_prep_pf(float* qr, const float* qw, const float* kvr, const float* kw, __half* rows, int p0, float base
+                                                 HY41_KVH_ARG(__half* rows_h = nullptr, int kv_vram = 0)) {
     __shared__ float red[32];
     const int t = blockIdx.x, th = threadIdx.x;
     float ss = 0;
@@ -852,10 +865,9 @@ __global__ void __launch_bounds__(256) k_prep_pf(float* qr, const float* qw, con
         for (int i = th; i < QLR; i += 256) r[i] *= k * qw[i];
     } else {
         const float* r = kvr + (size_t) t * KROW;
-#ifdef HY41_K80
+#if HY41_K80
         __half* o = (rows_h && p0 + t >= kv_vram) ? rows_h + (size_t) (p0 + t - kv_vram) * KROW : rows + (size_t) t * KROW;
 #else
-        (void) rows_h; (void) kv_vram;
         __half* o = rows + (size_t) t * KROW;
 #endif
         for (int i = th; i < KVL; i += 256) ss += r[i] * r[i];

@@ -55,8 +55,14 @@ __global__ void __launch_bounds__(128) k_att_v8(const float* __restrict__ S, int
         const uint4 z = make_uint4(0, 0, 0, 0);
 #pragma unroll
         for (int i = 0; i < UT; ++i) {
+#if HY41_K80
             a[i] = at[i] >= 0 ? __ldg((const uint4*) (K.row_at(at[i]) + d8)) : z;
             b[i] = at[i] >= 0 && k0 + 2 * (pr + PS * i) + 1 < nk ? __ldg((const uint4*) (K.row_at(at[i] + 1) + d8)) : z;
+#else
+            const uint4* r = (const uint4*) (K.rows + (size_t) (at[i] - K.base) * KROW + d8);
+            a[i] = at[i] >= 0 ? __ldg(r) : z;
+            b[i] = at[i] >= 0 && k0 + 2 * (pr + PS * i) + 1 < nk ? __ldg(r + KROW / 8) : z;
+#endif
         }
         sc = k0 + 2 * kp < nk ? __ldg((const float2*) (st + k0)) : make_float2(-INFINITY, -INFINITY);
         names(k0 + KS);

@@ -304,7 +304,7 @@ void st_front(Card& C, int il, int i) {
         gm(C, l.qa, x, P.xs + o.a, N, n, P.qr, QLR), gm(C, l.kva, x, P.xs + o.a, N, n, P.kvr, KROW); tk("front qa kva");
         const size_t at = (size_t) (sp ? cp0 + o.a : SWA + o.a) * KROW;
         __half* rows = sp ? l.cache : P.rw;
-        k_prep_pf<<<dim3(n, 2), 256, 0, C.s>>>(P.qr, l.qn, P.kvr, l.cn, rows ? rows + at : nullptr, cp0 + o.a, sp ? 1e7f : 1e4f, sp ? l.cache_h : nullptr, sp ? kv_vram : 0);
+        k_prep_pf<<<dim3(n, 2), 256, 0, C.s>>>(P.qr, l.qn, P.kvr, l.cn, rows ? rows + at : nullptr, cp0 + o.a, sp ? 1e7f : 1e4f HY41_KVH_ARG(sp ? l.cache_h : nullptr, sp ? kv_vram : 0));
         half_rows(C, P.qr, QLR, QLR, n, P.qh + (size_t) o.a * QLR, QLR, P.qs + o.a); tk("front prep");
         behind(C);
         send_to(C, x, O.xh + (size_t) o.a * N, (size_t) n * N * 2), send_to(C, P.xs + o.a, O.xs + o.a, n * 4);
@@ -396,7 +396,7 @@ void st_attend(Card& C, int il, int i) {
         const Span o = own(k, i);
         const int n = o.n(), p0 = cp0 + o.a;
         if (!n) continue;
-        const Keys Y{sp ? l.cache : P.rw, sp ? 0 : cp0 - SWA, sp ? 0 : 1, li ? P.grp + (size_t) o.a * TOPPOOL : nullptr, li ? P.nsel + o.a : nullptr, sp ? l.cache_h : nullptr, sp ? kv_vram : 0};
+        const Keys Y{sp ? l.cache : P.rw, sp ? 0 : cp0 - SWA, sp ? 0 : 1, li ? P.grp + (size_t) o.a * TOPPOOL : nullptr, li ? P.nsel + o.a : nullptr HY41_KVH_ARG(sp ? l.cache_h : nullptr, sp ? kv_vram : 0)};
         gm(C, l.qb, P.qh + (size_t) o.a * QLR, P.qs + o.a, QLR, n, q, H * HD); fm(1);
         gm(C, l.gate, P.xh + (size_t) o.a * N, P.xs + o.a, N, n, gt, H * HD); fm(2);
         half_rows(C, q, H * HD, H * HD, n, a16, H * HD, t1);
