@@ -1802,14 +1802,15 @@ struct Reader {
         int prev = -1, ps = 0;   // the chunk before: its end (tokens), its set
         // pin='s prefix end inside this read (pin=): the chunk that would cross it ends there and a point is taken there
         // (Strata's checkpoint at the boundary); -1: this read does not pass it
-        const int pe = en.pin_boundary(ids, n, pos0);
+        const int pe = en.pin_boundary(ids, n, pos0), qe = en.ask_boundary(ids, n, pos0);   // (qe: the last question's beginning, in the same way)
         for (int i = 0; i < n;) {
             int T = std::min(TM, n - i);
-            if (pe > 0 && pos0 + i < pe && pe < pos0 + i + T) T = pe - (pos0 + i);
+            for (const int e : {pe, qe})
+                if (e > 0 && pos0 + i < e && e < pos0 + i + T) T = e - (pos0 + i);
             const int s = nchunk & 1;
             chunk(ids + i, T, pos0 + i);
             const bool pin = pe > 0 && pos0 + i + T == pe;   // a point at pin='s boundary, or where one is due
-            if (pin || en.ckpt_due(pos0 + i, pos0 + i + T, pos0 + n)) en.save_point(pin);
+            if (pin || pos0 + i + T == qe || en.ckpt_due(pos0 + i, pos0 + i + T, pos0 + n)) en.save_point(pin);
             collect();
             i += T;
             if (prev >= 0) {
