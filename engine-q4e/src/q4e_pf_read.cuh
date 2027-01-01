@@ -361,13 +361,13 @@ inline CbCard& cb_card(cudaStream_t st) {   // one a stream; std::map keeps the 
     return m[st];
 }
 // false: not taken (the caller goes on with k_gemm32).
-// Chunked F32 scratch: caps c.W at 48 MiB per card so 12 GB Kepler cards stay within VRAM on large dense matrices.
+// Chunked F32 scratch: caps c.W at 52 MiB per card so 12 GB Kepler cards stay within VRAM on large dense matrices.
 inline bool dense8_cublas(const Mat& m, int M, int K, const __half* X, int ldx, int T, float* Y, int ldy, float scale, int acc, const float* gs,
                           int gstride, cudaStream_t st) {
     if (m.ncols != K || ldx != K || (K & 31) || ldy < M || T < 64) return false;
     static std::atomic<bool> k80_traced{false};
     if (std::getenv("Q4E_K80_TRACE") && std::atoi(std::getenv("Q4E_K80_TRACE")) != 0 && !k80_traced.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "q4e[k80]: prefill: Q8_0->F32 coalesced vec + 48 MiB chunked cublasSgemm\n");
+        std::fprintf(stderr, "q4e[k80]: prefill: Q8_0->F32 coalesced vec + 52 MiB chunked cublasSgemm\n");
     }
     CbCard& c = cb_card(st);
     if (!c.h) {
@@ -773,7 +773,7 @@ struct Chunk {
     // QSA's keys for every token (k_idx_kp: raw f16 keys, a completed block's pooled key) from mixed (f32), at *ppos
     static void idx_keys(Bufs& b, const Layer& L, int T, const int* ppos) {
         sgemm(L.idx_k, IDX_D, N, b.mixed, N, T, b.ik, IDX_D, b.st);
-        k_idx_kp<<<T, IDX_D, 0, b.st>>>(b.ik, L.idx_kn, ppos, ROPE_BASE, EPS, L.Kraw, L.Kpool, b.dT, nullptr, nullptr, L.KpoolS);
+        k_idx_kp<<<T, IDX_D, 0, b.st>>>(b.ik, L.idx_kn, ppos, ROPE_BASE, EPS, L.Kraw, L.Kpool, b.dT Q4E_KPQ8_ARG(nullptr, nullptr, L.KpoolS));
     }
     // the tokens before QSA_LONG: causal over the cache and the chunk (k_pf_attn); from QSA_LONG on: the indexer's q, the block
     // scores, the selection (k_idx_sel's rules) and k_w_attn3 over the selected positions
@@ -810,6 +810,7 @@ struct Chunk {
             const int gms = ss / SEL_G;
             for (int t0 = 0; t0 < Tq; t0 += qd) {
                 const int tn = std::min(qd, Tq - t0);
+#if Q4E_KPQ8
                 if (L.KpoolS) {
                     if (sc8_on())
                         k_pf_idx_score_q8<8><<<dim3(cdiv((r0 + t0 + tn) / 4, 128), cdiv(tn, 64)), 256, 0, b.st>>>(
@@ -817,13 +818,15 @@ struct Chunk {
                     else
                         k_pf_idx_score_q8<4><<<dim3(cdiv((r0 + t0 + tn) / 4, 64), cdiv(tn, 64)), 256, 0, b.st>>>(
                             b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool, L.KpoolS, r0 + t0, tn, b.isc, ss, gm, gms);
-                }
+                } else
+#endif
 #if Q4E_V100
-                else if (v100_idx_on())
+                if (v100_idx_on())
                     k_pf_idx_score_tc<<<dim3(cdiv((r0 + t0 + tn) / 4, 64), cdiv(tn, 64)), 256, 0, b.st>>>(b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool,
                                                                                                            r0 + t0, tn, b.isc, ss, gm, gms);
+                else
 #endif
-                else if (sc8_on())
+                if (sc8_on())
                     k_pf_idx_score<8><<<dim3(cdiv((r0 + t0 + tn) / 4, 128), cdiv(tn, 64)), 256, 0, b.st>>>(b.iq + (size_t) t0 * IDX_H * IDX_D, L.Kpool,
                                                                                                            r0 + t0, tn, b.isc, ss, gm, gms);
                 else

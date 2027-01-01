@@ -6,6 +6,21 @@
 #pragma once
 #include "q4e_fast.cuh"
 
+// The pooled index keys in int8 (Q4E_KPOOL_Q8=1 at run time, for the Tesla K80's 12 GB) are compiled in with Q4E_KPQ8=1: the K80's build has
+// them. In every other build the index kernels and SPtr are what they were before. Q4E_KPQ8_ARG(..): one more argument where they are in
+#ifndef Q4E_KPQ8
+#ifdef Q4E_K80
+#define Q4E_KPQ8 1
+#else
+#define Q4E_KPQ8 0
+#endif
+#endif
+#if Q4E_KPQ8
+#define Q4E_KPQ8_ARG(...) , __VA_ARGS__
+#else
+#define Q4E_KPQ8_ARG(...)
+#endif
+
 namespace q4e {
 
 constexpr int TMAX = 16, KC = 512;
@@ -1828,7 +1843,9 @@ struct KvTier {
 struct SPtr {
     float *S = nullptr, *conv = nullptr, *ple = nullptr;
     __half *Kc = nullptr, *Vc = nullptr, *Kraw = nullptr, *Kpool = nullptr;
+#if Q4E_KPQ8
     float* KpoolS = nullptr;     // Q4E_KPOOL_Q8=1: per-block scale for int8 Kpool (nullptr: fp16 Kpool)
+#endif
     KvTier kt;                   // the slot's K/V tier (bt null: Kc / Vc hold every position)
     const int* rtab = nullptr;   // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
 };
@@ -2051,7 +2068,7 @@ __device__ __forceinline__ float4 i8x4f(uint32_t w) {
                        (float) (int8_t) ((w >> 16) & 0xffu), (float) (int8_t) ((w >> 24) & 0xffu));
 }
 __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int ld, const float* __restrict__ kn, int pos0, int t, float base, float eps,
-                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* rt, float* __restrict__ KpoolS = nullptr) {
+                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* rt Q4E_KPQ8_ARG(float* __restrict__ KpoolS = nullptr)) {
     const int pos = pos0 + t, i = threadIdx.x;
     Kraw[(size_t) pos * IDX_D + i] = __float2half_rn(ik[(size_t) t * ld + i]);
     if ((pos & 3) != 3) return;
@@ -2075,6 +2092,7 @@ __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int l
         sincosf(th, &sn, &cs);
         r = i < 32 ? tt[i] * cs - tt[i + 32] * sn : tt[i - 32] * sn + tt[i] * cs;
     }
+#if Q4E_KPQ8
     if (KpoolS) {
         float am = fabsf(r);
 #pragma unroll
@@ -2089,15 +2107,16 @@ __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int l
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
         ((int8_t*) Kpool)[(size_t) b * IDX_D + i] = (int8_t) q;
         if (i == 0) KpoolS[b] = sc;
-    } else {
-        Kpool[(size_t) b * IDX_D + i] = __float2half_rn(r);
+        return;
     }
+#endif
+    Kpool[(size_t) b * IDX_D + i] = __float2half_rn(r);
 }
 template <bool MS = false>
 __global__ void __launch_bounds__(128) k_idx_kp(const float* __restrict__ ik, const float* __restrict__ kn, const int* __restrict__ ppos, float base,
                                                 float eps, __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* __restrict__ pT,
-                                                const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr,
-                                                float* __restrict__ KpoolS = nullptr) {
+                                                const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr
+                                                Q4E_KPQ8_ARG(float* __restrict__ KpoolS = nullptr)) {
     int t = blockIdx.x;
     if (t >= pT[0]) return;
     int pos0;
@@ -2105,24 +2124,24 @@ __global__ void __launch_bounds__(128) k_idx_kp(const float* __restrict__ ik, co
     if constexpr (MS) {   // row t of its entry's slot (t from here: its row there)
         const int e = mt->re[t], s = mt->slot[e];
         ik += (size_t) mt->o[e] * IDX_D, t -= mt->o[e], pos0 = mt->pos[e];
-        Kraw = sp[s].Kraw, Kpool = sp[s].Kpool, KpoolS = sp[s].KpoolS;
+        Kraw = sp[s].Kraw, Kpool = sp[s].Kpool Q4E_KPQ8_ARG(KpoolS = sp[s].KpoolS);
         rt = sp[s].rtab;
     } else {
         pos0 = ppos[0];
         rt = rot_tab();
     }
-    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool, rt, KpoolS);
+    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool, rt Q4E_KPQ8_ARG(KpoolS));
 }
 // Q4E_OFF=i1 turns it off (7 Dec, I1): the windows' indexer q and keys from one projection (iqk [t][ld]: q 0..511, k 512..639) in one
 // launch: blocks (5, T) of 128, block h < 4 is k_idx_prep's q head h, block 4 k_idx_kp's token (the same code, the same values)
 __global__ void __launch_bounds__(128) k_idx_kpq(const float* __restrict__ iqk, int ld, const float* __restrict__ qn, const float* __restrict__ kn,
                                                  const int* __restrict__ ppos, float base, float eps, float* __restrict__ iq, __half* __restrict__ Kraw,
-                                                 __half* __restrict__ Kpool, const int* __restrict__ pT, float* __restrict__ KpoolS = nullptr) {
+                                                 __half* __restrict__ Kpool, const int* __restrict__ pT Q4E_KPQ8_ARG(float* __restrict__ KpoolS = nullptr)) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int pos0 = ppos[0];
     if (blockIdx.x < IDX_H) idx_prep_head(iqk + (size_t) t * ld, qn, pos0 + t, blockIdx.x, base, eps, iq + (size_t) t * IDX_H * IDX_D, rot_tab());
-    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool, rot_tab(), KpoolS);
+    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool, rot_tab() Q4E_KPQ8_ARG(KpoolS));
 }
 // a block-wide exclusive scan of a flag (1024 threads): returns the flags before this thread, total: all of them
 __device__ __forceinline__ int scan1024(bool f, int* wsum, int& total) {
@@ -2148,7 +2167,7 @@ __device__ __forceinline__ int scan1024(bool f, int* wsum, int& total) {
 // it always had); the block's first thread adds the four in head order. Blocks (MAXPOS / 256, T) of 256: 64 blocks of keys each (the
 // ones past a token's visible blocks return); sc [t][scs]
 __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq, const __half* __restrict__ Kpool, const int* __restrict__ ppos,
-                                                   float* __restrict__ sc, int scs, const int* __restrict__ pT, const float* __restrict__ KpoolS = nullptr) {
+                                                   float* __restrict__ sc, int scs, const int* __restrict__ pT Q4E_KPQ8_ARG(const float* __restrict__ KpoolS = nullptr)) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int r = ppos[0] + t, nv = (r + 1) >> 2;
@@ -2159,6 +2178,7 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
     const int j = blockIdx.x * 64 + (threadIdx.x >> 2), h = threadIdx.x & 3;
     float d = 0.f;
     if (j < nv) {
+#if Q4E_KPQ8
         if (KpoolS) {
             const uint32_t* kp = (const uint32_t*) (((const int8_t*) Kpool) + (size_t) j * IDX_D);
 #pragma unroll 8
@@ -2167,7 +2187,9 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
                 const float4 qq = *(const float4*) &qs[h * IDX_D + 4 * c];
                 d += qq.x * kk.x + qq.y * kk.y + qq.z * kk.z + qq.w * kk.w;
             }
-        } else {
+        } else
+#endif
+        {
             const __half* kp = Kpool + (size_t) j * IDX_D;
 #pragma unroll 8
             for (int c = 0; c < IDX_D / 4; ++c) {
@@ -2182,7 +2204,11 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
 #pragma unroll
     for (int i = 0; i < IDX_H; ++i) dh[i] = __shfl_sync(0xffffffffu, d, l0 + i);
     if (h == 0 && j < nv) {
+#if Q4E_KPQ8
         const float mul = (KpoolS ? __ldg(KpoolS + j) : 1.f) * 0.08838834764831845f;
+#else
+        constexpr float mul = 0.08838834764831845f;
+#endif
         float score = 0.f;
 #pragma unroll
         for (int i = 0; i < IDX_H; ++i) score += fmaxf(dh[i], 0.f) * mul;
@@ -2425,6 +2451,7 @@ inline bool idx_score_p(int T, const float* iq, const __half* Kpool, const int* 
         default: return false;
     }
 }
+#if Q4E_KPQ8
 // Q4E_KPOOL_Q8=1: int8 pooled keys (128 B/block + float scale) -> half VRAM & half bandwidth, whole 64x128 tile staged in one pass
 template <bool MS = false, bool LP = false>
 __global__ void __launch_bounds__(256) k_idx_score_w_q8(const float* __restrict__ iq, const __half* __restrict__ Kpool,
@@ -2660,6 +2687,7 @@ inline bool idx_score_p_q8(int T, const float* iq, const __half* Kpool, const fl
         default: return false;
     }
 }
+#endif
 // a token's selection from k_idx_score's scores: the top 512 (ties: the lower block first) by a radix select on the scores' bits (they
 // are >= 0; a histogram a warp, then their sum), then its positions ascending: the blocks' 4 each and the tail. pl [t][QSA_PL],
 // pln [t] (0: dense). Blocks (T) of 1024

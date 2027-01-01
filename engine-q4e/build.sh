@@ -61,6 +61,7 @@ if [ "$F16" = 1 ] && [ "$P5000" != 1 ]; then die "F16=1 is the P5000 comparison 
 KV_INT8=${KV_INT8:-0}
 case "$KV_INT8" in 0|1) ;; *) die "KV_INT8 must be 0 or 1" ;; esac
 [ "$KV_INT8" = 0 ] || [ "$V100" = 0 ] || die "KV_INT8=1: nobody has run it on a V100 yet, leave it out with --v100"
+case "$KV_INT8 $ARCH" in "1 sm_35"|"1 sm_37") die "KV_INT8=1: nobody has run it on a Kepler card yet, leave it out with ARCH=$ARCH" ;; esac
 # KV_INT8 owns Q4E_KV_INT8: Q4E_NVFLAGS and nvcc's environment flags must not set it. Flags that include
 # another file (-include FILE, --options-file FILE) are trusted operator input and are not inspected.
 reject_kv_int8() {   # $1: variable name, $2: its value

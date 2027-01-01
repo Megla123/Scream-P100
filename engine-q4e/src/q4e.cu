@@ -2249,6 +2249,7 @@ struct Engine {
     // Q4E_KPOOL_Q8=1: store QSA pooled keys as int8 + float scale (132 B/block instead of 256 B/block: halves VRAM & bandwidth)
     static bool kpool_q8_on() {
         static const bool v = [] { const char* e = std::getenv("Q4E_KPOOL_Q8"); return e && std::string(e) == "1"; }();
+        if (v && !Q4E_KPQ8) throw std::runtime_error("q4e: Q4E_KPOOL_Q8=1: this build has no int8 index keys (the Tesla K80's has; for others Q4E_NVFLAGS=-DQ4E_KPQ8=1 bash engine-q4e/build.sh)");
         return v;
     }
     static size_t kpool_block_bytes() { return kpool_q8_on() ? (size_t) (IDX_D + sizeof(float)) : (size_t) IDX_D * 2; }
@@ -4187,7 +4188,7 @@ struct Engine {
                         }
                         if (lold)
                             k_idx_kpq<<<dim3(IDX_H + 1, s_T ? s_T : TMAX), IDX_D, 0, ist>>>(kc.w_iqkk, IDX_H * IDX_D + IDX_D, L.idx_qn, L.idx_kn, kc.d_pos,
-                                                                                            ROPE_BASE, EPS, kc.w_iq, L.Kraw, L.Kpool, kc.d_T, L.KpoolS), old();
+                                                                                            ROPE_BASE, EPS, kc.w_iq, L.Kraw, L.Kpool, kc.d_T Q4E_KPQ8_ARG(L.KpoolS)), old();
                         imark("i:kp");
                     } else {
                         ibf(kc, L.idx_k, kc.w_mixed, N, kc.w_ik, IDX_D);
@@ -4200,11 +4201,14 @@ struct Engine {
                         k_idx_kp<true><<<s_T, IDX_D, 0, kc.st>>>(kc.w_ik, L.idx_kn, kc.d_pos, ROPE_BASE, EPS, nullptr, nullptr, kc.d_T, mt, sp);
                         k_idx_prep<true><<<dim3(IDX_H, s_T), IDX_D, 0, kc.st>>>(kc.w_iqk, L.idx_qn, kc.d_pos, ROPE_BASE, EPS, kc.w_iq, kc.d_T, mt, sp);
                         // Q4E_ON=mscore (7 Dec, step 4): k_idx_score_p<T, true> (the next tile in flight, scorep's; the same scores)
+#if Q4E_KPQ8
                         if (kpool_q8_on()) {
                             if (!(on("mscore") && idx_score_pm_q8(s_T, kc.w_iq, kc.w_isc, MAXPOS / 4, kc.nsl, mt, sp, kc.st)))
                                 k_idx_score_w_q8<true><<<dim3(std::max(MAXPOS / 256 / kc.nsl, 1), kc.nsl), 256, (size_t) TMAX * IDX_H * IDX_D * 4, kc.st>>>(
                                     kc.w_iq, nullptr, nullptr, kc.d_pos, kc.w_isc, MAXPOS / 4, kc.d_T, nullptr, mt, sp);
-                        } else if (!(on("mscore") && idx_score_pm(s_T, kc.w_iq, kc.w_isc, MAXPOS / 4, kc.nsl, mt, sp, kc.st)))
+                        } else
+#endif
+                        if (!(on("mscore") && idx_score_pm(s_T, kc.w_iq, kc.w_isc, MAXPOS / 4, kc.nsl, mt, sp, kc.st)))
                             k_idx_score_w<true><<<dim3(std::max(MAXPOS / 256 / kc.nsl, 1), kc.nsl), 256, (size_t) TMAX * IDX_H * IDX_D * 4, kc.st>>>(
                                 kc.w_iq, nullptr, kc.d_pos, kc.w_isc, MAXPOS / 4, kc.d_T, nullptr, mt, sp);
                         // Q4E_ON=msel (7 Dec, step 4): k_idx_selq's three passes from registers (SELR=2's, the same lists) for rows of
@@ -4221,8 +4225,8 @@ struct Engine {
                             k_idx_sel<true><<<s_T, 1024, 0, kc.st>>>(kc.w_isc, MAXPOS / 4, kc.d_pos, kc.w_pl, kc.w_pln, kc.d_T, 0, 0, mt);
                     } else {
                         if (!fuse) {
-                            k_idx_kp<<<s_T ? s_T : TMAX, IDX_D, 0, ipar ? kc.st3 : ist>>>(kc.w_ik, L.idx_kn, kc.d_pos, ROPE_BASE, EPS, L.Kraw, L.Kpool, kc.d_T,
-                                                                                          nullptr, nullptr, L.KpoolS);
+                            k_idx_kp<<<s_T ? s_T : TMAX, IDX_D, 0, ipar ? kc.st3 : ist>>>(kc.w_ik, L.idx_kn, kc.d_pos, ROPE_BASE, EPS, L.Kraw, L.Kpool, kc.d_T
+                                                                                          Q4E_KPQ8_ARG(nullptr, nullptr, L.KpoolS));
                             imark("i:kp");
                         }
                         if (ipar) {
@@ -4245,7 +4249,8 @@ struct Engine {
                             if (skip("iscore") || !lold)   // (timing only, 8 Dec: Q4E_SKIP=iscore / isel / a3, the depth's parts in the graphs)
                                 ;
                             else if (off("idxw"))
-                                k_idx_score<<<dim3(MAXPOS / 256, s_T ? s_T : TMAX), 256, 0, ist>>>(kc.w_iq, L.Kpool, kc.d_pos, kc.w_isc, MAXPOS / 4, kc.d_T, L.KpoolS);
+                                k_idx_score<<<dim3(MAXPOS / 256, s_T ? s_T : TMAX), 256, 0, ist>>>(kc.w_iq, L.Kpool, kc.d_pos, kc.w_isc, MAXPOS / 4, kc.d_T Q4E_KPQ8_ARG(L.KpoolS));
+#if Q4E_KPQ8
                             else if (L.KpoolS) {
                                 if (on("scorep") && idx_score_p_q8(s_T, kc.w_iq, L.Kpool, L.KpoolS, kc.d_pos, kc.w_isc, MAXPOS / 4,
                                                                    bound_on() ? kc.selb.gm : nullptr, MAXPOS / 256, ist))
@@ -4257,6 +4262,7 @@ struct Engine {
                                     k_idx_score_w_q8<<<MAXPOS / 256, 256, (size_t) (s_T ? s_T : TMAX) * IDX_H * IDX_D * 4, ist>>>(
                                         kc.w_iq, L.Kpool, L.KpoolS, kc.d_pos, kc.w_isc, MAXPOS / 4, kc.d_T, bound_on() ? kc.selb.gm : nullptr);
                             }
+#endif
                             // Q4E_ON=scorep (off by default): windows of 1 .. 8 tokens with k_idx_score_p (its next tile in flight; the same scores)
                             else if (on("scorep") && idx_score_p(s_T, kc.w_iq, L.Kpool, kc.d_pos, kc.w_isc, MAXPOS / 4, bound_on() ? kc.selb.gm : nullptr,
                                                                  MAXPOS / 256, ist))
@@ -4825,12 +4831,12 @@ struct Engine {
                 for (int l = 0; l < NL; ++l) {
                     SPtr sp;
                     sp.S = S.S[l], sp.conv = S.conv[l], sp.ple = S.ple[l];
-                    sp.Kc = S.Kc[l], sp.Vc = S.Vc[l], sp.Kraw = S.Kraw[l], sp.Kpool = S.Kpool[l], sp.KpoolS = S.KpoolS[l];
+                    sp.Kc = S.Kc[l], sp.Vc = S.Vc[l], sp.Kraw = S.Kraw[l], sp.Kpool = S.Kpool[l] Q4E_KPQ8_ARG(sp.KpoolS = S.KpoolS[l]);
                     sp.kt = slot_tier(kc, l, s);
                     tab[(size_t) l * nslot + s] = sp;
                 }
                 SPtr sp;
-                sp.Kc = S.mKc, sp.Vc = S.mVc, sp.Kraw = S.mKraw, sp.Kpool = S.mKpool, sp.KpoolS = S.mKpoolS;
+                sp.Kc = S.mKc, sp.Vc = S.mVc, sp.Kraw = S.mKraw, sp.Kpool = S.mKpool Q4E_KPQ8_ARG(sp.KpoolS = S.mKpoolS);
                 sp.kt = slot_tier(kc, NL, s);
                 tab[(size_t) NL * nslot + s] = sp;
             }

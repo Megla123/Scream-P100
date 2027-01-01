@@ -1934,6 +1934,7 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
         }
     }
 }
+#if Q4E_KPQ8
 template <int JB>
 __global__ void __launch_bounds__(256) k_pf_idx_score_q8(const float* __restrict__ iq, const __half* __restrict__ Kpool,
                                                          const float* __restrict__ KpoolS, int r0, int T, float* __restrict__ sc, int scs,
@@ -2023,6 +2024,7 @@ __global__ void __launch_bounds__(256) k_pf_idx_score_q8(const float* __restrict
         }
     }
 }
+#endif
 // k_pf_idx_score<8> unless Q4E_PF_SC8=0 (the same products in the same order: the same scores; 5 Dec, 64 tokens at 600k: 1.76 ms
 // against 2.07, at 30k 0.172 against 0.160)
 inline bool sc8_on() {
