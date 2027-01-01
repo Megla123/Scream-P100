@@ -311,9 +311,10 @@ inline void pack_mat(const MatFmt& f, const uint8_t* src, int src_cols, int r0, 
             }
         }
 }
-// a packed row as floats (tests and the CPU path's check): cols = 256 sb values
-inline void unpack_row(const MatFmt& f, const uint8_t* half, int r, float* y) {
-    for (int b = 0; b < f.sb; ++b, y += 256) {
+// a packed row (or slice [sb0, sb0 + sb_n) of 256-value superblocks) as floats (tests and the CPU path)
+inline void unpack_row(const MatFmt& f, const uint8_t* half, int r, float* y, int sb0 = 0, int sb_n = -1) {
+    const int sb1 = sb_n < 0 ? f.sb : sb0 + sb_n;
+    for (int b = sb0; b < sb1; ++b, y += 256) {
         const size_t k = (size_t) r * f.sb + b;
         const uint8_t *code = half + f.code + k * MatFmt::code_b(f.type), *aux = half + f.aux + k * MatFmt::aux_b(f.type);
         if (f.type == q4e::G_MXFP4) {

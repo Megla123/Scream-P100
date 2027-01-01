@@ -20,16 +20,31 @@ fi
 mkdir -p "$(dirname "$OUT")"
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
 [ "$(avail)" -lt 12 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
-CXX=${CXX:-g++-13}
+NVCC=${NVCC:-${CUDA:+$CUDA/bin/}nvcc}
+if [ -z "${CXX:-}" ]; then
+  case "$ARCH" in
+    sm_35|sm_37) CXX=$(command -v g++-11 || command -v g++-10 || command -v g++ || echo g++-11) ;;
+    *) CXX=g++-13 ;;
+  esac
+fi
 if [ -z "${CPUFLAGS+x}" ]; then
   if [ -z "${VNNI:-}" ]; then
     VNNI=1
     for f in avx512f avx512bw avx512dq avx512vl avx512_vnni fma f16c bmi2; do grep -qw "$f" /proc/cpuinfo || VNNI=0; done
-    [ "$VNNI" = 1 ] || echo "build: this processor has no AVX-512 VNNI, the cards will compute every expert (VNNI=1: a build for a processor that has it)"
   fi
-  [ "$VNNI" = 1 ] && CPUFLAGS="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -mf16c -mbmi2 -mtune=cascadelake" || CPUFLAGS=
+  if [ "$VNNI" = 1 ]; then
+    CPUFLAGS="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -mf16c -mbmi2 -mtune=cascadelake"
+  elif [ "${AVX2:-0}" = 1 ]; then
+    echo "build: using AVX2+FMA+F16C+BMI2 CPU experts (AVX2=1, no AVX-512 VNNI)"
+    CPUFLAGS="-mavx2 -mfma -mf16c -mbmi2"
+  else
+    echo "build: this processor has no AVX-512 VNNI, the cards will compute every expert (set AVX2=1 to enable AVX2 CPU experts)"
+    CPUFLAGS=
+  fi
 fi
-NV=("${NVCC:-nvcc}" -O3 -std=c++17 $M $NC -arch="$ARCH" -DDS4_ARCH="${ARCH#sm_}" -ccbin "$CXX" -diag-suppress 177 -lineinfo)
+EXTRA_NVFLAGS=
+case "$ARCH" in sm_35|sm_37) EXTRA_NVFLAGS="-Wno-deprecated-gpu-targets" ;; esac
+NV=("$NVCC" -O3 -std=c++17 $M $NC -arch="$ARCH" $EXTRA_NVFLAGS -DDS4_ARCH="${ARCH#sm_}" -ccbin "$CXX" -diag-suppress 177 -lineinfo)
 # The CUDA translation unit gets a toolchain probe first (scripts/toolchain.sh: the shared probe and compatibility
 # header):
 #   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's

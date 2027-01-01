@@ -24,6 +24,8 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -236,7 +238,10 @@ struct Layer {
     ExpMat G, U, D;
     int cls = 0;       // its slot pool
     // the conversation: the raw K = V ring, the compressed rows, the compressors' rings
-    __half *raw = nullptr, *comp = nullptr, *icomp = nullptr;
+    __half *raw = nullptr, *comp = nullptr, *comp_hd = nullptr, *comp_hp = nullptr, *icomp = nullptr;
+    int comp_vram = 0x7fffffff;
+    int8_t* icomp_q8 = nullptr;
+    float* icomp_s = nullptr;
     float *ck = nullptr, *cs = nullptr, *ik = nullptr, *is = nullptr;
 };
 constexpr int NPOOL = 3;   // slot pools: the commonest half size, the largest of the rest, the draft head's
@@ -430,7 +435,8 @@ struct Rows {   // the buffers a row of which belongs to a token (DS4_ROWS: thei
     float *st, *rs, *mix, *hw, *x, *xs, *ay, *qr, *q, *iq, *iw, *score, *S, *ao, *lo, *part, *recv[NC][2], *logit, *wsel, *gu, *sh;
     __half* xh;
     int *sel, *list;
-    unsigned *cand, *cbits;
+    unsigned* cand;
+    int* clist;
 };
 struct Card : Rows {
     Rows win{}, big{};      // a window's (TW rows) and a chunk's: in use is the copy in the base
@@ -591,6 +597,9 @@ struct Engine {
     int ntk(int il) const { return il < NM || !V41 ? TK : DTK; }
     static constexpr int OUT = 1 << 20;   // the sublayers behind the last one: the output's reading (OUT), the drafter's (OUT + 2)
     bool mtp = false;
+    bool kv_host = false, ki_q8 = false;
+    int kv_vram = 65536;
+    std::vector<std::pair<void*, size_t>> kv_maps;
     int lim = 0;                 // layers below this may be guessed now
     int NE = 0, V = 0, VH = 0, iters = 20, hash = 0, ctx = 0;
     int v0(int c) const { return c * VH; }
@@ -788,6 +797,57 @@ struct Engine {
         if (i == maps.end()) { cudaFreeHost(h); return; }
         cudaHostUnregister(h), munmap(i->second.first, i->second.second), maps.erase(i);
     }
+    static int pci_node(int dev) {
+        char bus[32] = {};
+        if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) return -1;
+        for (char* c = bus; *c; ++c) if (*c >= 'A' && *c <= 'Z') *c = (char) (*c - 'A' + 'a');
+        std::ifstream f(std::string("/sys/bus/pci/devices/") + bus + "/numa_node");
+        int n = -1;
+        if (f >> n) return n;
+        return -1;
+    }
+    void host_kv_alloc(size_t n, int node, void*& hp_out, void*& dp_out) {
+        const size_t len = (n + 4095) & ~(size_t) 4095;
+        void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) throw std::runtime_error("ds4: mmap failed for host KV (" + std::to_string(len >> 20) + " MiB)");
+        madvise(p, len, MADV_NOHUGEPAGE);
+        madvise(p, len, MADV_DONTFORK);
+#ifdef SYS_mbind
+        const int kv_nd_env = env_i("DS4_KV_NODE", -1);
+        const int nd = kv_nd_env >= 0 ? kv_nd_env : node;
+        if (nd >= 0 && nd < 63) {
+            unsigned long mask = 1ul << nd;
+            syscall(SYS_mbind, p, len, 1 /* MPOL_PREFERRED */, &mask, 64ul, 0u);
+        }
+#endif
+        const size_t mb = (len + (1 << 20) - 1) >> 20;
+        const int nt = std::min(16, std::max(1, (int) std::thread::hardware_concurrency()));
+        std::atomic<size_t> nxt{0};
+        std::vector<std::thread> th;
+        auto touch = [&] {
+            for (size_t i; (i = nxt.fetch_add(1)) < mb;) {
+                const size_t a = i << 20, b = std::min(len, (i + 1) << 20);
+                for (size_t o = a; o < b; o += 4096) ((volatile uint8_t*) p)[o] = 0;
+            }
+        };
+        for (int i = 1; i < nt && (size_t) i < mb; ++i) th.emplace_back(touch);
+        touch();
+        for (auto& t : th) t.join();
+        const cudaError_t rerr = cudaHostRegister(p, len, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (rerr != cudaSuccess) {
+            munmap(p, len);
+            throw std::runtime_error(std::string("ds4: cudaHostRegister(host KV): ") + cudaGetErrorString(rerr));
+        }
+        void* dp = nullptr;
+        const cudaError_t derr = cudaHostGetDevicePointer(&dp, p, 0);
+        if (derr != cudaSuccess) {
+            cudaHostUnregister(p);
+            munmap(p, len);
+            throw std::runtime_error(std::string("ds4: cudaHostGetDevicePointer(host KV): ") + cudaGetErrorString(derr));
+        }
+        kv_maps.push_back({p, len});
+        hp_out = p, dp_out = dp;
+    }
     void release() {
         if (!g_crash) write_heat();
         for (Card& K : cards) {
@@ -795,6 +855,11 @@ struct Engine {
             cudaStreamSynchronize(K.s), cudaStreamSynchronize(K.sg), cudaStreamSynchronize(K.cp);
             if (K.pf.cps) cudaStreamSynchronize(K.pf.cps);
         }
+        for (auto& m : kv_maps) {
+            if (m.first) cudaHostUnregister(m.first), munmap(m.first, m.second);
+            m.first = nullptr;
+        }
+        kv_maps.clear();
         for (Card& K : cards)
             for (uint8_t*& h : K.hblk) {
                 if (h) unpin(h), std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -853,16 +918,30 @@ struct Engine {
         const std::vector<float> f1 = yarn_freqs(g.f(k + "attention.compress_rope_freq_base"), true, g.f(k + "rope.scaling.factor"),
                                                  (double) g.i(k + "rope.scaling.original_context_length"), g.f(k + "rope.scaling.yarn_beta_fast"),
                                                  g.f(k + "rope.scaling.yarn_beta_slow"));
+        const bool k80_yield = env_i("DS4_K80_YIELD", 0) != 0;
         for (int c = 0; c < NC; ++c) {
             Card& K = cards[c];
             K.c = c, K.dev = a.virt ? 0 : c, K.L.resize((size_t) NL);
             CK(cudaSetDevice(K.dev));
+            if (k80_yield) {
+                const cudaError_t ye = cudaSetDeviceFlags(cudaDeviceScheduleYield);
+                if (ye != cudaSuccess && ye != cudaErrorSetOnActiveProcess) CK(ye);
+                cudaGetLastError();
+            }
             CK(cudaStreamCreateWithFlags(&K.s, cudaStreamNonBlocking));
             for (auto& e : K.ev_x) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
             CK(cudaStreamCreateWithFlags(&K.s2, cudaStreamNonBlocking)), CK(cudaStreamCreateWithFlags(&K.sg, cudaStreamNonBlocking));
             for (cudaEvent_t* e : {&K.ev_r, &K.ev_u, &K.ev_n, &K.ev_a, &K.ev_b, &K.ev_g, &K.ev_g0, &K.ev_d}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
             for (auto& e : K.ev_f) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
             CK(cudaStreamCreateWithFlags(&K.cp, cudaStreamNonBlocking));
+        }
+        if (env_i("DS4_K80_TRACE", 0)) {
+            cudaDeviceProp pr{};
+            cudaGetDeviceProperties(&pr, cards[0].dev);
+            std::fprintf(stderr, "ds4 K80_TRACE: cc=%d.%d f32_kernels=%d sched=%s ram_probe=%d pf_share=%.2f load_threads=%d engram=%d mtp=%d\n",
+                         pr.major, pr.minor, DS4_ARCH < 53 ? 1 : 0, k80_yield ? "Yield" : "Default",
+                         env_i("DS4_RAM_PROBE", a.virt ? 0 : 1), pf_share, g_threads,
+                         std::getenv("DS4_ENGRAM") && *std::getenv("DS4_ENGRAM") ? 1 : 0, mtp ? 1 : 0);
         }
         if (!a.virt) peers();
         const double t0 = now_s();
@@ -965,6 +1044,14 @@ struct Engine {
         need("attention.indexer.candidate_block_size", 8), CTB = (int) g.i(k + "attention.indexer.candidate_top_k_blocks");
         need("ple.ngram_size", 4), need("ple.heads_per_ngram", EGR / 3), need("embedding_length_per_layer_input", EGD);
         eg_open(k, (int) egs.size());
+        {
+            const int kh = env_i("DS4_KV_HOST", DS4_ARCH < 53 ? -1 : 0), kq = env_i("DS4_KI_Q8", DS4_ARCH < 53 ? -1 : 0);
+            kv_vram = std::max(0, env_i("DS4_KV_VRAM", 65536));
+            kv_host = kh < 0 ? (ctx > 262144) : (kh != 0);
+            ki_q8 = kq < 0 ? (ctx > 262144) : (kq != 0);
+        }
+        const double t_kv0 = now_s();
+        size_t kv_host_b = 0;
         for (int il = 0; il < NL; ++il) {
             const int ratio = il < NM ? (int) ratios[(size_t) il] : 0;
             auto in = [&](const std::vector<int64_t>& v) { return std::find(v.begin(), v.end(), (int64_t) il) != v.end(); };
@@ -987,13 +1074,36 @@ struct Engine {
                 if (src) {
                     src_last = il;
                     L.cn = f32(K, bn(il, "attn_compressor_norm.weight")), L.icn = f32(K, bn(il, "indexer.k_norm.weight")), L.ik41 = wide(K, bn(il, "indexer.attn_k.weight"));
-                    L.comp = (__half*) K.dalloc((size_t) (ctx / ratio + 1) * HD * 2), L.icomp = (__half*) K.dalloc((size_t) (ctx / ratio + 1) * ID * 2);
+                    const size_t nrows = (size_t) (ctx / ratio + 1);
+                    const size_t nvram = (kv_host && nrows > (size_t) (kv_vram / ratio)) ? (size_t) (kv_vram / ratio) : nrows;
+                    L.comp_vram = (int) nvram;
+                    L.comp = nvram > 0 ? (__half*) K.dalloc(nvram * HD * 2) : nullptr;
+                    if (nvram < nrows) {
+                        void *hp = nullptr, *dp = nullptr;
+                        const size_t hb = (nrows - nvram) * HD * 2;
+                        host_kv_alloc(hb, pci_node(K.dev), hp, dp);
+                        L.comp_hp = (__half*) hp, L.comp_hd = (__half*) dp;
+                        if (K.c == 0) kv_host_b += hb;
+                    }
+                    if (ki_q8) {
+                        L.icomp_q8 = (int8_t*) K.dalloc(nrows * ID);
+                        L.icomp_s = (float*) K.dalloc(nrows * 4);
+                    } else {
+                        L.icomp = (__half*) K.dalloc(nrows * ID * 2);
+                    }
                     L.ck = (float*) K.dalloc((size_t) L.crows * HD * 4), L.cs = (float*) K.dalloc((size_t) L.crows * HD * 4);
                 } else if (ratio) {
-                    if (!K.L[(size_t) il - 1].comp || K.L[(size_t) il - 1].ratio != ratio) throw std::runtime_error("ds4: layer " + std::to_string(il) + " has no latents to read");
-                    L.comp = K.L[(size_t) il - 1].comp, L.icomp = K.L[(size_t) il - 1].icomp;
+                    const Layer& P = K.L[(size_t) il - 1];
+                    if ((!P.comp && !P.comp_hd) || P.ratio != ratio) throw std::runtime_error("ds4: layer " + std::to_string(il) + " has no latents to read");
+                    L.comp = P.comp, L.comp_hd = P.comp_hd, L.comp_hp = P.comp_hp, L.comp_vram = P.comp_vram;
+                    L.icomp = P.icomp, L.icomp_q8 = P.icomp_q8, L.icomp_s = P.icomp_s;
                 }
             }
+        }
+        if (kv_host_b || ki_q8) {
+            std::fprintf(stderr, "ds4: KV cache: %s (vram_pos=%d, host %.2f GiB/card on node %d), indexer keys %s (%.1f s)\n",
+                         kv_host_b ? "two-tier FP16" : "VRAM FP16", kv_vram, kv_host_b / 1073741824.0, pci_node(cards[0].dev),
+                         ki_q8 ? "INT8+F32 (VRAM)" : "FP16 (VRAM)", now_s() - t_kv0);
         }
 #endif
         for (int il = 0; il < NL; ++il) {
@@ -1151,10 +1261,101 @@ struct Engine {
         std::fprintf(stderr, "ds4: %.1f GB page-locked in %d blocks in %.1f s, the slowest %.0f ms, %.1f GB in 2 MiB pages\n", NC * hbytes / 1e9, nblks, now_s() - t1,
                      slow * 1e3, huge / 1e9);
         std::unique_ptr<Hold> hold(new Hold(*this));
-        par_for(NR() * NE, [&](int i) {
-            if (quitting) return;
-            for (Card& K : cards) pack(K, i / NE, i % NE, K.half(i / NE, i % NE));
-        });
+        if (env_i("DS4_SEQ_LOAD", DS4_ARCH < 53 ? 1 : 0) && NR() > 0) {
+            struct ExpTask { int il, kind; const GTensor* t; };
+            std::map<uint64_t, std::vector<ExpTask>> by_dev;
+            const char* kn[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            bool ok_fd = true;
+            for (int il = 0; il < NR(); ++il)
+                for (int k = 0; k < 3; ++k) {
+                    const GTensor& t = g.t(bn(il, kn[k]));
+                    if (t.fd < 0) ok_fd = false;
+                    by_dev[t.dev_id].push_back({il, k, &t});
+                }
+            if (ok_fd) {
+                for (auto& kv : by_dev)
+                    std::sort(kv.second.begin(), kv.second.end(), [](const ExpTask& a, const ExpTask& b) {
+                        return a.t->fd != b.t->fd ? a.t->fd < b.t->fd : a.t->file_off < b.t->file_off;
+                    });
+                const int hw = std::max(1, (int) std::thread::hardware_concurrency());
+                const int rnt = std::max(2, std::min(16, hw / std::max(1, (int) by_dev.size())));
+                std::vector<std::thread> devs;
+                std::atomic<bool> io_err{false};
+                std::string err_msg;
+                std::mutex err_mu;
+                for (auto& kv : by_dev) {
+                    devs.emplace_back([&, &tasks = kv.second] {
+                        constexpr int B = 16;
+                        std::vector<uint8_t> buf[2];
+                        int cur = 0;
+                        std::thread rth;
+                        struct JoinGuard { std::thread& t; ~JoinGuard() { if (t.joinable()) t.join(); } } rth_guard{rth};
+                        auto join_r = [&] { if (rth.joinable()) rth.join(); };
+                        for (const ExpTask& tk : tasks) {
+                            if (quitting || io_err.load()) break;
+                            const int ne = nex(tk.il), nc = (int) tk.t->ne[0];
+                            const size_t eb = (size_t) tk.t->ne[1] * tk.t->row_bytes();
+                            for (int e0 = 0; e0 < ne && !quitting && !io_err.load(); e0 += B) {
+                                const int cnt = std::min(B, ne - e0);
+                                const size_t nb = (size_t) cnt * eb, off = tk.t->file_off + (size_t) e0 * eb;
+                                buf[cur].resize(nb);
+                                size_t got = 0;
+                                while (got < nb) {
+                                    const ssize_t r = ::pread(tk.t->fd, buf[cur].data() + got, nb - got, (off_t) (off + got));
+                                    if (r < 0 && errno == EINTR) continue;
+                                    if (r <= 0) {
+                                        std::lock_guard<std::mutex> l(err_mu);
+                                        err_msg = "ds4: pread failed on " + tk.t->name;
+                                        io_err.store(true);
+                                        break;
+                                    }
+                                    got += (size_t) r;
+                                }
+                                ::posix_fadvise(tk.t->fd, (off_t) off, (off_t) nb, POSIX_FADV_DONTNEED);
+                                join_r();
+                                if (io_err.load() || quitting) break;
+                                const uint8_t* src = buf[cur].data();
+                                const int il = tk.il, kind = tk.kind;
+                                rth = std::thread([this, src, il, kind, nc, eb, e0, cnt, rnt] {
+                                    std::atomic<int> nxt{0};
+                                    auto work = [&] {
+                                        for (int i; (i = nxt.fetch_add(1)) < cnt;) {
+                                            const uint8_t* s = src + (size_t) i * eb;
+                                            for (Card& K : cards) {
+                                                const Layer& L = K.L[(size_t) il];
+                                                uint8_t* h = K.half(il, e0 + i);
+                                                if (kind == 0) pack_mat(L.fmt.gate, s, nc, FEC * K.c, 0, h);
+                                                else if (kind == 1) pack_mat(L.fmt.up, s, nc, FEC * K.c, 0, h);
+                                                else pack_mat(L.fmt.down, s, nc, 0, FEC * K.c, h);
+                                            }
+                                        }
+                                    };
+                                    std::vector<std::thread> wth;
+                                    const int nt = std::min(rnt, cnt);
+                                    for (int t = 1; t < nt; ++t) wth.emplace_back(work);
+                                    work();
+                                    for (auto& t : wth) t.join();
+                                });
+                                cur ^= 1;
+                            }
+                        }
+                        join_r();
+                    });
+                }
+                for (auto& t : devs) t.join();
+                if (io_err.load()) throw std::runtime_error(err_msg);
+            } else {
+                par_for(NR() * NE, [&](int i) {
+                    if (quitting) return;
+                    for (Card& K : cards) pack(K, i / NE, i % NE, K.half(i / NE, i % NE));
+                });
+            }
+        } else {
+            par_for(NR() * NE, [&](int i) {
+                if (quitting) return;
+                for (Card& K : cards) pack(K, i / NE, i % NE, K.half(i / NE, i % NE));
+            });
+        }
         hold.reset();
         // the slots: what is left of the card (the same number on all cards)
         int n0 = a.slots, n1 = 0;
@@ -1627,7 +1828,6 @@ struct Engine {
     }
     static constexpr int RMIN = V41 ? 1 : R4;   // the smallest compression ratio with lists
     int CTB = 2048;                                                  // V4.1: a token's candidate blocks of 8 latents (attention.indexer.candidate_top_k_blocks)
-    int cwords() const { return ctx > 8 * CTB ? (ctx / 8 + 32) / 32 : 1; }
     template <class F> void rows_at(Card& K, Rows& R, size_t T, size_t A, size_t AI, F get, bool win_buf = false) {
         auto f = [&](size_t n) { return (float*) get(n * 4); };
         R.st = f(T * HC * N), R.rs = f(T), R.mix = f(T * NMIX), R.hw = f(T * HWN), R.x = f(T * N), R.xs = f(T);
@@ -1640,7 +1840,7 @@ struct Engine {
         R.gu = f(T * 2 * FEC), R.sh = f(T * FEC);
         R.sel = (int*) get(T * TK * 4), R.list = (int*) get(T * ITOP * 4);
         R.cand = (unsigned*) get((ctx / RMIN >= TKMIN ? (size_t) AI : 1) * 2 * TKC * 4);
-        R.cbits = (unsigned*) get((V41 ? T * (size_t) cwords() : 1) * 4);
+        R.clist = (int*) get((V41 && ctx > 8 * CTB ? T * (size_t) CTB : 1) * 4);
     }
     // the buffers of a chunk of T tokens at base; what they need. They are the memory of the last slots of pool 0 (Engine::lent) that a chunk
     // borrows: between prompts it holds experts, and a short prompt takes only a few of them
@@ -1652,9 +1852,10 @@ struct Engine {
             return (void*) p;
         };
         // slices: attention's (a long context's scores take room), the indexer's
-        static const int ta = env_i("DS4_PF_TA", 0);
+        static const int ta = env_i("DS4_PF_TA", 0), ti_env = env_i("DS4_PF_TI", 0);
         K.pf.TA = std::min(T, ta ? ta : std::max(384, std::min(1024, (2 << 20) / K.ldS / 128 * 128)));
-        K.pf.TI = std::min(T, std::max(128, std::min(1152, (8 << 20) / K.ldi / 128 * 128)));
+        const int ti_min = (V41 && K.ldi > 262144) ? 64 : 128;
+        K.pf.TI = std::min(T, ti_env ? ti_env : std::max(ti_min, std::min(1152, (8 << 20) / K.ldi / 64 * 64)));
         rows_at(K, K.big, (size_t) std::max(TW, T), (size_t) std::max(TW, std::min(T, K.pf.TA + 128)), (size_t) std::max(TW, K.pf.TI), get);
         pf_rows(K, (size_t) T, get);
         return at;
@@ -1916,9 +2117,10 @@ struct Engine {
 #ifdef DS41
         if (nb) {
             float *lat = (float*) P.ey, *key = lat + (size_t) nb * HD;
-            k_latent41<<<nb, HD, 0, K.s>>>(P.ck, P.cs, c1, L.cr, pa, L.cn, L.freq, L.comp, lat, eps);
+            k_latent41<<<nb, HD, 0, K.s>>>(P.ck, P.cs, c1, L.cr, pa, L.cn, L.freq, L.comp, L.comp_hd, L.comp_vram, lat, eps);
             sgemm(K, L.ik41, ID, HD, lat, HD, nb, key, ID, 0.f);
-            k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, b0, L.freq, L.icomp, eps);
+            if (L.icomp_q8) k_ikey41_q8<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, b0, L.freq, L.icomp_q8, L.icomp_s, eps);
+            else k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, b0, L.freq, L.icomp, eps);
         }
 #else
         if (nb && L.ratio == R4) {
@@ -1933,8 +2135,20 @@ struct Engine {
             for (int dst = 0; dst < NC; ++dst) {
                 if (dst == K.c) continue;
                 Layer& R = cards[dst].L[(size_t) il];
-                if (nb) send_to(K, dst, L.comp + (size_t) b0 * HD, R.comp + (size_t) b0 * HD, (size_t) nb * HD * 2);
-                if (nb && L.icomp) send_to(K, dst, L.icomp + (size_t) b0 * ID, R.icomp + (size_t) b0 * ID, (size_t) nb * ID * 2);
+                if (nb) {
+                    const int v1 = std::min(b0 + nb, L.comp_vram), h0 = std::max(b0, L.comp_vram);
+                    if (v1 > b0) send_to(K, dst, L.comp + (size_t) b0 * HD, R.comp + (size_t) b0 * HD, (size_t) (v1 - b0) * HD * 2);
+                    if (b0 + nb > h0) {
+                        const size_t ho = (size_t) (h0 - L.comp_vram) * HD;
+                        CK(cudaMemcpyAsync(R.comp_hp + ho, L.comp_hp + ho, (size_t) (b0 + nb - h0) * HD * 2, cudaMemcpyHostToHost, P.px));
+                    }
+                }
+                if (nb && L.icomp_q8) {
+                    send_to(K, dst, L.icomp_q8 + (size_t) b0 * ID, R.icomp_q8 + (size_t) b0 * ID, (size_t) nb * ID);
+                    send_to(K, dst, L.icomp_s + (size_t) b0, R.icomp_s + (size_t) b0, (size_t) nb * 4);
+                } else if (nb && L.icomp) {
+                    send_to(K, dst, L.icomp + (size_t) b0 * ID, R.icomp + (size_t) b0 * ID, (size_t) nb * ID * 2);
+                }
             }
             CK(cudaEventRecord(P.ev_q[i], P.px));
         }
@@ -1958,12 +2172,11 @@ struct Engine {
     // the indexer: the lists of the tokens with more than ITOP blocks
     bool picks_blocks(const Layer& L, int i, int p0) const { return L.lists && p0 + sl[(size_t) i].b() > L.ratio * (ITOP + 1) - 1; }
 #ifdef DS41
-    // from 16384 latents on: the candidate layer names a token's best blocks of 8, the lists of the layers behind it take from those only
+    // from 16384 latents on: the candidate layer names a token's best blocks of 8 in ascending order in K.clist;
+    // the later layers (L.cand == 2) only score and top-k those 8*CTB candidates directly (64x less work at 1M, bit-identical)
     void candidates(Card& K, const Layer& L, float* score, int p0, int t0, int n, unsigned* tmp, cudaStream_t s) {
         const int nc = (p0 + t0 + n) / L.ratio;
-        if (!L.cand || nc <= 8 * CTB) return;
-        if (L.cand == 1) k_cand41<<<n, 1024, 0, s>>>(score, K.ldi, p0, t0, L.ratio, CTB, tmp, K.ldi / 8, K.cbits, cwords());
-        else k_mask41<<<dim3((nc + 2047) / 2048, n), 256, 0, s>>>(score, K.ldi, p0, t0, L.ratio, CTB, K.cbits, cwords());
+        if (L.cand == 1 && nc > 8 * CTB) k_cand41<<<n, 1024, 0, s>>>(score, K.ldi, p0, t0, L.ratio, CTB, tmp, K.ldi / 8, K.clist);
     }
 #endif
     void pf_lists(Card& K, int il, int i, int p0) {
@@ -1985,13 +2198,27 @@ struct Engine {
             k_rows_half<0><<<n, 256, 0, K.s>>>(K.iq, IH * ID, IH * ID, P.ih, P.is16);
             K.mark("idx: q");
 #ifdef DS41
-            k_idx_score41<4><<<dim3((nc + 511) / 512, n), 64, 0, K.s>>>(P.ih, K.iw + (size_t) t0 * IH, L.icomp, p0 + t0, K.ldi, L.ratio, K.score);
+            const bool cand2 = L.cand == 2 && nc > 8 * CTB;
+            const int m_lim = cand2 ? 8 * CTB : nc;
+            const dim3 gr((m_lim + 511) / 512, n);
+            if (L.icomp_q8) {
+                if (cand2) k_idx_score41<4, true, true><<<gr, 64, 0, K.s>>>(P.ih, K.iw + (size_t) t0 * IH, nullptr, L.icomp_q8, L.icomp_s, p0, t0, K.ldi, L.ratio, K.clist, CTB, K.score);
+                else k_idx_score41<4, true, false><<<gr, 64, 0, K.s>>>(P.ih, K.iw + (size_t) t0 * IH, nullptr, L.icomp_q8, L.icomp_s, p0, t0, K.ldi, L.ratio, nullptr, 0, K.score);
+            } else {
+                if (cand2) k_idx_score41<4, false, true><<<gr, 64, 0, K.s>>>(P.ih, K.iw + (size_t) t0 * IH, L.icomp, nullptr, nullptr, p0, t0, K.ldi, L.ratio, K.clist, CTB, K.score);
+                else k_idx_score41<4, false, false><<<gr, 64, 0, K.s>>>(P.ih, K.iw + (size_t) t0 * IH, L.icomp, nullptr, nullptr, p0, t0, K.ldi, L.ratio, nullptr, 0, K.score);
+            }
             candidates(K, L, K.score, p0, t0, n, (unsigned*) P.ey, K.s);
 #else
             k_idx_score8<4><<<dim3((nc + 255) / 256, n), 64, 0, K.s>>>(P.ih, P.is16, K.iw + (size_t) t0 * IH, L.icomp, p0 + t0, K.ldi, K.score);
 #endif
             K.mark("idx: scores");
+#ifdef DS41
+            if (cand2) k_topk_cand<<<n, 1024, 0, K.s>>>(K.score, K.ldi, p0, t0, K.list, K.clist, CTB, L.ratio);
+            else k_topk<<<n, 1024, 0, K.s>>>(K.score, K.ldi, p0, t0, K.list, K.cand, L.ratio);
+#else
             k_topk<<<n, 1024, 0, K.s>>>(K.score, K.ldi, p0, t0, K.list, K.cand, L.ratio);
+#endif
             if (two) { after(K, P.px); for (int dst = 0; dst < NC; ++dst) if (dst != K.c) send_to(K, dst, K.list + (size_t) t0 * ITOP, cards[dst].list + (size_t) t0 * ITOP, (size_t) n * ITOP * 4); }
             K.mark("idx: top");
         }
@@ -2001,7 +2228,7 @@ struct Engine {
         Pf& P = K.pf;
         Layer& L = K.L[(size_t) il];
         const int t0 = std::max(sl[(size_t) i].a(), lo_[(size_t) il]), n = sl[(size_t) i].b() - t0, pe = p0 + t0 + n, nc = L.ratio ? pe / L.ratio : 0;
-        const Keys Y{P.raw, in_chunk(WIN, p0), L.comp, K.list, L.ratio, listed(L)};
+        const Keys Y{P.raw, in_chunk(WIN, p0), L.comp, K.list, L.ratio, listed(L), L.comp_hd, L.comp_vram};
         if (i) CK(cudaStreamWaitEvent(K.s, P.ev_f[i - 1], 0));
         if (two) for (int src = 0; src < NC; ++src) if (src != K.c) CK(cudaStreamWaitEvent(K.s, cards[src].pf.ev_q[i], 0));
         K.mark("wait: blocks");
@@ -2766,8 +2993,27 @@ struct Engine {
                 const size_t o = (size_t) il * 9973;
                 half(L.raw, 2 * WIN, HD, o + 1);
                 if (!L.cr) continue;
-                half(L.comp, (size_t) (p / L.cr), HD, o + 2), full(L.ck, (size_t) L.crows * (size_t) L.cw, o + 3), full(L.cs, (size_t) L.crows * (size_t) L.cw, o + 4);
-                if (L.icomp) half(L.icomp, (size_t) (p / L.cr), ID, o + 5);
+                const size_t nrows = (size_t) (p / L.cr), nvram = std::min(nrows, (size_t) L.comp_vram);
+                if (nvram) half(L.comp, nvram, HD, o + 2);
+                if (nrows > nvram) {
+                    for (size_t i = nvram; i < nrows; ++i)
+                        std::memcpy((uint16_t*) L.comp_hp + (i - nvram) * HD, h.data() + (o + 2 + i * 7) % (M - HD), HD * 2);
+                }
+                full(L.ck, (size_t) L.crows * (size_t) L.cw, o + 3), full(L.cs, (size_t) L.crows * (size_t) L.cw, o + 4);
+                if (L.icomp_q8 && nrows) {
+                    std::vector<int8_t> qb(nrows * ID);
+                    std::vector<float> sb(nrows);
+                    for (size_t i = 0; i < nrows; ++i) {
+                        const float* src = f.data() + (o + 5 + i * 7) % (M - ID);
+                        float mx = 0.f;
+                        for (int j = 0; j < ID; ++j) mx = std::max(mx, std::fabs(src[j]));
+                        const float sc = mx > 0.f ? mx / 127.f : 0.f, inv = mx > 0.f ? 127.f / mx : 0.f;
+                        sb[i] = sc;
+                        for (int j = 0; j < ID; ++j) qb[i * ID + j] = (int8_t) std::lround(src[j] * inv);
+                    }
+                    CK(cudaMemcpy(L.icomp_q8, qb.data(), qb.size(), cudaMemcpyHostToDevice));
+                    CK(cudaMemcpy(L.icomp_s, sb.data(), sb.size() * 4, cudaMemcpyHostToDevice));
+                } else if (L.icomp) half(L.icomp, nrows, ID, o + 5);
                 if (!V41 && L.cr == R4) full(L.ik, (size_t) L.crows * 2 * ID, o + 6), full(L.is, (size_t) L.crows * 2 * ID, o + 7);
             }
         }
@@ -3121,10 +3367,11 @@ struct Engine {
         dump(K, "qr_norm", il, K.qr, (size_t) T * QR);
         if (const int nb = L.cr ? (p0 + T) / L.cr - p0 / L.cr : 0; nb) {   // the latents this window completes
             float *lat = K.ey, *key = lat + (size_t) nb * HD;
-            k_latent41<<<nb, HD, 0, K.s>>>(L.ck, L.cs, A.rc, L.cr, p0, L.cn, L.freq, L.comp, lat, eps);
+            k_latent41<<<nb, HD, 0, K.s>>>(L.ck, L.cs, A.rc, L.cr, p0, L.cn, L.freq, L.comp, L.comp_hd, L.comp_vram, lat, eps);
             dump(K, "comp_latent", il, lat, (size_t) nb * HD);
             k_mvf<256><<<dim3(ID, nb), 256, 0, K.s>>>(L.ik41, HD, lat, HD, key, ID);
-            k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, p0 / L.cr, L.freq, L.icomp, eps);
+            if (L.icomp_q8) k_ikey41_q8<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, p0 / L.cr, L.freq, L.icomp_q8, L.icomp_s, eps);
+            else k_ikey41<<<nb, ID, 0, K.s>>>(key, L.icn, L.cr, p0 / L.cr, L.freq, L.icomp, eps);
         }
         K.mark("att: rows, compress");
 #else
@@ -3154,13 +3401,29 @@ struct Engine {
             k_q<ID, false><<<dim3(IH / 8, T), 256, 0, s2>>>(K.iq, IH, p0, L.freq, eps);
             k_mvf<256><<<dim3(IH, T), 256, 0, s2>>>(L.iproj, N, K.x, N, K.iw, IH);
             if (!overlap) K.mark("idx: q");
+#ifdef DS41
+            const bool cand2 = L.cand == 2 && nc > 8 * CTB;
+            if (cand2) {
+                const dim3 gr((8 * CTB + 127) / 128, T);
+                if (L.icomp_q8) k_idx_score_ex<true, true><<<gr, 128, 0, s2>>>(K.iq, K.iw, nullptr, L.icomp_q8, L.icomp_s, p0, 0, K.ldi, K.clist, CTB, K.score, L.ratio);
+                else k_idx_score_ex<false, true><<<gr, 128, 0, s2>>>(K.iq, K.iw, L.icomp, nullptr, nullptr, p0, 0, K.ldi, K.clist, CTB, K.score, L.ratio);
+            } else if (nc <= 8192) {
+                if (L.icomp_q8) k_idx_score_w_q8<<<dim3(SMS, T), 32 * HGN, 0, s2>>>(K.iq, K.iw, L.icomp_q8, L.icomp_s, p0, 0, K.ldi, K.score, L.ratio);
+                else k_idx_score_w<<<dim3(SMS, T), 32 * HGN, 0, s2>>>(K.iq, K.iw, L.icomp, p0, 0, K.ldi, K.score, L.ratio);
+            } else {
+                if (L.icomp_q8) k_idx_score_ex<true, false><<<dim3((nc + 127) / 128, T), 128, 0, s2>>>(K.iq, K.iw, nullptr, L.icomp_q8, L.icomp_s, p0, 0, K.ldi, nullptr, 0, K.score, L.ratio);
+                else k_idx_score<<<dim3((nc + 127) / 128, T), 128, 0, s2>>>(K.iq, K.iw, L.icomp, p0, 0, K.ldi, K.score, L.ratio);
+            }
+            candidates(K, L, K.score, p0, 0, T, (unsigned*) K.ey, s2);
+            if (!overlap) K.mark("idx: scores");
+            if (cand2) k_topk_cand<<<T, 1024, 0, s2>>>(K.score, K.ldi, p0, 0, K.list, K.clist, CTB, L.ratio);
+            else k_topk<<<T, 1024, 0, s2>>>(K.score, K.ldi, p0, 0, K.list, K.cand, L.ratio);
+#else
             if (nc <= 8192) k_idx_score_w<<<dim3(SMS, T), 32 * HGN, 0, s2>>>(K.iq, K.iw, L.icomp, p0, 0, K.ldi, K.score, L.ratio);
             else k_idx_score<<<dim3((nc + 127) / 128, T), 128, 0, s2>>>(K.iq, K.iw, L.icomp, p0, 0, K.ldi, K.score, L.ratio);
-#ifdef DS41
-            candidates(K, L, K.score, p0, 0, T, (unsigned*) K.ey, s2);
-#endif
             if (!overlap) K.mark("idx: scores");
             k_topk<<<T, 1024, 0, s2>>>(K.score, K.ldi, p0, 0, K.list, K.cand, L.ratio);
+#endif
             if (!overlap) K.mark("idx: top");
         }
         mvq(K, L.qb, K.qr, QR, K.q, NHC * HD, T);
@@ -3168,7 +3431,7 @@ struct Engine {
         k_qw<<<dim3(NHC, T), HD / 4, 0, K.s>>>(K.q, NHC, p0, L.freq, eps);
         K.mark("att: q rope");
         if (ix) joined(K);
-        Keys Y{L.raw, A.rk, L.comp, K.list, L.ratio, listed(L)};
+        Keys Y{L.raw, A.rk, L.comp, K.list, L.ratio, listed(L), L.comp_hd, L.comp_vram};
 #ifdef DS41
         if (il >= NM) Y.lo = dlo, Y.end = p0 + T - 1, Y.most = WIN + T;   // (the WIN positions before the block, and the block)
         const int nk = std::min(p0 + T - Y.lo, Y.most) + (listed(L) ? std::min(nc, ITOP) : nc);
@@ -3755,15 +4018,23 @@ struct Engine {
 #include "ds4_draft.cuh"
 #include "ds4_serve.cuh"
 
-// The CPU files' tables are made before main(), with AVX-512 code if they were compiled for it: on another processor the program would end there with SIGILL
+// The CPU files' tables are made before main(), with AVX-512 or AVX2 code if they were compiled for it: on another processor the program would end there with SIGILL
 __attribute__((constructor(101))) static void fits_the_processor() {
-    if (!ds4::CPU_VNNI) return;
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
-        __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("bmi2")) return;
-    static const char m[] = "ds4: this program was built for a processor with AVX-512 VNNI, and this one has none. Build it here (bash build.sh), or with VNNI=0\n";
-    if (write(2, m, sizeof m - 1)) {}
-    _exit(1);
+    if (ds4::CPU_VNNI) {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
+            __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("bmi2")) return;
+        static const char m[] = "ds4: this program was built for a processor with AVX-512 VNNI, and this one has none. Build it here (bash build.sh), or with VNNI=0\n";
+        if (write(2, m, sizeof m - 1)) {}
+        _exit(1);
+    }
+    if (ds4::CPU_AVX2) {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("bmi2")) return;
+        static const char m[] = "ds4: this program was built for a processor with AVX2/FMA/F16C/BMI2, and this one has none. Build with VNNI=0 AVX2=0\n";
+        if (write(2, m, sizeof m - 1)) {}
+        _exit(1);
+    }
 }
 
 int main(int argc, char** argv) {

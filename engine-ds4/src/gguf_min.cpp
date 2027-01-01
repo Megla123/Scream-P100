@@ -199,6 +199,8 @@ void GgufMin::load(const std::string& path, bool meta, bool extra) {
     // and offsets, only the run's bytes new (the Qwen4 MTP update of 7 Dec without a 24.7 GB copy of the shard)
     const char* mb = meta ? std::getenv("Q4E_MTP_BLOB") : nullptr;
     const uint8_t* blob = nullptr;
+    int blob_fd = -1;
+    uint64_t blob_dev = 0;
     size_t lo = 0, hi = 0;
     if (mb && *mb) {
         uint64_t a = UINT64_MAX, b = 0, nx = UINT64_MAX;
@@ -223,7 +225,7 @@ void GgufMin::load(const std::string& path, bool meta, bool extra) {
         bm.base = mmap(nullptr, bm.size, PROT_READ, MAP_SHARED, bm.fd, 0);
         if (bm.base == MAP_FAILED) throw std::runtime_error(std::string("gguf_min: cannot map ") + mb);
         maps_.push_back(bm);
-        blob = (const uint8_t*) bm.base;
+        blob = (const uint8_t*) bm.base, blob_fd = bm.fd, blob_dev = (uint64_t) bs.st_dev;
         std::fprintf(stderr, "q4e: the MTP layer (%d tensors, bytes %zu .. %zu, %.1f MB) from %s\n", n40, lo, hi, (hi - lo) / 1e6, mb);
     }
     for (size_t k = 0; k < ts.size(); ++k) {
@@ -232,10 +234,12 @@ void GgufMin::load(const std::string& path, bool meta, bool extra) {
         const int64_t n = x.ne[0] * x.ne[1] * x.ne[2] * x.ne[3];
         x.nbytes = (size_t) (n / ti.block) * ti.bytes;
         x.data = base + data0 + offs[k];
+        x.fd = m.fd, x.file_off = data0 + offs[k], x.dev_id = (uint64_t) st.st_dev;
         if (data0 + offs[k] + x.nbytes > m.size) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past " + path);
         if (blob && x.name.rfind("blk.40.", 0) == 0) {
             if (data0 + offs[k] + x.nbytes > hi) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past the MTP run");
             x.data = blob + (data0 + offs[k] - lo);
+            x.fd = blob_fd, x.file_off = data0 + offs[k] - lo, x.dev_id = blob_dev;
         }
         if (!extra || !tensors_.count(x.name)) tensors_[x.name] = x;   // an extra GGUF never overrides the model
     }

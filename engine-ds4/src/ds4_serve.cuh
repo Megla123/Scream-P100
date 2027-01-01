@@ -38,7 +38,10 @@ struct Serve : q4e::ServeEngine {
             for (int i = 0; i < 2; ++i) CK(cudaMalloc((void**) &tk_d[K.c][i], (size_t) (E.VH / 2048 + 1) * TK_MAX * 8));
             CK(cudaHostAlloc((void**) &tk_h[K.c], (size_t) TK_MAX * 8, cudaHostAllocPortable));
         }
-        for (const Layer& L : E.cards[0].L) if (L.cr) pk.bytes[0] += (size_t) (PARK_POS / L.cr) * (HD + (L.icomp ? ID : 0)) * 2;
+        for (const Layer& L : E.cards[0].L) if (L.cr) {
+            const size_t ic_b = L.icomp_q8 ? (size_t) ID + 4 : L.icomp ? (size_t) ID * 2 : 0;
+            pk.bytes[0] += (size_t) (PARK_POS / L.cr) * ((size_t) HD * 2 + ic_b);
+        }
         pk.bytes[1] = snap_b;
     }
     template <class F> static void rings(const Layer& L, F f) {
@@ -143,7 +146,7 @@ struct Serve : q4e::ServeEngine {
         stage.setup(pk.bytes[0], E.cards);
         std::fprintf(stderr, "ds4 serve: other conversations wait in up to %ld MiB of RAM (DS4_PARK_MIB), %.1f KB a token and %.0f MB a copy of the rings\n", mib,
                      pk.bytes[0] / 1024. / PARK_POS, snap_b / 1e6);
-        pd.setup(E.g.files, std::string(V41 ? "v4.1" : "v4") + " layers " + std::to_string(E.cards[0].L.size()) + " cards " + std::to_string(NC) + (DS4_P5000 ? " p5000" : ""), pk.bytes, pk.min_gain);
+        pd.setup(E.g.files, std::string(V41 ? "v4.1" : "v4") + " layers " + std::to_string(E.cards[0].L.size()) + " cards " + std::to_string(NC) + (DS4_P5000 ? " p5000" : "") + (E.ki_q8 ? " ki8" : ""), pk.bytes, pk.min_gain);
         if (pd.on()) pk.leaves = [this](const Park::Conv& e) { pd.save(e); };
     }
     // ---- and on disk (ds4_park_disk.cuh)
@@ -176,24 +179,59 @@ struct Serve : q4e::ServeEngine {
     // the compressed rows of positions a .. b - 1 and e's pieces. Both cards have all of them: card 0's are saved
     void park_rows(const Park::Conv& e, int a, int b, bool save) {
         std::vector<Stage::Part> parts;
+        RamCopy rc;
         for (int i = a / PARK_POS; i * PARK_POS < b; ++i) {
             const int lo = std::max(a, i * PARK_POS), hi = std::min(b, (i + 1) * PARK_POS);
             parts.push_back({e.rows[(size_t) i]->p, {}});
             size_t o = 0;
             for (size_t il = 0; il < E.cards[0].L.size(); ++il) {
-                const int cr = E.cards[0].L[il].cr;
+                const Layer& L0 = E.cards[0].L[il];
+                const int cr = L0.cr;
                 if (!cr) continue;
-                for (int j = 0; j < (E.cards[0].L[il].icomp ? 2 : 1); ++j) {
-                    // (a block that a or b cuts is not a whole row yet: the compressors' rings make it again)
-                    const size_t row = (size_t) (j ? ID : HD) * 2, r = (size_t) (i * (PARK_POS / cr)), r0 = (size_t) (lo / cr), r1 = (size_t) (hi / cr);
-                    for (const Card& K : E.cards)
-                        if (r1 > r0 && !(save && K.c)) parts.back().copy.push_back({K.c, (uint8_t*) (j ? K.L[il].icomp : K.L[il].comp) + r0 * row, o + (r0 - r) * row, (r1 - r0) * row});
+                const size_t r = (size_t) (i * (PARK_POS / cr)), r0 = (size_t) (lo / cr), r1 = (size_t) (hi / cr);
+                // comp: two-tier (VRAM [0, comp_vram) via Stage; host-mapped [comp_vram, ...) direct RAM-to-RAM)
+                {
+                    const size_t row = (size_t) HD * 2, vram = (size_t) L0.comp_vram;
+                    const size_t vr1 = std::min(r1, vram), hr0 = std::max(r0, vram);
+                    if (vr1 > r0) {
+                        for (const Card& K : E.cards)
+                            if (!(save && K.c)) parts.back().copy.push_back({K.c, (uint8_t*) K.L[il].comp + r0 * row, o + (r0 - r) * row, (vr1 - r0) * row});
+                    }
+                    if (r1 > hr0) {
+                        for (const Card& K : E.cards) {
+                            if (save && K.c) continue;
+                            uint8_t* hptr = (uint8_t*) K.L[il].comp_hp + (hr0 - vram) * row;
+                            uint8_t* pptr = e.rows[(size_t) i]->p + o + (hr0 - r) * row;
+                            rc.add(save ? pptr : hptr, save ? hptr : pptr, (r1 - hr0) * row);
+                        }
+                    }
+                    o += (size_t) (PARK_POS / cr) * row;
+                }
+                // icomp: either Q8+F32 (icomp_q8 + icomp_s) or FP16 (icomp)
+                if (L0.icomp_q8) {
+                    if (r1 > r0) {
+                        for (const Card& K : E.cards)
+                            if (!(save && K.c)) parts.back().copy.push_back({K.c, (uint8_t*) K.L[il].icomp_q8 + r0 * ID, o + (r0 - r) * ID, (r1 - r0) * ID});
+                    }
+                    o += (size_t) (PARK_POS / cr) * ID;
+                    if (r1 > r0) {
+                        for (const Card& K : E.cards)
+                            if (!(save && K.c)) parts.back().copy.push_back({K.c, (uint8_t*) K.L[il].icomp_s + r0 * 4, o + (r0 - r) * 4, (r1 - r0) * 4});
+                    }
+                    o += (size_t) (PARK_POS / cr) * 4;
+                } else if (L0.icomp) {
+                    const size_t row = (size_t) ID * 2;
+                    if (r1 > r0) {
+                        for (const Card& K : E.cards)
+                            if (!(save && K.c)) parts.back().copy.push_back({K.c, (uint8_t*) K.L[il].icomp + r0 * row, o + (r0 - r) * row, (r1 - r0) * row});
+                    }
                     o += (size_t) (PARK_POS / cr) * row;
                 }
             }
         }
         stage.run(parts, save, [&](int c) { return E.cards[(size_t) c].s; });
         for (Card& K : E.cards) CK(cudaSetDevice(K.dev)), CK(cudaStreamSynchronize(K.s));
+        rc.run();
     }
     // the engine's own conversation into the pool: into the one it came from when it left (almost) nothing of that one's last prompt behind, else as a new
     // one (with that one's pieces below the fork). `need` is about to come back: it stays as it is. Both cards idle

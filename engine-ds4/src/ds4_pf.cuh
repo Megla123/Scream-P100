@@ -80,6 +80,31 @@ template <int TP, class F, class S>
 __device__ __forceinline__ void tile_run(int ns, bool act, const uint32_t (&ws)[16][TR + 4], const uint32_t (&xw)[16][TP + 4], F&& fetch, S&& store,
                                          float (&sum)[8][4]) {
     const int pg = threadIdx.x >> 5, rc = (threadIdx.x & 31) * 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[i][j] = 0.f;
+    fetch(0);
+    for (int s = 0; s < ns; ++s) {
+        __syncthreads();
+        store(s);
+        __syncthreads();
+        if (s + 1 < ns) fetch(s + 1);
+        if (!act) continue;
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const uint4 a0 = *(const uint4*) &xw[kk][pg * 8], a1 = *(const uint4*) &xw[kk][pg * 8 + 4], v = *(const uint4*) &ws[kk][rc];
+            const float2 af[8] = {__half22float2(as_h2(a0.x)), __half22float2(as_h2(a0.y)), __half22float2(as_h2(a0.z)), __half22float2(as_h2(a0.w)),
+                                  __half22float2(as_h2(a1.x)), __half22float2(as_h2(a1.y)), __half22float2(as_h2(a1.z)), __half22float2(as_h2(a1.w))};
+            const float2 bf[4] = {__half22float2(as_h2(v.x)), __half22float2(as_h2(v.y)), __half22float2(as_h2(v.z)), __half22float2(as_h2(v.w))};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sum[i][j] = fmaf(af[i].x, bf[j].x, fmaf(af[i].y, bf[j].y, sum[i][j]));
+        }
+    }
+#else
     __half2 acc[8][4];
 #pragma unroll
     for (int i = 0; i < 8; ++i)
@@ -107,6 +132,7 @@ __device__ __forceinline__ void tile_run(int ns, bool act, const uint32_t (&ws)[
 #pragma unroll
                 for (int j = 0; j < 4; ++j) sum[i][j] += h2sum(acc[i][j]), acc[i][j] = as_h2(0u);
     }
+#endif
 }
 #endif
 // Y[t][r] = xs[t] * W[r] . X[t] (+ Y[t][r] if acc): a Q8_0 matrix times a chunk's f16 rows (k_rows_half<1>). grid (T / 64, rows / 128, G):
@@ -158,13 +184,23 @@ __global__ void __launch_bounds__(256) k_gemm_half(const int8_t* __restrict__ Q,
                 xw[2 * (4 * xk + j)][xp] = f.x, xw[2 * (4 * xk + j) + 1][xp] = f.y;
             }
 #else
-            const __half2 e = __float2half2_rn(d * GSC);
             const uint32_t v[4] = {q.x, q.y, q.z, q.w};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            const float ef = d * GSC;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t u = v[j];
+                ws[8 * h + 2 * j][r] = as_u32(__floats2half2_rn((float) (int8_t) (u & 0xffu) * ef, (float) (int8_t) ((u >> 16) & 0xffu) * ef));
+                ws[8 * h + 2 * j + 1][r] = as_u32(__floats2half2_rn((float) (int8_t) ((u >> 8) & 0xffu) * ef, (float) (int8_t) (u >> 24) * ef));
+            }
+#else
+            const __half2 e = __float2half2_rn(d * GSC);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 ws[8 * h + 2 * j][r] = as_u32(__hmul2(__hadd2(as_h2((v[j] & 0x00ff00ffu) ^ 0x64806480u), off), e));
                 ws[8 * h + 2 * j + 1][r] = as_u32(__hmul2(__hadd2(as_h2(((v[j] >> 8) & 0x00ff00ffu) ^ 0x64806480u), off), e));
             }
+#endif
             uint32_t* o = &xw[4 * xk][xp];
             o[0] = x.x, o[GP + 4] = x.y, o[2 * (GP + 4)] = x.z, o[3 * (GP + 4)] = x.w;
 #endif
@@ -227,6 +263,32 @@ template <int BT, int CS, int HI, class F, class S>
 __device__ __forceinline__ void tile8(int ncols, bool act, const uint32_t (&ws)[CS / 2][BR8 + 4], const uint32_t (&xw)[CS / 2][BT + 4], F&& fetch, S&& store,
                                       float (&r)[8][8]) {
     const int tg = (threadIdx.x >> 3) * 8, rg = (threadIdx.x & 7) * 8, ns = ncols / CS;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) r[i][j] = 0.f;
+    fetch(0);
+    for (int s = 0; s < ns; ++s) {
+        __syncthreads();
+        store(s);
+        __syncthreads();
+        if (s + 1 < ns) fetch(s + 1);
+        if (!act) continue;
+#pragma unroll
+        for (int k = 0; k < CS / 2; ++k) {
+            const uint4 a0 = *(const uint4*) &xw[k][tg], a1 = *(const uint4*) &xw[k][tg + 4], b0 = *(const uint4*) &ws[k][rg], b1 = *(const uint4*) &ws[k][rg + 4];
+            const float2 af[8] = {__half22float2(as_h2(a0.x)), __half22float2(as_h2(a0.y)), __half22float2(as_h2(a0.z)), __half22float2(as_h2(a0.w)),
+                                  __half22float2(as_h2(a1.x)), __half22float2(as_h2(a1.y)), __half22float2(as_h2(a1.z)), __half22float2(as_h2(a1.w))};
+            const float2 bf[8] = {__half22float2(as_h2(b0.x)), __half22float2(as_h2(b0.y)), __half22float2(as_h2(b0.z)), __half22float2(as_h2(b0.w)),
+                                  __half22float2(as_h2(b1.x)), __half22float2(as_h2(b1.y)), __half22float2(as_h2(b1.z)), __half22float2(as_h2(b1.w))};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) r[i][j] = fmaf(af[i].x, bf[j].x, fmaf(af[i].y, bf[j].y, r[i][j]));
+        }
+    }
+#else
     __half2 acc[8][8], hi[8][4];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -268,6 +330,7 @@ __device__ __forceinline__ void tile8(int ncols, bool act, const uint32_t (&ws)[
             const float2 v = __half22float2(hi[i][j]);
             r[i][2 * j] = v.x, r[i][2 * j + 1] = v.y;
         }
+#endif
 }
 #endif
 // a thread's token's x into the step's shared table
@@ -360,14 +423,24 @@ __global__ void __launch_bounds__(BT, MB) k_gemm8(const int8_t* __restrict__ Q, 
                 }
 #else
                 const float2 sm = __half22float2(as_h2(m5));
-                const __half2 e = __float2half2_rn(sm.x * GSC), m = __float2half2_rn(-sm.y * GSC), o5 = as_h2(0xe400e400u);   // -1024
                 const int hh = CS == 32 ? h0 : s & 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                const float ef = sm.x * GSC, mf = -sm.y * GSC;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t a = q5g(i < 2 ? q5.x : q5.y, h5, 4 * hh + i);
+                    ws[8 * h0 + 2 * i][r] = as_u32(__floats2half2_rn(fmaf((float) (a & 0xffu), ef, mf), fmaf((float) ((a >> 16) & 0xffu), ef, mf)));
+                    ws[8 * h0 + 2 * i + 1][r] = as_u32(__floats2half2_rn(fmaf((float) ((a >> 8) & 0xffu), ef, mf), fmaf((float) (a >> 24), ef, mf)));
+                }
+#else
+                const __half2 e = __float2half2_rn(sm.x * GSC), m = __float2half2_rn(-sm.y * GSC), o5 = as_h2(0xe400e400u);   // -1024
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const uint32_t a = q5g(i < 2 ? q5.x : q5.y, h5, 4 * hh + i);
                     ws[8 * h0 + 2 * i][r] = as_u32(__hfma2(__hadd2(as_h2((a & 0x00ff00ffu) | 0x64006400u), o5), e, m));
                     ws[8 * h0 + 2 * i + 1][r] = as_u32(__hfma2(__hadd2(as_h2(((a >> 8) & 0x00ff00ffu) | 0x64006400u), o5), e, m));
                 }
+#endif
 #endif
             } else {
 #pragma unroll
@@ -383,6 +456,19 @@ __global__ void __launch_bounds__(BT, MB) k_gemm8(const int8_t* __restrict__ Q, 
                             const int q0 = 8 * (h0 + h) + 2 * i, o = r + w * BT;
                             ws[2 * q0][o] = s8b(v[i], 0) * e, ws[2 * q0 + 1][o] = s8b(v[i], 2) * e;
                             ws[2 * (q0 + 1)][o] = s8b(v[i], 1) * e, ws[2 * (q0 + 1) + 1][o] = s8b(v[i], 3) * e;
+                        }
+                    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                    const float ef = d[w] * GSC;
+#pragma unroll
+                    for (int h = 0; h < WH; ++h) {
+                        const uint4 u = q[w * WH + h];
+                        const uint32_t v[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint32_t vi = v[i];
+                            ws[8 * (h0 + h) + 2 * i][r + w * BT] = as_u32(__floats2half2_rn((float) (int8_t) (vi & 0xffu) * ef, (float) (int8_t) ((vi >> 16) & 0xffu) * ef));
+                            ws[8 * (h0 + h) + 2 * i + 1][r + w * BT] = as_u32(__floats2half2_rn((float) (int8_t) ((vi >> 8) & 0xffu) * ef, (float) (int8_t) (vi >> 24) * ef));
                         }
                     }
 #else
@@ -507,6 +593,13 @@ __global__ void __launch_bounds__(4 * MP) k_moe(const MoeTile* __restrict__ tile
                     const float2 ff = h2f(w[i]);
                     ws[2 * (8 * h + i)][tid & 127] = ff.x * f, ws[2 * (8 * h + i) + 1][tid & 127] = ff.y * f;
                 }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                const float sf = sc * WSC;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float2 t = __half22float2(as_h2(w[i]));
+                    ws[8 * h + i][tid & 127] = as_u32(__floats2half2_rn(t.x * sf, t.y * sf));
+                }
 #else
                 const __half2 f = __float2half2_rn(sc * WSC);
 #pragma unroll
@@ -627,6 +720,13 @@ __global__ void __launch_bounds__(BT, MB) k_moe8(const MoeTile* __restrict__ til
                         const int o = r + w * BT, q0 = 8 * (h0 + h) + i;
                         ws[2 * q0][o] = ff.x * f, ws[2 * q0 + 1][o] = ff.y * f;
                     }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                    const float sf = sc * WSC;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float2 t = __half22float2(as_h2(v[i]));
+                        ws[8 * (h0 + h) + i][r + w * BT] = as_u32(__floats2half2_rn(t.x * sf, t.y * sf));
+                    }
 #else
                     const __half2 f = __float2half2_rn(sc * WSC);
 #pragma unroll
@@ -667,7 +767,15 @@ __global__ void __launch_bounds__(BT, MB) k_moe8(const MoeTile* __restrict__ til
 __global__ void __launch_bounds__(FEC / 8) k_mul_half(__half* __restrict__ g, const __half* __restrict__ u) {
     uint4* p = (uint4*) (g + (size_t) blockIdx.x * FEC) + threadIdx.x;
     const uint4 a = *p, b = __ldg((const uint4*) (u + (size_t) blockIdx.x * FEC) + threadIdx.x);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+    auto pm = [](uint32_t x, uint32_t y) {
+        const float2 fx = __half22float2(as_h2(x)), fy = __half22float2(as_h2(y));
+        return as_u32(__floats2half2_rn(fx.x * fy.x, fx.y * fy.y));
+    };
+    *p = make_uint4(pm(a.x, b.x), pm(a.y, b.y), pm(a.z, b.z), pm(a.w, b.w));
+#else
     *p = make_uint4(as_u32(p5_hmul2(as_h2(a.x), as_h2(b.x))), as_u32(p5_hmul2(as_h2(a.y), as_h2(b.y))), as_u32(p5_hmul2(as_h2(a.z), as_h2(b.z))), as_u32(p5_hmul2(as_h2(a.w), as_h2(b.w))));
+#endif
 }
 // part[t] += the group's outputs of token t, in the order of its picks, each times its weight: a block of 256 a token. y: the products' f16 sums as they are
 struct SumRow { int t, n, pos[TK]; };
@@ -806,7 +914,7 @@ __global__ void __launch_bounds__(64, 6) k_idx_score8(const __half* __restrict__
         const int b0 = (blockIdx.x * KT + kt) * 64;
         if (b0 >= n) return;
         const uint4* kp = b0 + tid < n ? (const uint4*) (Ki + (size_t) (b0 + tid) * ID) : nullptr;
-#if DS4_P5000
+#if DS4_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
         float acc[8][8];
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -850,11 +958,22 @@ __global__ void __launch_bounds__(64, 6) k_idx_score8(const __half* __restrict__
 #pragma unroll
             for (int d = 0; d < KP; ++d) {
                 const uint4 a0 = *(const uint4*) &hs[d][hg], a1 = *(const uint4*) &hs[d][hg + 4], b0 = *(const uint4*) &ks[d][kg], b1 = *(const uint4*) &ks[d][kg + 4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+                const float2 xf[8] = {__half22float2(as_h2(a0.x)), __half22float2(as_h2(a0.y)), __half22float2(as_h2(a0.z)), __half22float2(as_h2(a0.w)),
+                                      __half22float2(as_h2(a1.x)), __half22float2(as_h2(a1.y)), __half22float2(as_h2(a1.z)), __half22float2(as_h2(a1.w))};
+                const float2 yf[8] = {__half22float2(as_h2(b0.x)), __half22float2(as_h2(b0.y)), __half22float2(as_h2(b0.z)), __half22float2(as_h2(b0.w)),
+                                      __half22float2(as_h2(b1.x)), __half22float2(as_h2(b1.y)), __half22float2(as_h2(b1.z)), __half22float2(as_h2(b1.w))};
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xf[i].x, yf[j].x, fmaf(xf[i].y, yf[j].y, acc[i][j]));
+#else
                 const uint32_t x[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, y[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
 #pragma unroll
                     for (int j = 0; j < 8; ++j) acc[i][j] = __hfma2(as_h2(x[i]), as_h2(y[j]), acc[i][j]);
+#endif
             }
 #endif
         }
@@ -863,7 +982,7 @@ __global__ void __launch_bounds__(64, 6) k_idx_score8(const __half* __restrict__
             float v = 0.f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-#if DS4_P5000
+#if DS4_P5000 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
                 v = fmaf(fmaxf(acc[i][j], 0.f), wt[i], v);
 #else
                 v = fmaf(fmaxf(h2sum(acc[i][j]), 0.f), wt[i], v);
@@ -944,20 +1063,17 @@ __global__ void __launch_bounds__(128 * WK) k_att_sm(const uint32_t* __restrict_
         r[i] = k < nk ? (const uint4*) K.row(p, t, k) + (u & 3) : nullptr;
     }
     const uint32_t* qt = q + (size_t) blockIdx.y * (NHC * HD / 2);
-#if DS4_P5000
     float sum[8][LK];
-#else
+#if !DS4_P5000 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
     __half2 acc[8][LK];
-    float sum[8][LK];
 #endif
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
         for (int j = 0; j < LK; ++j) {
-#if DS4_P5000
             sum[h][j] = 0.f;
-#else
-            acc[h][j] = as_h2(0u), sum[h][j] = 0.f;
+#if !DS4_P5000 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
+            acc[h][j] = as_h2(0u);
 #endif
         }
     const int kc = (wk * 32 + lane) * LK;
@@ -1023,6 +1139,22 @@ __global__ void __launch_bounds__(128 * WK) k_att_sm(const uint32_t* __restrict_
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
             const uint4 a = *(const uint4*) &qs[d * 32 + hg * 8], b = *(const uint4*) &qs[d * 32 + hg * 8 + 4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            const float2 qf[8] = {__half22float2(as_h2(a.x)), __half22float2(as_h2(a.y)), __half22float2(as_h2(a.z)), __half22float2(as_h2(a.w)),
+                                  __half22float2(as_h2(b.x)), __half22float2(as_h2(b.y)), __half22float2(as_h2(b.z)), __half22float2(as_h2(b.w))};
+            float2 kf[LK];
+            if (LK == 4) {
+                const uint4 c = *(const uint4*) &ks[d * KB + kc];
+                kf[0] = __half22float2(as_h2(c.x)), kf[1] = __half22float2(as_h2(c.y)), kf[2 % LK] = __half22float2(as_h2(c.z)), kf[3 % LK] = __half22float2(as_h2(c.w));
+            } else {
+                const uint2 c = *(const uint2*) &ks[d * KB + kc];
+                kf[0] = __half22float2(as_h2(c.x)), kf[1] = __half22float2(as_h2(c.y));
+            }
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int j = 0; j < LK; ++j) sum[h][j] = fmaf(qf[h].x, kf[j].x, fmaf(qf[h].y, kf[j].y, sum[h][j]));
+#else
             const uint32_t qv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
             uint32_t kv[4];
             if (LK == 4) {
@@ -1036,11 +1168,14 @@ __global__ void __launch_bounds__(128 * WK) k_att_sm(const uint32_t* __restrict_
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < LK; ++j) acc[h][j] = __hfma2(as_h2(qv[h]), as_h2(kv[j]), acc[h][j]);
+#endif
         }
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
 #pragma unroll
         for (int h = 0; h < 8; ++h)
 #pragma unroll
             for (int j = 0; j < LK; ++j) sum[h][j] += h2sum(acc[h][j]), acc[h][j] = as_h2(0u);
+#endif
 #endif
     }
     constexpr float f = 0.044194173824159216f / QSC;   // 1 / sqrt(512)
@@ -1086,7 +1221,7 @@ __global__ void __launch_bounds__(512) k_att_vm(const float* __restrict__ S, int
     int l0[UT], l1[UT];   // a listed pair's blocks, loaded a step before the pair
 #pragma unroll
     for (int i = 0; i < UT; ++i) l0[i] = l1[i] = 0;
-    auto row = [&](int i, int l) { return i < nr ? K.raw + (size_t) K.rk(p - nr + 1 + i) * HD : K.comp + (size_t) (lid ? l : i - nr) * HD; };
+    auto row = [&](int i, int l) { return i < nr ? K.raw + (size_t) K.rk(p - nr + 1 + i) * HD : K.comp_row(lid ? l : i - nr); };
     const float* st = S + ((size_t) blockIdx.x * NHC + min(lane, NHC - 1)) * ldS;   // head lane's scores: warp w (of 8) has pair w of a step
     float mx = 0.f, es = 0.f;
     if (wp < KP && lane < NHC) {
@@ -1095,7 +1230,7 @@ __global__ void __launch_bounds__(512) k_att_vm(const float* __restrict__ S, int
         for (int i = 0; i < nm; ++i) mx = fmaxf(mx, M[((size_t) blockIdx.x * MS + i) * NHC + lane]);
         es = wp ? 0.f : expf(sk - mx);
     }
-#if !DS4_P5000
+#if !DS4_P5000 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
     __half2 acc[8][4];
 #endif
     float sum[8][4];
@@ -1180,16 +1315,28 @@ __global__ void __launch_bounds__(512) k_att_vm(const float* __restrict__ S, int
 #pragma unroll
         for (int i = 0; i < KP; ++i) {
             const uint4 x = *(const uint4*) &ws[i * 32 + hg * 8], y = *(const uint4*) &ws[i * 32 + hg * 8 + 4], c = *(const uint4*) &vs[i * HD + dl];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530
+            const float2 wf[8] = {__half22float2(as_h2(x.x)), __half22float2(as_h2(x.y)), __half22float2(as_h2(x.z)), __half22float2(as_h2(x.w)),
+                                  __half22float2(as_h2(y.x)), __half22float2(as_h2(y.y)), __half22float2(as_h2(y.z)), __half22float2(as_h2(y.w))};
+            const float2 vf[4] = {__half22float2(as_h2(c.x)), __half22float2(as_h2(c.y)), __half22float2(as_h2(c.z)), __half22float2(as_h2(c.w))};
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sum[h][j] = fmaf(wf[h].x, vf[j].x, fmaf(wf[h].y, vf[j].y, sum[h][j]));
+#else
             const uint32_t wv[8] = {x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w}, v[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) acc[h][j] = i ? __hfma2(as_h2(wv[h]), as_h2(v[j]), acc[h][j]) : __hmul2(as_h2(wv[h]), as_h2(v[j]));
+#endif
         }
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 530)
 #pragma unroll
         for (int h = 0; h < 8; ++h)
 #pragma unroll
             for (int j = 0; j < 4; ++j) sum[h][j] += h2sum(acc[h][j]);
+#endif
 #endif
     }
     __syncthreads();
