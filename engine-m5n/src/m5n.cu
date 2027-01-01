@@ -1844,11 +1844,11 @@ struct Engine {
     void attn_mixer(Card& K, const Block& b, int pos) {
         mv2(K, b.aw, K.xa, K.ay);
         if (att3 || K.kv_ram)   // (the three kernels below in one)
-            k_kv_T<<<1, 256, 0, K.st>>>(K.ay, K.kv_ram ? b.dK : b.K, K.kv_ram ? b.dV : b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, pos, K.kv_ram ? b.tab : nullptr, b.KiS);
+            k_kv_T<<<1, 256, 0, K.st>>>(K.ay, K.kv_ram ? b.dK : b.K, K.kv_ram ? b.dV : b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, pos, K.kv_ram ? b.tab : nullptr M5N_KIQ8_ARG(b.KiS));
         else {
             k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
             k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
-            k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos, b.KiS);
+            k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos M5N_KIQ8_ARG(b.KiS));
         }
         attn_core(K, b, K.xa, K.ay, K.ao, pos);
         mv2(K, b.awo, K.ao, K.part);
@@ -1876,11 +1876,13 @@ struct Engine {
         const int B = std::max(1, (int) std::min<size_t>((size_t) T, K.iscore_n / ld));
         for (int t0 = 0; t0 < T; t0 += B) {
             const int tn = std::min(B, T - t0);
+#if M5N_KIQ8
             if (b.KiS)
                 k_idx_score_T3_q8<<<dim3((e - a + IK3 - 1) / IK3, 1), IK3, 0, K.st>>>(K.iq + (size_t) t0 * IH * ID, K.iw + (size_t) t0 * IH, ws,
                                                                                       (const __half*) (((const int8_t*) b.Ki) + (size_t) a * ID), b.KiS + a,
                                                                                       half && !K.c ? m - 1 : p0 + t0 - a, 0, tn, K.iscore, (int) ld);
             else
+#endif
                 k_idx_score_T3<<<dim3((e - a + IK3 - 1) / IK3, 1), IK3, 0, K.st>>>(K.iq + (size_t) t0 * IH * ID, K.iw + (size_t) t0 * IH, ws, b.Ki + (size_t) a * ID,
                                                                                  half && !K.c ? m - 1 : p0 + t0 - a, 0, tn, K.iscore, (int) ld);
             const bool all = atw_on() && tn <= 4;
@@ -1961,7 +1963,7 @@ struct Engine {
             k_layernorm<<<1, 1024, 0, K.st>>>(xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
             mv2(K, b.iqb, K.iqx, K.iq);
             k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, xa, K.iw);
-            k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore, b.KiS);
+            k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore M5N_KIQ8_ARG(b.KiS));
             topk_flags(K, pos + 1);
             fl = K.iflag;
             if (attnl) flag_list(K, pos + 1, K.ilist), list = K.ilist;
@@ -2829,13 +2831,13 @@ struct Engine {
                 mv(K, b.aw, K.xa, K.ay);
                 k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
                 k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
-                k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos, b.KiS);
+                k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos M5N_KIQ8_ARG(b.KiS));
                 const uint8_t* fl = nullptr;
                 if (pos + 1 > ITOP) {   // the indexer: only the ITOP best positions
                     k_layernorm<<<1, 1024, 0, K.st>>>(K.xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
                     mv(K, b.iqb, K.iqx, K.iq);
                     k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, K.xa, K.iw);
-                    k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore, b.KiS);
+                    k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore M5N_KIQ8_ARG(b.KiS));
                     k_topk_flags<<<1, 1024, 0, K.st>>>(K.iscore, pos + 1, ITOP, K.iflag);
                     fl = K.iflag;
                 }
@@ -3915,7 +3917,7 @@ struct Engine {
             __half *kK, *kV;   // the rows of all positions
             int oa = 0, ob = 0;   // the tokens to begin with
             kv_rows(K, b, kK, kV);
-            k_kv_T<<<T, 256, 0, K.st>>>(P.ay, kK, kV, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, K.kv_ram ? b.tab : nullptr, b.KiS);
+            k_kv_T<<<T, 256, 0, K.st>>>(P.ay, kK, kV, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, K.kv_ram ? b.tab : nullptr M5N_KIQ8_ARG(b.KiS));
             if (p0 + T > ITOP) {   // the indexer for the tokens past ITOP positions
                 float* iqx = P.xf;   // (free until the join below writes the FFN read)
                 k_layernorm_T<<<T, 1024, 0, K.st>>>(P.xa, b.iqn_w, b.iqn_b, iqx, N, M.eps_ln);
@@ -3927,6 +3929,7 @@ struct Engine {
                 if (split) CK(cudaStreamWaitEvent(K.st, P.ev_l, 0));   // (the last step's rows are on the other card)
                 for (int t0 = ra; t0 < rb; t0 += P.nq) {
                     const int nq = std::min(P.nq, rb - t0), nmax = p0 + t0 + nq;
+#if M5N_KIQ8
                     if (b.KiS) {
                         if (idx2 == 3)
                             k_idx_score_T5_q8<<<dim3((nmax + IK5 - 1) / IK5, (nq + IQ5 - 1) / IQ5), 256, 0, K.st>>>(
@@ -3934,7 +3937,9 @@ struct Engine {
                         else
                             k_idx_score_T3_q8<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(
                                 P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, b.KiS, p0, t0, nq, P.isc, P.ictx);
-                    } else if (idx2 == 3)
+                    } else
+#endif
+                    if (idx2 == 3)
                         k_idx_score_T5<<<dim3((nmax + IK5 - 1) / IK5, (nq + IQ5 - 1) / IQ5), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, P.ictx);
                     else if (pf_half && pf_idxh)
                         k_idx_score_H<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, P.ictx);
@@ -4022,7 +4027,7 @@ struct Engine {
             gemm(K, b.aw, P.xa, N, T, P.ay, AROWS_C);
             __half *kK, *kV;
             kv_rows(K, b, kK, kV);
-            k_kv_T<<<T, 256, 0, K.st>>>(P.ay, kK, kV, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, K.kv_ram ? b.tab : nullptr, b.KiS);
+            k_kv_T<<<T, 256, 0, K.st>>>(P.ay, kK, kV, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, K.kv_ram ? b.tab : nullptr M5N_KIQ8_ARG(b.KiS));
             kv_rows_done(K, b, p0 + T);
         }
     }
@@ -5170,7 +5175,7 @@ struct Engine {
     void window_attn(Card& K, const Block& b, int p0, int T, bool ay_made) {   // an attention block's mixer for a window at p0
         Win& W = K.win;
         if (!ay_made) mvT(K, b.aw, W.xa, N, T, W.ay, AROWS_C);   // (else k_gwr did)
-        k_kv_T<<<T, 256, 0, K.st>>>(W.ay, K.kv_ram ? b.dK : b.K, K.kv_ram ? b.dV : b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, K.kv_ram ? b.tab : nullptr, b.KiS);
+        k_kv_T<<<T, 256, 0, K.st>>>(W.ay, K.kv_ram ? b.dK : b.K, K.kv_ram ? b.dV : b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, K.kv_ram ? b.tab : nullptr M5N_KIQ8_ARG(b.KiS));
         if (ats_ok(p0, T)) attn_short(K, b, W.ay, W.ao, p0, T);
         else if (p0 + T <= ITOP)
             k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(W.ay, b.K, b.V, nullptr, p0, 1.f / 16.f, W.ao);
@@ -5794,6 +5799,11 @@ static size_t kv_place(Model& M, Card& K, bool set) {
     }
     return o;
 }
+static bool ki_q8_on() {   // M5N_KI_Q8=1: only where the kernels for it are compiled in
+    const bool v = env("M5N_KI_Q8") && atoi(env("M5N_KI_Q8")) != 0;
+    if (v && !M5N_KIQ8) throw std::runtime_error("m5n: M5N_KI_Q8=1: this build has no int8 index keys (the Kepler builds have; for others M5N_NVFLAGS=-DM5N_KIQ8=1 bash engine-m5n/build.sh)");
+    return v;
+}
 // Fast page-locked mapped host allocation without THP compaction stalls (mirrors m5n_ram.cuh)
 static size_t mapped_ram_len(size_t bytes) { return (bytes + 4095) & ~(size_t) 4095; }
 static void* mapped_ram_alloc(size_t bytes) {
@@ -5849,7 +5859,7 @@ static void ki_ram_alloc(Model& M) {
             for (__half*& p : M.hKi[c])
                 if (p) mapped_ram_free(p, per), p = nullptr;
         M.ki_host = false;
-        M.ki_q8 = env("M5N_KI_Q8") && atoi(env("M5N_KI_Q8")) != 0;
+        M.ki_q8 = ki_q8_on();
         if (!M.kvgrow) {
             for (int c = 0; c < NC; ++c) {
                 CK(cudaSetDevice(c));
@@ -6008,7 +6018,7 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     M.kvram = M.kvgrow && ctx > M.ram_on && !(env("M5N_KVRAM") && atoi(env("M5N_KVRAM")) == 0) && !(env("M5N_ATTNL") && atoi(env("M5N_ATTNL")) != 2) &&
               !(env("M5N_PF_POOL") && atoi(env("M5N_PF_POOL")) == 0);
     M.ki_host = env("M5N_KI_HOST") && atoi(env("M5N_KI_HOST")) != 0;
-    M.ki_q8 = !M.ki_host && env("M5N_KI_Q8") && atoi(env("M5N_KI_Q8")) != 0;
+    M.ki_q8 = ki_q8_on() && !M.ki_host;
     std::vector<std::thread> th;
     for (int c = 0; c < NC; ++c)
         th.emplace_back([&, c]() {

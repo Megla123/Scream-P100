@@ -480,8 +480,8 @@ __global__ void k_layernorm_T(const float* __restrict__ x, const float* __restri
 // ------------------------------------------------------------------ MQA over a chunk
 // K / V rows of every token (k_kv_store), the indexer's k (k_layernorm over 128 + k_idx_store): grid T, 256 threads
 __global__ void k_kv_T(const float* __restrict__ ay, __half* __restrict__ K, __half* __restrict__ V, __half* __restrict__ Ki,
-                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0, int* __restrict__ tab,
-                       float* __restrict__ KiS = nullptr) {
+                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0, int* __restrict__ tab
+                       M5N_KIQ8_ARG(float* __restrict__ KiS = nullptr)) {
     __shared__ float red[32];
     const int tok = blockIdx.x, i = threadIdx.x;
     if (tab && i == 0) tab[p0 + tok] = -1;   // (M5N_KVRAM: the position's slot in the ring forgotten)
@@ -494,8 +494,9 @@ __global__ void k_kv_T(const float* __restrict__ ay, __half* __restrict__ K, __h
     const float mean = block_sum(i < ID ? x : 0.f, red) / ID;
     const float d = i < ID ? x - mean : 0.f;
     const float sc = rsqrtf(block_sum(fmaf(d, d, 0.f), red) / ID + eps);
-    const float kv = i < ID ? (x - mean) * sc * ikw[i] + ikb[i] : 0.f;
+#if M5N_KIQ8
     if (KiS) {
+        const float kv = i < ID ? (x - mean) * sc * ikw[i] + ikb[i] : 0.f;
         float am = fabsf(kv);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
@@ -509,9 +510,10 @@ __global__ void k_kv_T(const float* __restrict__ ay, __half* __restrict__ K, __h
             ((int8_t*) Ki)[pos * ID + i] = (int8_t) q;
             if (i == 0) KiS[pos] = am * (1.f / 127.f);
         }
-    } else if (i < ID) {
-        Ki[pos * ID + i] = __float2half(kv);
+        return;
     }
+#endif
+    if (i < ID) Ki[pos * ID + i] = __float2half((x - mean) * sc * ikw[i] + ikb[i]);
 }
 // the indexer's scores of NQ queries (tokens t0 .. t0 + NQ of the chunk) over the keys 0 .. pos (each its own count); a warp a key,
 // k_idx_score's arithmetic. q: [t][IH * ID], w: [t][IH]; score: [NQ][ctx]. grid (ceil(nmax / 8), NQ)
@@ -655,6 +657,7 @@ __global__ void __launch_bounds__(IK3, 3) k_idx_score_T3(const float* __restrict
         score[(size_t) (q0 + a) * ctx + p] = s;
     }
 }
+#if M5N_KIQ8
 // M5N_KI_Q8=1: k_idx_score_T3 over int8+f32 Ki (half VRAM & half bandwidth, all math in f32)
 __global__ void __launch_bounds__(IK3, 3) k_idx_score_T3_q8(const float* __restrict__ q, const float* __restrict__ w, float wscale,
                                                             const __half* __restrict__ Ki, const float* __restrict__ KiS, int p0, int t0, int nq,
@@ -723,6 +726,7 @@ __global__ void __launch_bounds__(IK3, 3) k_idx_score_T3_q8(const float* __restr
         score[(size_t) (q0 + a) * ctx + p] = s * ks;
     }
 }
+#endif
 // the ITOP largest of a query's n scores as a list of positions in ascending order (ties: the earlier positions first, as
 // k_topk_flags): an 8-bit radix select of the order-preserving keys, then a block scan. One block of 1024 a query
 __global__ void __launch_bounds__(1024) k_topk_list_T(const float* __restrict__ score, int ctx, int p0, int t0, int* __restrict__ list) {
@@ -2058,6 +2062,7 @@ __global__ void __launch_bounds__(256, 3) k_idx_score_T5(const float* __restrict
                 if (p + j < n) out[j] = o[j];
     }
 }
+#if M5N_KIQ8
 // M5N_KI_Q8=1: k_idx_score_T5 over int8+f32 Ki (one uint4 load per 16 dims instead of two; all math in f32)
 __global__ void __launch_bounds__(256, 3) k_idx_score_T5_q8(const float* __restrict__ q, const float* __restrict__ w, float wscale,
                                                             const __half* __restrict__ Ki, const float* __restrict__ KiS, int p0, int t0, int nq,
@@ -2131,6 +2136,7 @@ __global__ void __launch_bounds__(256, 3) k_idx_score_T5_q8(const float* __restr
                 if (p + j < n) out[j] = o[j];
     }
 }
+#endif
 
 // 21 Dec (night), fast reading (M5N_PF_HALF): k_idx_score_T3 in half2: a key's row and the queries' as the pairs they are stored in, a
 // dot = four f16 chains of 16 pairs, added in f16 pairs and the last two in f32. Grid and arguments as T3's

@@ -7,6 +7,22 @@
 #include "../../scripts/kepler_fp16_compat.cuh"   // shared Kepler (sm_35, sm_37) f16 shims (inert on sm_53+)
 #include <cuda_runtime.h>
 
+// The indexer's keys in int8 (M5N_KI_Q8=1 at run time, for the Tesla K80's 12 GB) are compiled in with M5N_KIQ8=1: the Kepler builds have
+// them. In every other build the three kernels that store and read the keys are what they were before. M5N_KIQ8_ARG(..): one more
+// argument where they are in
+#ifndef M5N_KIQ8
+#if defined(M5N_ARCH) && M5N_ARCH < 50
+#define M5N_KIQ8 1
+#else
+#define M5N_KIQ8 0
+#endif
+#endif
+#if M5N_KIQ8
+#define M5N_KIQ8_ARG(...) , __VA_ARGS__
+#else
+#define M5N_KIQ8_ARG(...)
+#endif
+
 #include <cstdint>
 #include <cstdio>
 
@@ -282,8 +298,9 @@ __global__ void k_kv_store(const float* __restrict__ kv, __half* __restrict__ K,
     K[(size_t) pos * HD + i] = __float2half(kv[i]);
     V[(size_t) pos * HD + i] = __float2half(kv[HD + i]);
 }
-__global__ void k_idx_store(const float* __restrict__ k, __half* __restrict__ Ki, int pos, float* __restrict__ KiS = nullptr) {
+__global__ void k_idx_store(const float* __restrict__ k, __half* __restrict__ Ki, int pos M5N_KIQ8_ARG(float* __restrict__ KiS = nullptr)) {
     const int i = threadIdx.x;
+#if M5N_KIQ8
     if (KiS) {
         __shared__ float wm[4];
         const float v = i < ID ? k[i] : 0.f;
@@ -302,6 +319,7 @@ __global__ void k_idx_store(const float* __restrict__ k, __half* __restrict__ Ki
         }
         return;
     }
+#endif
     if (i < ID) Ki[(size_t) pos * ID + i] = __float2half(k[i]);
 }
 // one head a block (256 threads = the 256 dims); scores of positions 0..n-1 in sc (global, [8][ctx])
@@ -344,22 +362,23 @@ __global__ void __launch_bounds__(256) k_attn(const float* __restrict__ q, const
 // ------------------------------------------------------------------ the indexer (past ITOP positions): score[p] = sum_h relu(q_h . k_p)
 // w_h over the 4 heads in order; the attention then sees only the ITOP best positions. q: 4 x 128, w: 4 (already scaled)
 __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict__ w, float wscale, const __half* __restrict__ Ki, int n,
-                            float* __restrict__ score, const float* __restrict__ KiS = nullptr) {
+                            float* __restrict__ score M5N_KIQ8_ARG(const float* __restrict__ KiS = nullptr)) {
     __shared__ float qs[IH * ID];
     for (int i = threadIdx.x; i < IH * ID; i += blockDim.x) qs[i] = q[i];
     __syncthreads();
     const int lane = threadIdx.x & 31, p = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (p >= n) return;
+    const __half* k = Ki + (size_t) p * ID;
     float kk[4];
+#if M5N_KIQ8
     if (KiS) {
-        const int8_t* k = ((const int8_t*) Ki) + (size_t) p * ID;
+        const int8_t* k8 = ((const int8_t*) Ki) + (size_t) p * ID;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) kk[j] = (float) k[lane + 32 * j];
-    } else {
-        const __half* k = Ki + (size_t) p * ID;
+        for (int j = 0; j < 4; ++j) kk[j] = (float) k8[lane + 32 * j];
+    } else
+#endif
 #pragma unroll
-        for (int j = 0; j < 4; ++j) kk[j] = __half2float(k[lane + 32 * j]);
-    }
+    for (int j = 0; j < 4; ++j) kk[j] = __half2float(k[lane + 32 * j]);
     float s = 0.f;
 #pragma unroll
     for (int h = 0; h < IH; ++h) {
@@ -369,7 +388,10 @@ __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict
         d = warp_sum(d);
         s = fmaf(fmaxf(d, 0.f), w[h] * wscale, s);
     }
-    if (lane == 0) score[p] = KiS ? s * __ldg(KiS + p) : s;
+#if M5N_KIQ8
+    if (KiS) s *= __ldg(KiS + p);
+#endif
+    if (lane == 0) score[p] = s;
 }
 __device__ __forceinline__ unsigned fkey(float f) {   // order-preserving: larger float, larger key
     const unsigned u = __float_as_uint(f);
