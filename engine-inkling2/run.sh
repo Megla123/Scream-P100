@@ -61,7 +61,12 @@ esac
 [[ "$DEVICE" == cpu || "$DEVICE" =~ ^GPU-[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] ||
   { echo "vision device must be cpu or a full NVIDIA GPU UUID" >&2; exit 2; }
 case "$CTX" in 256k|256K) CTX=262144 ;; 512k|512K) CTX=524288 ;; 1m|1M) CTX=1048576 ;; esac
-[[ "$CTX" =~ ^[0-9]+$ ]] && [ "$CTX" -le 1048576 ] || { echo "CTX: a number up to 1048576, 256k, 512k or 1m" >&2; exit 2; }
+[[ "$CTX" =~ ^[0-9]+$ ]] && [ "$CTX" -le 1048576 ] || { echo "CTX: a number up to 524288, 256k or 512k (up to 1048576 or 1m with the keys and values in RAM)" >&2; exit 2; }
+KEPLER=0   # (the engine turns the K80's defaults on by itself, the keys and values in RAM among them)
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | grep -qi "K80\|K40\|K6000"; then KEPLER=1; fi
+if [ "$CTX" -gt 524288 ] && [ "${INK2_KV_HOST:-$KEPLER}" != 1 ]; then
+  echo "CTX above 524288 does not fit the cards: it needs the keys and values in RAM, INK2_KV_HOST=1 (run on the Tesla K80 only so far, where it is the default)" >&2; exit 2
+fi
 # INK2_MULTI needs both cards (ink2_tpb: production's layout split over the two cards; ink2_pp: half of the layers on each card)
 if [ -n "${INK2_MULTI:-}" ] && [ "${INK2_CARDS:-2}" = 1 ]; then
   echo "INK2_MULTI=$INK2_MULTI needs both cards; with INK2_CARDS=1 the one-card build serves one conversation at a time" >&2; exit 2
@@ -129,7 +134,7 @@ if [ "${INK2_KV_HOST:-0}" = 1 ]; then
   KV_DESC="KV int8 host-tiered (f16 below ${INK2_KV8_F16:-65536})"
 elif [ "${INK2_KV8:-}" = 1 ] || [ "$CTX" -gt 262144 ]; then
   KV_DESC="KV int8 from row ${INK2_KV8_F16:-32768}"
-elif [ -z "${INK2_KV8:-}" ] && [ "$CTX" -gt 65536 ] && command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | grep -qi "K80\|K40\|K6000"; then
+elif [ -z "${INK2_KV8:-}" ] && [ "$CTX" -gt 65536 ] && [ "$KEPLER" = 1 ]; then
   if [ "$CTX" -gt 163840 ]; then
     KV_DESC="KV int8 host-tiered (f16 below ${INK2_KV8_F16:-65536})"
   else
