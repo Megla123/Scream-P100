@@ -501,6 +501,30 @@ llama.cpp on the CPU (a current build that knows NemoChonk):
 - Writing: 57.15 tok/s on code (128 tokens after the 152-token prompt); 52.35 tok/s after the 4,198-token prompt.
 - Load 33 s; 55.1 % / 52.2 % of the expert halves in VRAM slots at an 8k context (cards 0 / 1).
 
+## Tesla K80 12 GB (`sm_37`)
+
+Build with CUDA 11.8 (`CXX` defaults to `g++-11` for `sm_35`/`sm_37`, and `sassfix.py` is skipped automatically):
+
+```bash
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-m5n/build.sh
+```
+
+Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU), Mistral 5 Nano 95B `MXFP4` + MTP at 1M context
+(`M5N_KI_Q8=1 M5N_CHUNK=4096 M5N_KVRAM_ON=16384 M5N_KVRING=16384`, CPU Vision `m5n_vis`, `bench/bench.py`):
+
+| Metric | 130 W (1M + MTP + CPU Vision, `M5N_KI_Q8=1` lossy) |
+|---|---:|
+| Long prefill (35,415 tok) | **204.60 tok/s** (173.09 s) |
+| Generation after long prompt (200 tok) | **28.97 tok/s** |
+| Generation on 12 fresh prompts (3,600 tok) | **43.03 tok/s** |
+
+Also verified at 1M: `4,427` full-1M expert slots, `6/6` 35k multi-needle, and `128/128` 32k exact match.
+
+K80 / 12 GB switches (all off by default):
+- `M5N_KI_Q8=1` (**lossy**): quantizes MQA indexer keys to int8 + f32 scale (132 B/pos vs 256 B/pos), freeing ~1 GiB/card at 1M. Because index keys are rounded to 8 bits, top-k passage selection can differ from exact fp16 keys; the 1M K80 table above was measured with `M5N_KI_Q8=1`. Saved states (`M5N_STATE_SAVE`) use a distinct header magic (`0x6d356e32` vs `0x6d356e31`) so fp16 and int8 state files cannot be mixed silently.
+- `M5N_KI_HOST=1` (**exact**): keeps fp16 MQA indexer keys in NUMA-local mapped host RAM (~2 GiB/card saved at 1M with no quantization loss).
+- `M5N_K80_YIELD=1`: opt-in `cudaDeviceScheduleYield` before context creation.
+
 ## Build
 
 ```bash

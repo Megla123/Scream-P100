@@ -23,15 +23,23 @@ P5000_DEF=; if [ "$P5000" = 1 ]; then P5000_DEF=-DM5N_P5000=1; fi
 mkdir -p "$(dirname "$OUT")"
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
 [ "$(avail)" -lt 30 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
-CXX=${CXX:-g++-13}; PY=${PY:-python3}
 ARCH=${ARCH:-sm_60}
-[[ "$ARCH" =~ ^sm_[0-9]+$ ]] || { echo "build: ARCH=$ARCH: sm_60 (the default) or sm_61"; exit 1; }
+[[ "$ARCH" =~ ^sm_[0-9]+$ ]] || { echo "build: ARCH=$ARCH: sm_60 (the default), sm_61, or sm_35/sm_37"; exit 1; }
+NVCC=${NVCC:-${CUDA:+$CUDA/bin/}nvcc}
+if [ -z "${CXX:-}" ]; then
+  case "$ARCH" in
+    sm_35|sm_37) CXX=$(command -v g++-11 || command -v g++-10 || command -v g++ || echo g++-11) ;;
+    *) CXX=g++-13 ;;
+  esac
+fi
+PY=${PY:-python3}
 FIX=${SASSFIX:-$D/../engine-mg/tools/sassfix.py}
 if [ "$ARCH" != sm_60 ] || [ "${M5N_SASSFIX:-1}" = 0 ] || [ ! -f "$FIX" ] || ! command -v "$PY" > /dev/null; then FIX=; fi
 if [ -z "${AVX2:-}" ]; then AVX2=0; for f in avx512f avx512bw avx512dq avx512vl; do grep -qw "$f" /proc/cpuinfo || AVX2=1; done; fi
 CPU_DEF=; if [ "$AVX2" = 1 ]; then CPU_DEF=-DM5N_AVX2; fi
+KEPLER_FLAGS=(); case "$ARCH" in sm_35|sm_37) KEPLER_FLAGS=(-Wno-deprecated-gpu-targets) ;; esac
 W=$(mktemp -d "${TMPDIR:-/tmp}/m5nbuild.XXXXXX"); trap 'rm -rf "$W"' EXIT
-NV=(nvcc -O3 -std=c++17 -arch="$ARCH" -DM5N_ARCH="${ARCH#sm_}" $P5000_DEF -ccbin "$CXX" -diag-suppress 177 -lineinfo ${M5N_NVFLAGS:-})
+NV=("$NVCC" -O3 -std=c++17 -arch="$ARCH" -DM5N_ARCH="${ARCH#sm_}" $P5000_DEF "${KEPLER_FLAGS[@]}" -ccbin "$CXX" -diag-suppress 177 -lineinfo ${M5N_NVFLAGS:-})
 # The CUDA translation unit gets a toolchain probe first (scripts/toolchain.sh: the shared probe and compatibility
 # header; M5N_NVFLAGS are optional extra CUDA-side flags):
 #   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's
@@ -71,7 +79,7 @@ steps() {
   "${NV[@]}" -c -o "$W/gguf_min.o" "$D/src/gguf_min.cpp"
   "${NV[@]}" -c -o "$W/q4e_serve.o" "$D/src/q4e_serve.cpp"
   "$CXX" -O3 -std=c++17 -Wall $CPU_DEF -c -o "$W/m5n_cpu.o" "$D/src/m5n_cpu.cpp"   # (M5N_CPU: the file asks for AVX-512 or AVX2 itself, and the engine looks at the processor before it uses it)
-  nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/m5n.o" "$W/gguf_min.o" "$W/q4e_serve.o" "$W/m5n_cpu.o" -lcublas
+  "$NVCC" -arch="$ARCH" "${KEPLER_FLAGS[@]}" -ccbin "$CXX" -o "$OUT.new" "$W/m5n.o" "$W/gguf_min.o" "$W/q4e_serve.o" "$W/m5n_cpu.o" -lcublas
 }
 rm -f "$OUT.new"
 (renice -n 5 $BASHPID > /dev/null; steps > "$OUT.log" 2>&1) &

@@ -34,7 +34,11 @@ __device__ __forceinline__ void up4_x(float4 (&xs)[M][UPB * XQ], const float* co
 // R of the 8 groups' blocks are worked on together (a warp then has R independent chains and waits less for itself), the loads' addresses
 // kept (ptxas computed them anew for each load: 22 instructions a block) and nib8_f32's bit selects as one LOP3 each
 __device__ __forceinline__ uint32_t mux3(uint32_t m, uint32_t a, uint32_t b) {   // (a & m) | (b & ~m)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 500   // Kepler has no LOP3
+    return (a & m) | (b & ~m);
+#else
     uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0xE4;" : "=r"(r) : "r"(a), "r"(b), "r"(m)); return r;
+#endif
 }
 template <class T>
 __device__ __forceinline__ T keep(T p) { T r; asm volatile("mov.u64 %0, %1;" : "=l"(r) : "l"(p)); return r; }

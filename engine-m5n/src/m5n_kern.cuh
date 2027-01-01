@@ -4,6 +4,7 @@
 // src/models/nemochonk.cpp (MIT), written here from its description.
 #pragma once
 #include <cuda_fp16.h>
+#include "../../scripts/kepler_fp16_compat.cuh"   // shared Kepler (sm_35, sm_37) f16 shims (inert on sm_53+)
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -281,8 +282,26 @@ __global__ void k_kv_store(const float* __restrict__ kv, __half* __restrict__ K,
     K[(size_t) pos * HD + i] = __float2half(kv[i]);
     V[(size_t) pos * HD + i] = __float2half(kv[HD + i]);
 }
-__global__ void k_idx_store(const float* __restrict__ k, __half* __restrict__ Ki, int pos) {
+__global__ void k_idx_store(const float* __restrict__ k, __half* __restrict__ Ki, int pos, float* __restrict__ KiS = nullptr) {
     const int i = threadIdx.x;
+    if (KiS) {
+        __shared__ float wm[4];
+        const float v = i < ID ? k[i] : 0.f;
+        float am = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        if ((i & 31) == 0 && (i >> 5) < 4) wm[i >> 5] = am;
+        __syncthreads();
+        am = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+        if (i < ID) {
+            const float inv = am > 0.f ? (127.f / am) : 0.f;
+            int q = __float2int_rn(v * inv);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            ((int8_t*) Ki)[(size_t) pos * ID + i] = (int8_t) q;
+            if (i == 0) KiS[pos] = am * (1.f / 127.f);
+        }
+        return;
+    }
     if (i < ID) Ki[(size_t) pos * ID + i] = __float2half(k[i]);
 }
 // one head a block (256 threads = the 256 dims); scores of positions 0..n-1 in sc (global, [8][ctx])
@@ -325,16 +344,22 @@ __global__ void __launch_bounds__(256) k_attn(const float* __restrict__ q, const
 // ------------------------------------------------------------------ the indexer (past ITOP positions): score[p] = sum_h relu(q_h . k_p)
 // w_h over the 4 heads in order; the attention then sees only the ITOP best positions. q: 4 x 128, w: 4 (already scaled)
 __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict__ w, float wscale, const __half* __restrict__ Ki, int n,
-                            float* __restrict__ score) {
+                            float* __restrict__ score, const float* __restrict__ KiS = nullptr) {
     __shared__ float qs[IH * ID];
     for (int i = threadIdx.x; i < IH * ID; i += blockDim.x) qs[i] = q[i];
     __syncthreads();
     const int lane = threadIdx.x & 31, p = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (p >= n) return;
-    const __half* k = Ki + (size_t) p * ID;
     float kk[4];
+    if (KiS) {
+        const int8_t* k = ((const int8_t*) Ki) + (size_t) p * ID;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) kk[j] = __half2float(k[lane + 32 * j]);
+        for (int j = 0; j < 4; ++j) kk[j] = (float) k[lane + 32 * j];
+    } else {
+        const __half* k = Ki + (size_t) p * ID;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) kk[j] = __half2float(k[lane + 32 * j]);
+    }
     float s = 0.f;
 #pragma unroll
     for (int h = 0; h < IH; ++h) {
@@ -344,7 +369,7 @@ __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict
         d = warp_sum(d);
         s = fmaf(fmaxf(d, 0.f), w[h] * wscale, s);
     }
-    if (lane == 0) score[p] = s;
+    if (lane == 0) score[p] = KiS ? s * __ldg(KiS + p) : s;
 }
 __device__ __forceinline__ unsigned fkey(float f) {   // order-preserving: larger float, larger key
     const unsigned u = __float_as_uint(f);
