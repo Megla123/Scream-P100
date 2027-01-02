@@ -263,8 +263,11 @@ __device__ __forceinline__ uint2 kv_ld4p(const uint8_t* row, int i4) {
     return make_uint2(kv_w4<G>(row, i4), __float_as_uint(kv_scale<G>(row, i4 >> 3)));
 }
 // int8 dequant: 4 signed bytes times the block's scale (the value kv_up and the other int8 readers compute)
+// DC: the bytes' way to float (s8x4d): 0 s8x4; 1 four I2F a word (one a value), for k_pf_qsap and k_pf_qsa2 (each value goes
+// into eight products)
+template <int DC = 0>
 __device__ __forceinline__ float4 kv_deq8(uint32_t w, float s) {
-    const float4 f = s8x4(w);
+    const float4 f = s8x4d<DC>(w);
     return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
 }
 __device__ __forceinline__ float4 kv_up(uint2 p) { return kv_deq8(p.x, __uint_as_float(p.y)); }

@@ -2122,11 +2122,24 @@ __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ K
     }
 #endif
 }
+// k_pf_qsa / k_pf_qsap launch bounds: the least blocks an SM (the compiler caps registers to fit). VH's f16 staging takes
+// 25 KB of shared memory and ran two blocks as before. The int8 build (VH false, f32 staging) takes 41 KB (42016 B): two
+// blocks fit sm_61's 96 KB with 128 registers and 8 bytes of stack a thread (143 / 152 registers, one block an SM, before
+// 1 Jan 2027; the -DQ4E_CHK build spills more). Not on sm_60 (P100, 64 KB shared): two do not fit, a bound of 2 only spills.
+// QSA_MB keys on the build macros (not __CUDA_ARCH__): build.sh passes -DQ4E_ARCH=61 for every sm_61 build (P5000 and
+// Q4E_TITAN); Q4E_TITAN also covers sm_52 (96 KB) and the sm_61 test line, which passes no Q4E_ARCH. Only the int8 build:
+// the f16 build keeps its old bound for its VH=false comparison path.
+#if Q4E_KV_INT8 && (defined(Q4E_TITAN) || Q4E_ARCH == 61)
+constexpr int QSA_MB = 2;
+#else
+constexpr int QSA_MB = 1;
+#endif
 // VH (5 Dec): the V tile staged as f16 (its values are f16 already: the same products) in the partial scores' place, 25 KB of
-// shared memory a block instead of 41, so an SM runs two blocks. In the Q4E_KV_INT8 build VH is false (the values are dequantized
-// f32, so f16 staging would round them; Q4E_CHECK traps VH=true)
+// shared memory a block instead of 41, so an SM runs two blocks (as before). In the Q4E_KV_INT8 build VH is false (the
+// values are dequantized f32, so f16 staging would round them; Q4E_CHECK traps VH=true); the two blocks on sm_61 come from
+// QSA_MB instead
 template <bool VH>
-__global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
+__global__ void __launch_bounds__(256, VH ? 2 : QSA_MB) k_pf_qsa(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                 const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
                                                 float* __restrict__ part, KvTier kt = KvTier{}, int seg0 = 0, int seg1 = 1 << 20,
                                                 const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
@@ -2255,10 +2268,11 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
     if (lane == 0) pp[w * 258] = m, pp[w * 258 + 1] = l;
 }
 // k_pf_qsap (8 Dec, Q4E_PF_QSAP=1): k_pf_qsa with the block's next tile's K and V rows loaded into registers (f16 as
-// they are; in the Q4E_KV_INT8 build dequantized from int8, with VH false and f32 staging) while the current one is scored
-// and summed. The same tiles a block (segments, every G-th tile), the same products and sums in the same order: the same parts.
+// they are; in the Q4E_KV_INT8 build dequantized from int8 with kv_deq8<1>, with VH false and f32 staging) while the current
+// one is scored and summed. The same tiles a block (segments, every G-th tile), the same products and sums in the same order:
+// the same parts.
 template <bool VH>
-__global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
+__global__ void __launch_bounds__(256, VH ? 2 : QSA_MB) k_pf_qsap(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                  const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
                                                  float* __restrict__ part, KvTier kt = KvTier{}, int seg0 = 0, int seg1 = 1 << 20,
                                                  const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
@@ -2359,7 +2373,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
 #if Q4E_KV_INT8
-            const float4 k4 = kv_up(kc[i]);
+            const float4 k4 = kv_deq8<1>(kc[i].x, __uint_as_float(kc[i].y));
 #else
             const float4 k4 = h4f(kc[i]);
 #endif
@@ -2400,7 +2414,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             if (VH) *(uint2*) &vsh[j][4 * d4] = vc[u];
 #if Q4E_KV_INT8
-            else *(float4*) &vs[j][4 * d4] = kv_up(vc[u]);
+            else *(float4*) &vs[j][4 * d4] = kv_deq8<1>(vc[u].x, __uint_as_float(vc[u].y));
 #else
             else *(float4*) &vs[j][4 * d4] = h4f(vc[u]);
 #endif
@@ -2443,13 +2457,13 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
 // Only the work's split, the loads and the staging differ: every product, sum, max, exp and their order are k_pf_qsa's (its PTX: fma
 // chains from 0, add.f32 of the slices from 0, mul / selp / sub / ex2 a head, l = fma(l, fo, lt fc), acc *= fo, acc = fma(e, v, acc)),
 // so the parts are the same bits (bench/mb_qsa2.cu: one tier, two tiers through kt, staged segments whole and gathered, G 1-4).
-// 16 KB of shared memory and <= 255 registers (f16 sm_60: 252, no spills): four blocks an SM; int8 sm_61 test build (-O2,
-// QSA_SEG 16384): 246, no spills, 4 blocks an SM (tests/test_qsa2_int8.cu asserts 0 local bytes and >= 4 blocks without
-// -DQ4E_CHK; 16 KB is the static_assert above, registers printed)
+// 16 KB of shared memory and <= 255 registers (f16 sm_60: 252, no spills; int8 sm_60/sm_61: 254 with kv_deq8<1>, no spills):
+// four blocks an SM (tests/test_qsa2_int8.cu asserts 0 local bytes and >= 4 blocks without -DQ4E_CHK; 16 KB is the
+// static_assert above, registers printed)
 // RT (1 Jan 2027, k_pf_miss): kt.bt is the piece's own table, a block's slot in the card's cache or -1 - its place among the blocks staged
 // from host memory at kt.Kh / kt.Vh
-// Int8 build (Q4E_KV_INT8=1, 18 Dec): rows are 272 bytes (256 int8, then 8 f16 scales), the values dequantized by kv_deq8 (the
-// same products as kv_ld4/kv_up) and turned like the f16 values; the f16 build keeps the f16 path unchanged.
+// Int8 build (Q4E_KV_INT8=1, 18 Dec): rows are 272 bytes (256 int8, then 8 f16 scales), the values dequantized by kv_deq8<1>
+// (the same floats as kv_ld4/kv_up) and turned like the f16 values; the f16 build keeps the f16 path unchanged.
 template <bool RT = false>
 __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                    const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
@@ -2561,8 +2575,8 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
         for (int r = 0; r < 4; ++r) {
 #if Q4E_KV_INT8
             const float s = __uint_as_float(raw[r].z);
-            buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = turn(kv_deq8(raw[r].x, s));
-            buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = turn(kv_deq8(raw[r].y, s));
+            buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = turn(kv_deq8<1>(raw[r].x, s));
+            buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = turn(kv_deq8<1>(raw[r].y, s));
 #else
             buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = turn(h4f(make_uint2(raw[r].x, raw[r].y)));
             buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = turn(h4f(make_uint2(raw[r].z, raw[r].w)));
