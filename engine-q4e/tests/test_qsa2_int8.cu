@@ -18,8 +18,10 @@
 // poisoned); the RD_MISS path k_pf_qsa2<true> (card-slot blocks and missing ones gathered from the segment's host rows,
 // the table built by k_pf_cover4 / k_pf_miss as in the engine, unused staging rows poisoned; the engine's Q4E_G3 wiring is
 // not built here); and pf_qsa's env dispatch (Q4E_PF_QSA2=1), both its 9-argument one-tier call and its 14-argument
-// staged / gathered form, against k_pf_qsa2. It also checks k_pf_qsa2's occupancy: 0 local bytes and at least 4 blocks an
-// SM. The layout is compile-time (Q4E_KV_INT8=1); the test sets Q4E_PF_QSA2=1 itself before the first qsa2_on() call.
+// staged / gathered form, against k_pf_qsa2. It also checks occupancy: k_pf_qsa2 0 local bytes and at least 4 blocks an
+// SM; k_pf_qsa<false> / k_pf_qsap<false> on sm_61 must have pf::QSA_MB == 2 (else fail: missing -DQ4E_TITAN or
+// -DQ4E_ARCH=61), and at least QSA_MB blocks an SM with at most 8 local bytes when QSA_MB is 2 (0 otherwise). The
+// layout is compile-time (Q4E_KV_INT8=1); the test sets Q4E_PF_QSA2=1 itself before the first qsa2_on() call.
 #if !defined(Q4E_KV_INT8) || Q4E_KV_INT8 != 1
 #error "test_qsa2_int8.cu must be compiled with -DQ4E_KV_INT8=1 (the int8 build)"
 #endif
@@ -218,26 +220,37 @@ int main(int argc, char** argv) {
     CK(cudaSetDevice(0));
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
-    std::printf("%s (sm_%d%d, %d SMs), INT8 K/V, T = %d tokens at positions %d.., QSA_SEG %d\n", prop.name, prop.major, prop.minor,
-                prop.multiProcessorCount, T, R0, QSA_SEG);
+    std::printf("%s (sm_%d%d, %d SMs), INT8 K/V, T = %d tokens at positions %d.., QSA_SEG %d, QSA_MB %d\n", prop.name, prop.major,
+                prop.minor, prop.multiProcessorCount, T, R0, QSA_SEG, pf::QSA_MB);
     size_t bad = 0;
     {
-        cudaFuncAttributes fa;
-        int nb = 0;
-        CK(cudaFuncGetAttributes(&fa, pf::k_pf_qsa2<false>));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, pf::k_pf_qsa2<false>, 64, 0));
-        std::printf("k_pf_qsa2: %d registers, %zu bytes shared, %zu local, %d blocks an SM\n", fa.numRegs, fa.sharedSizeBytes,
-                    fa.localSizeBytes, nb);
+        auto report = [&](const char* name, auto kern, int threads, int want, size_t max_local) {
+            cudaFuncAttributes fa;
+            int nb = 0;
+            CK(cudaFuncGetAttributes(&fa, kern));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kern, threads, 0));
+            std::printf("%s: %d registers, %zu bytes shared, %zu local, %d blocks an SM\n", name, fa.numRegs,
+                        fa.sharedSizeBytes, fa.localSizeBytes, nb);
 #ifndef Q4E_CHK
-        if (fa.localSizeBytes != 0 || nb < 4) {
-            std::printf("  FAIL: k_pf_qsa2: %zu local bytes, %d blocks an SM (expected 0 and at least 4)\n", fa.localSizeBytes, nb);
+            if (fa.localSizeBytes > max_local || nb < want) {
+                std::printf("  FAIL: %s: %zu local bytes (at most %zu), %d blocks an SM (at least %d)\n", name,
+                            fa.localSizeBytes, max_local, nb, want);
+                ++bad;
+            }
+#else
+            (void) want, (void) max_local;
+#endif
+        };
+        const int mb = pf::QSA_MB;
+        const int want_mb = (prop.major == 6 && prop.minor == 1) ? 2 : mb;   // sm_61 expects the 2-block bound
+        if (mb != want_mb) {
+            std::printf("  FAIL: QSA_MB %d on sm_%d%d (expected %d: pass -DQ4E_TITAN or -DQ4E_ARCH=61 for sm_61)\n", mb,
+                        prop.major, prop.minor, want_mb);
             ++bad;
         }
-#endif
-        CK(cudaFuncGetAttributes(&fa, pf::k_pf_qsap<false>));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, pf::k_pf_qsap<false>, 256, 0));
-        std::printf("k_pf_qsap<false>: %d registers, %zu bytes shared, %zu local, %d blocks an SM\n", fa.numRegs, fa.sharedSizeBytes,
-                    fa.localSizeBytes, nb);
+        report("k_pf_qsa2", pf::k_pf_qsa2<false>, 64, 4, 0);
+        report("k_pf_qsap<false>", pf::k_pf_qsap<false>, 256, want_mb, want_mb == 2 ? 8 : 0);
+        report("k_pf_qsa<false>", pf::k_pf_qsa<false>, 256, want_mb, want_mb == 2 ? 8 : 0);
     }
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
