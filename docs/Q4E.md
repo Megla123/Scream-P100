@@ -1528,6 +1528,17 @@ profiles use (not ggml-org's GGUF); the engine reports 22,906 MiB usable per car
 - **P2P is not there, and the engine does not need it.** The cards are passthrough into a VM, so `peer_probe` reports
   "the cards report no peer access" in 0.1 s on its own and the sums go through pinned host memory. Nothing has to be
   set. "Two cards that can reach each other (P2P)" in "Build and run" is not a requirement on a machine like this one.
+- **The extra slots need 32,768 positions, not 8,192.** Measured 2 Jan 2027 on HEAD `5d35f78`, four conversations of a
+  13,633-token prompt and a 900-token answer each — an agent turn, which is what these cards usually get. With
+  `Q4E_SLOT_CTX=32768,8192,8192` only two of the four are admitted: the other two are refused while a slot is busy and
+  Strata gives up after six refusals with **HTTP 503** (the same behaviour `engine-q35/serve_qwen4.py:18` describes).
+  Four slots of 32,768 admit all four: 150.5 tok/s warm against 85.8 tok/s counted over the two that answered, 69.0
+  against 33.3 cold, 590 MiB less free a card (3.50 GB left on card 1 against 4.09 GB), load the same either way (35.8 s
+  against 35.2 s).
+  One and two conversations behave the same in both layouts. `Q4E_ON` was missing from the shipped config entirely, so
+  it ran the kernels from before 404 Engine; adding the four that fit 30 SMs (`kdense,khead,moetg,rt1`, `joint` needs
+  cards that reach each other) on the 32,768 layout gives 171.8 tok/s warm at four conversations, same bits as without
+  it.
 
 The four-chat server on 2 x 24 GB (Strata 0.2.32-cuda12, `serve.server --engine strata`, the binary built with
 `ARCH=sm_61`: 24,956,040 B, sha256 `036fafe49dab0908873e1e970365b53184677b5af619ec5a9a4bd2c8322f7fdb`, from `d1fbd26f`
@@ -1538,7 +1549,8 @@ driver and nothing else):
 
 ```
 Q4E_KEEP_Q6K=1 Q4E_PF=1 Q4E_PF_CHUNK=4096 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1 Q4E_PF_HCSPLIT=1
-Q4E_PF_GDNSIDE=2 Q4E_SELR=2 Q4E_PF_QSA2=1 Q4E_SLOT_CTX=32768,8192,8192 Q4E_PARK_PROMPT_MAX=131072
+Q4E_PF_GDNSIDE=2 Q4E_SELR=2 Q4E_PF_QSA2=1 Q4E_SLOT_CTX=32768,32768,32768 Q4E_PARK_PROMPT_MAX=131072
+Q4E_ON=kdense,khead,moetg,rt1
 --native Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mtp nextn --draft-vocab draft_vocab_sl.bin
 --max-context 393216 --spec 2 --lookup 15 --batch 4 --conversation-cache-mib 16384 --vision
 ```

@@ -46,7 +46,8 @@
   "Q4E_PF_GDNSIDE": "2",
   "Q4E_SELR": "2",
   "Q4E_PF_QSA2": "1",
-  "Q4E_SLOT_CTX": "32768,8192,8192",
-  "Q4E_PARK_PROMPT_MAX": "131072"
+  "Q4E_SLOT_CTX": "32768,32768,32768",
+  "Q4E_PARK_PROMPT_MAX": "131072",
+  "Q4E_ON": "kdense,khead,moetg,rt1"
  }
 }
