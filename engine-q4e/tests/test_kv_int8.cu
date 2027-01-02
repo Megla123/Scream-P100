@@ -15,7 +15,7 @@
 // tiny blocks, per-block scales, exactly 8 blocks a row, K and V and host rows kh/vh, null host rows, mixed NaN/+inf lanes,
 // row boundaries), kv_ld4p<true> == kv_ld4p<false>, kv_up / kv_ld4 / kv_ld4<true> / kv_ld1 exact dequant, contiguous copies of a
 // non-multiple-of-4 number of positions, the compile-time layout constants (kv_int8(), 136/272 bytes, 17 uint4s; fixed at
-// build time, no runtime environment switch), forced-off f16 staging switches, the copy and gather kernels (k_kv_ident, k_kv_claim, k_kv_fill, k_kv_copy,
+// build time, no runtime environment switch), the forced-off f16 staging switches (att_kh, qsa_vh), the copy and gather kernels (k_kv_ident, k_kv_claim, k_kv_fill, k_kv_copy,
 // k_kv_claim_mt, k_kv_fill_mt, k_kv_copy_mt, k_seg_gather), including the default k_kv_fill fl-list -> k_kv_copy chain (grid 32), the identity shortcut and the kvrows rl list,
 // the prepared/attention consumers (k_attn_prep, k_attn_dec2, k_w_attn_prep, k_w_attn, k_w_attn3, k_w_attn3p, k_w_attn3c, k_pf_attn,
 // k_pf_qsa, k_pf_qsap, k_pf_attn3c) against a CPU dequantized-f32 reference, exactly representable fixtures, varying per-block
@@ -23,8 +23,9 @@
 // and smap-gathered, one launch and segment-by-segment), the reader's combined two-tier + staged inputs (non-empty KvTier with staged
 // Ks/Vs, kv_stage_range offsets shared with Chunk::stage_rows and k_seg_gather + per-segment smap; the staged/gather launches get a
 // poisoned KvTier and card rows so a read of kv_at instead of the staged rows fails; the engine's Stage/attn_qsa/own_qsa wiring itself
-// is only covered end-to-end), and the int8 Q4E_CHECK guard traps in a fresh child process (all five f16-staging guards plus
+// is only covered end-to-end), and the int8 Q4E_CHECK guard traps in a fresh child process (all four f16-staging guards plus
 // kv_q8_store's block-shape check; the trap error must be the __trap() one, not an illegal access).
+// k_pf_qsa2 with int8 rows (Q4E_PF_QSA2=1) is covered by tests/test_qsa2_int8.cu.
 #if !defined(Q4E_KV_INT8) || Q4E_KV_INT8 != 1
 #error "test_kv_int8.cu must be compiled with -DQ4E_KV_INT8=1 (the int8 build)"
 #endif
@@ -181,19 +182,19 @@ static void test_host_layout_compile_time() {
     CHECK(kv_int8());
     CHECK(kv_row_hs() == 136 && kv_row_bytes_h() == 272);
 
-    // the f16-staging switches do not exist in the int8 build (host helpers force them off, kernel checks trap)
+    // the f16-staging switches do not exist in the int8 build (host helpers force them off, kernel checks trap);
+    // Q4E_PF_QSA2 is still honoured (k_pf_qsa2 reads the int8 rows; parity and dispatch are in test_qsa2_int8.cu), so
+    // qsa2_on() caches its env read here with Q4E_PF_QSA2 unset
+    unsetenv("Q4E_PF_QSA2");
     CHECK(!att_kh());
     CHECK(!qsa_vh());
     CHECK(!qsa2_on());
     setenv("Q4E_ATT_KH", "1", 1);
     setenv("Q4E_PF_QSAH", "1", 1);
-    setenv("Q4E_PF_QSA2", "1", 1);
     CHECK(!att_kh());
     CHECK(!qsa_vh());
-    CHECK(!qsa2_on());
     unsetenv("Q4E_ATT_KH");
     unsetenv("Q4E_PF_QSAH");
-    unsetenv("Q4E_PF_QSA2");
 }
 
 // ------------------------------------------------------------------ device tests
@@ -2380,8 +2381,6 @@ static int run_guard_mode(const char* name) {
         k_pf_qsa<true><<<dim3(1, 1), 256>>>(dqkv, (const __half*) dKV, (const __half*) dKV, dpl, dpln, QSA_PL, scale, dpart);
     else if (!std::strcmp(name, "k_pf_qsap<true>"))
         k_pf_qsap<true><<<dim3(1, 1), 256>>>(dqkv, (const __half*) dKV, (const __half*) dKV, dpl, dpln, QSA_PL, scale, dpart);
-    else if (!std::strcmp(name, "k_pf_qsa2"))
-        k_pf_qsa2<<<dim3(1, 1), 64>>>(dqkv, (const __half*) dKV, (const __half*) dKV, dpl, dpln, QSA_PL, scale, dpart);
     else if (!std::strcmp(name, "kv_q8_store"))
         k_guard_q8_store<<<1, 32>>>((uint8_t*) dKV);
     else
@@ -2407,7 +2406,7 @@ static int run_guard_mode(const char* name) {
 }
 
 static void test_guards() {
-    const char* names[] = {"k_w_attn3<true>", "k_w_attn3p<false>", "k_pf_qsa<true>", "k_pf_qsap<true>", "k_pf_qsa2", "kv_q8_store"};
+    const char* names[] = {"k_w_attn3<true>", "k_w_attn3p<false>", "k_pf_qsa<true>", "k_pf_qsap<true>", "kv_q8_store"};
     for (const char* name : names) {
         const pid_t pid = fork();
         if (pid < 0) {
