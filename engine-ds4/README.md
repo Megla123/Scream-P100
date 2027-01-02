@@ -331,12 +331,12 @@ CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v41 VNNI=0 AVX2=1 bash engine-ds4/bui
 CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v4  VNNI=0 AVX2=1 bash engine-ds4/build.sh   # DeepSeek V4 Flash   -> ds4
 ```
 
-Measured on **2× Tesla K80 12 GB** (`sm_37`, `11,441 MiB`/die, 130 W/GPU) + dual Xeon E5-2680 v3 (AVX2), DeepSeek V4.1 Flash 552B `IQ1_M` + 111 GB SSD Engram + DSpark at **1M context** (`chunk=8192`, `DS4_KV_HOST=-1`, `DS4_KI_Q8=0` exact FP16 indexer, ~128–147 GB host RAM):
+Measured on **one Tesla K80** (dual GK210, 2× 12 GB / `11,441 MiB` per die exposed as 2 CUDA devices, `sm_37`, 130 W/die) + dual Xeon E5-2680 v3 (AVX2), DeepSeek V4.1 Flash 552B `IQ1_M` + 111 GB SSD Engram + DSpark at **1M host-RAM-tiered context** (`chunk=8192`, `DS4_KV_HOST=-1`: 64k KV in VRAM, overflow KV in mapped host RAM, `DS4_KI_Q8=0` exact FP16 indexer, ~128–147 GB host RAM total):
 - **4K / 16K read:** **89.7 / 138.0 tok/s**; **code / thinking write:** **12.76 / 12.59 tok/s**.
 - **1M read:** **43.5 tok/s**; **1.04M write:** **6.32 tok/s** (drafts off) / **5.64 tok/s** (DSpark assisted).
 
 K80 / 1M switches. V4.1's rows in RAM and the int8 index keys are compiled into the builds for cards before Pascal only (`DS4_V41X`), and so is the list of candidate
-blocks that takes the place of bits there: with 1M of context a token looks at far fewer blocks, with the same result. SocketSmith checked that on two K80 against the bits of before,
+blocks that takes the place of bits there: with 1M of context a token looks at far fewer blocks, with the same result. SocketSmith checked that on a Tesla K80 (2× GK210) against the bits of before,
 with 512 tokens read and 8 written at 32,760 and at 60,000 tokens of context: all 67 million logits of each run are the same, bit for bit. Every other build keeps its kernels. If you have
 two P100 and the RAM for V4.1, `NVCC_APPEND_FLAGS=-DDS4_V41X=1 MODEL=v41 bash engine-ds4/build.sh` brings all three in; we would like to know what the list does for a long context there.
 - `DS4_KV_HOST=-1|0|1` (`DS4_ARCH < 53`: `-1` auto at `ctx > 262144`, others: `0`): keeps V4.1 compressed KV rows past `DS4_KV_VRAM` (default `65536`) in mapped host RAM (`DS4_KV_NODE` overrides the NUMA node using `MPOL_PREFERRED`).
