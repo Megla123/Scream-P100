@@ -722,14 +722,24 @@ LIVE_RATE = {"tok_s": None, "prefill_tok_s_mean": None, "disk_read_mb": None, "d
 _DISK_PREV = None  # (time, {name: (read sectors, write sectors)}) from /proc/diskstats, whole disks only
 _DISK_SKIP = re.compile(r"(?:^|[a-z])\dp\d+$|^sd[a-z]+\d+$|^vd[a-z]+\d+$|^hd[a-z]+\d+$|^dm-\d+$|^loop\d+$|^ram\d+$")  # partitions (sda1, nvme0n1p1), device-mapper mirrors (dm-0) and loop/ram devices: counting them would double-count the whole disk
 _RATE_WIN = collections.deque()  # (time, n_decoded) samples while generating
+_RATE_REQUEST = None  # (requests, t_start) the window in _RATE_WIN belongs to
 
 
 def _monitor_sample():
+    global _RATE_REQUEST
     now = time.time()
     st = dict(STATE)
+    # A new request can start before the sampler sees its zero-token reading phase.
+    # Never difference its token count against the previous request's window.
+    request = (st.get("requests"), st.get("t_start"))
+    if request != _RATE_REQUEST:
+        _RATE_WIN.clear()
+        _RATE_REQUEST = request
     generating = bool(st.get("busy")) and st.get("n_decoded", 0) > 0
     reading = bool(st.get("busy")) and not st.get("n_decoded")
     if generating:
+        if _RATE_WIN and st["n_decoded"] < _RATE_WIN[-1][1]:
+            _RATE_WIN.clear()
         _RATE_WIN.append((now, st["n_decoded"]))
         while _RATE_WIN and now - _RATE_WIN[0][0] > RATE_WINDOW_S:
             _RATE_WIN.popleft()
