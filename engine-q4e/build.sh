@@ -13,7 +13,7 @@
 #                                                     # build is unchanged (no int8 kernels or runtime branches in it)
 #   ARCH=sm_52 CUBLAS=1 bash engine-q4e/build.sh      # f32 builds only: the read's dense products through cuBLAS when
 #                                                     # Q4E_PF_CUBLAS=1 is set (not the same bits; docs/Q4E.md, M40 section)
-#   CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-q4e/build.sh   # two Tesla K80 (Kepler sm_37; CUDA 11.8)
+#   CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-q4e/build.sh   # one Tesla K80, two GPUs (Kepler sm_37; CUDA 11.8)
 #
 # --p5000: the same sources for two Quadro P5000 (sm_61, docs/Q4E.md#two-quadro-p5000-16-gb) into build-p5000/. GP104's FP16
 # arithmetic runs at 1/64 of f32, so the prompt path's tiles and products are f32 there (k_gemm32); the decode windows were f32
